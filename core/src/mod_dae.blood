@@ -1,0 +1,569 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Pass 6b: Dead Argument Elimination + Constant Argument Propagation +
+//          Unused Return Value Elimination (DAE)
+// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+//
+// Highest-ROI whole-module pass on Blood .wasm binaries:
+//   1. Unused Parameter Elimination: drops params never read via LocalGet in
+//      internal non-pinned callees, removing pure arg exprs at call sites or
+//      inserting Drop for side-effecting arg exprs (preserving eval order!).
+//   2. Constant Argument Propagation: when ALL call sites pass the exact same
+//      constant (I32Const/I64Const/F32Const/F64Const) for param p, internalizes
+//      the constant inside the callee and removes param p from all call sites!
+//   3. Unused Return Value Elimination: when ALL call sites immediately Drop
+//      a single-result internal callee's return value, changes callee to void
+//      and removes all call-site Drops!
+//   4. Partial trailing arg slicing: even when an earlier arg crosses control
+//      flow, trailing args (p = n_params-1 down to k) are still sliced & DAE'd!
+// ============================================================================
+
+pub const NO_SPAN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy)
+pub struct ArgSpan {
+    start: u64
+    end: u64       // exclusive; start == NO_SPAN means unsliceable
+    is_pure: bool
+}
+
+// Walk backward from `call_pc` within a straight-line basic block to find the exact
+// contiguous instruction span `[start, end)` for trailing arguments (p = n_params-1 down to 0).
+// Stops gracefully on control flow / unknown-arity SIMD, leaving earlier params with start == NO_SPAN.
+pub fn find_call_arg_spans_partial(code: Vec<Instr>, call_pc: u64, n_params: u32, m: Module) -> Vec<ArgSpan> {
+    let spans: Vec<ArgSpan> = Vec.with_capacity<ArgSpan>(n_params.to_u64())
+    for _ in 0..n_params {
+        spans.push(ArgSpan { start: NO_SPAN, end: NO_SPAN, is_pure: false })
+    }
+    if n_params == 0 {
+        return spans
+    }
+
+    let cursor = call_pc
+    let p = n_params
+    while p > 0 {
+        p -= 1
+        let span_end = cursor
+        let need: i64 = 1
+        let pure = true
+        let ok = false
+        let steps: u32 = 0
+        while cursor > 0 && steps < 64 {
+            cursor -= 1
+            steps += 1
+            let op = code[cursor]
+            if !instr_is_pure(op) {
+                pure = false
+            }
+            if instr_stack_delta(op, m) is .Some((pops, pushes)) {
+                need = need - pushes.to_i64() + pops.to_i64()
+                if need == 0 {
+                    ok = true
+                    break
+                }
+                if need < 0 {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if !ok {
+            break
+        }
+        spans[p.to_u64()] = ArgSpan { start: cursor, end: span_end, is_pure: pure }
+    }
+    spans
+}
+
+pub fn span_single_const(code: Vec<Instr>, sp: ArgSpan) -> Option<Instr> {
+    if sp.start != NO_SPAN && sp.end == sp.start + 1 {
+        let op = code[sp.start]
+        match op {
+            Instr.I32Const { .. } => return .Some(op)
+            Instr.I64Const { .. } => return .Some(op)
+            Instr.F32Const { .. } => return .Some(op)
+            Instr.F64Const { .. } => return .Some(op)
+            _ => ()
+        }
+    }
+    .None
+}
+
+pub fn dae_const_size(op: Instr) -> u64 {
+    match op {
+        Instr.I32Const { v } => 1 + leb_i32_size(v).to_u64()
+        Instr.I64Const { v } => 1 + leb_i64_size(v).to_u64()
+        Instr.F32Const { .. } => 5
+        Instr.F64Const { .. } => 9
+        _ => 10
+    }
+}
+
+priv fn func_has_outer_br(f: FuncBody) -> bool {
+    if f.code.len() <= 1 {
+        return false
+    }
+    let body_len = f.code.len() - 1
+    let depth: u32 = 0
+    for i in 0..body_len {
+        match f.code[i] {
+            Instr.Block { .. } => depth += 1
+            Instr.Loop { .. } => depth += 1
+            Instr.If { .. } => depth += 1
+            Instr.End => { if depth > 0 { depth -= 1 } }
+            Instr.Br { depth: bd } => { if bd >= depth { return true } }
+            Instr.BrIf { depth: bd } => { if bd >= depth { return true } }
+            Instr.BrTable { table_idx, default_depth } => {
+                if default_depth >= depth { return true }
+                let targets = f.br_tables[table_idx.to_u64()]
+                for t in 0..targets.len() {
+                    if targets[t] >= depth { return true }
+                }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+// Per-parameter action for a single callee
+//   0 = keep param
+//   1 = dead param (never read via LocalGet; drop arg at call sites)
+//   2 = constant param (all call sites pass same const; inline into LocalGet or init local)
+@derive(Copy)
+priv struct ParamPlan {
+    action: u8
+    const_op: Instr
+    is_written: bool
+    read_count: u32
+    needs_local: bool
+}
+
+priv fn run_dae_round(mut m: Module) -> bool {
+    let n_funcs = m.funcs.len()
+    if n_funcs == 0 {
+        return false
+    }
+    let num_imp = m.num_imported_funcs()
+    let pinned = compute_pinned_funcs(m)
+
+    // --- Step 1: Collect call-site statistics across the whole module ---
+    let call_count: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let all_calls_dropped: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+
+    // Flat per-(func, param) tracking
+    let param_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let total_params: u64 = 0
+
+    for di in 0..n_funcs {
+        call_count.push(0)
+        all_calls_dropped.push(true)
+        param_offsets.push(total_params)
+        let np = m.func_param_count(di)
+        param_counts.push(np)
+        total_params += np.to_u64()
+    }
+
+    // Per-(func, param): whether EVERY call site cleanly sliced this parameter!
+    let param_all_sliced: Vec<bool> = Vec.with_capacity<bool>(total_params)
+    let param_unsliced_sites: Vec<u32> = Vec.with_capacity<u32>(total_params)
+    // 0 = unseen, 1 = constant seen (value in param_const_val), 2 = non-const / mismatch
+    let param_const_state: Vec<u8> = Vec.with_capacity<u8>(total_params)
+    let param_const_val: Vec<Instr> = Vec.with_capacity<Instr>(total_params)
+    let param_pure_saves: Vec<u64> = Vec.with_capacity<u64>(total_params)
+    let param_impure_sites: Vec<u32> = Vec.with_capacity<u32>(total_params)
+    for _ in 0..total_params {
+        param_all_sliced.push(true)
+        param_unsliced_sites.push(0)
+        param_const_state.push(0)
+        param_const_val.push(Instr.Nop)
+        param_pure_saves.push(0)
+        param_impure_sites.push(0)
+    }
+
+    for caller_di in 0..n_funcs {
+        let code = m.funcs[caller_di].code
+        let clen = code.len()
+        for pc in 0..clen {
+            if code[pc] is Instr.Call { func_idx } {
+                if func_idx < num_imp { continue }
+                let callee_di = (func_idx - num_imp).to_u64()
+                if callee_di >= n_funcs { continue }
+                if pinned[func_idx.to_u64()] { continue }
+
+                call_count[callee_di] = call_count[callee_di] + 1
+
+                if pc + 1 >= clen || code[pc + 1] != Instr.Drop {
+                    all_calls_dropped[callee_di] = false
+                }
+
+                let np = param_counts[callee_di]
+                if np > 0 {
+                    let spans = find_call_arg_spans_partial(code, pc, np, m)
+                    let base = param_offsets[callee_di]
+                    for p in 0..np.to_u64() {
+                        let sp = spans[p]
+                        let slot = base + p
+                        if sp.start == NO_SPAN {
+                            param_all_sliced[slot] = false
+                            param_unsliced_sites[slot] = param_unsliced_sites[slot] + 1
+                            param_const_state[slot] = 2
+                            continue
+                        }
+                        if sp.is_pure {
+                            param_pure_saves[slot] = param_pure_saves[slot] + (sp.end - sp.start) * 2
+                        } else {
+                            param_impure_sites[slot] = param_impure_sites[slot] + 1
+                        }
+                        if span_single_const(code, sp) is .Some(cop) {
+                            let st = param_const_state[slot]
+                            if st == 0 {
+                                param_const_state[slot] = 1
+                                param_const_val[slot] = cop
+                            } else if st == 1 && param_const_val[slot] != cop {
+                                param_const_state[slot] = 2
+                            }
+                        } else {
+                            param_const_state[slot] = 2
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Step 2: Decide DAE transformation plan for each eligible callee ---
+    let func_rewritten: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+    let drop_result: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+    let param_plans: Vec<ParamPlan> = Vec.with_capacity<ParamPlan>(total_params)
+    for _ in 0..total_params {
+        param_plans.push(ParamPlan { action: 0, const_op: Instr.Nop, is_written: false, read_count: 0, needs_local: false })
+    }
+
+    let any_rewrite = false
+
+    for di in 0..n_funcs {
+        let f_idx = num_imp + di.to_u32()
+        let cc = call_count[di]
+        if pinned[f_idx.to_u64()] || cc == 0 {
+            func_rewritten.push(false)
+            drop_result.push(false)
+            continue
+        }
+
+        let f = m.funcs[di]
+        let ft = m.types[f.type_idx.to_u64()]
+        let np = param_counts[di]
+        let base = param_offsets[di]
+        let this_changed = false
+
+        if np > 0 {
+            let p_reads: Vec<u32> = Vec.with_capacity<u32>(np.to_u64())
+            let p_writes: Vec<bool> = Vec.with_capacity<bool>(np.to_u64())
+            for _ in 0..np {
+                p_reads.push(0)
+                p_writes.push(false)
+            }
+            for pc in 0..f.code.len() {
+                match f.code[pc] {
+                    Instr.LocalGet { idx } => {
+                        if idx < np { p_reads[idx.to_u64()] = p_reads[idx.to_u64()] + 1 }
+                    }
+                    Instr.LocalSet { idx } => {
+                        if idx < np { p_writes[idx.to_u64()] = true }
+                    }
+                    Instr.LocalTee { idx } => {
+                        if idx < np { p_writes[idx.to_u64()] = true }
+                    }
+                    _ => ()
+                }
+            }
+
+            // Walk from trailing param down to 0 so trailing dead params can STILL be dropped
+            // via pre-call `Drop` even when some call site crosses control flow!
+            let trailing_all_removed = true
+            let p_rev = np
+            while p_rev > 0 {
+                p_rev -= 1
+                let p = p_rev.to_u64()
+                let slot = base + p
+                let removed_this = false
+                if p_reads[p] == 0 {
+                    let drop_cost = param_impure_sites[slot].to_u64() + param_unsliced_sites[slot].to_u64()
+                    if (param_all_sliced[slot] || trailing_all_removed) && param_pure_saves[slot] >= drop_cost {
+                        param_plans[slot] = ParamPlan {
+                            action: 1
+                            const_op: Instr.Nop
+                            is_written: p_writes[p]
+                            read_count: 0
+                            needs_local: p_writes[p]
+                        }
+                        this_changed = true
+                        removed_this = true
+                    }
+                } else if param_all_sliced[slot] && param_const_state[slot] == 1 {
+                    let cop = param_const_val[slot]
+                    let c_sz = dae_const_size(cop)
+                    let saved_at_calls = cc.to_u64() * c_sz
+                    if !p_writes[p] {
+                        let direct_extra: u64 = if c_sz > 2 { p_reads[p].to_u64() * (c_sz - 2) } else { 0 }
+                        if direct_extra <= saved_at_calls {
+                            param_plans[slot] = ParamPlan {
+                                action: 2
+                                const_op: cop
+                                is_written: false
+                                read_count: p_reads[p]
+                                needs_local: false
+                            }
+                            this_changed = true
+                            removed_this = true
+                        } else if c_sz + 3 <= saved_at_calls {
+                            param_plans[slot] = ParamPlan {
+                                action: 2
+                                const_op: cop
+                                is_written: true
+                                read_count: p_reads[p]
+                                needs_local: true
+                            }
+                            this_changed = true
+                            removed_this = true
+                        }
+                    } else {
+                        let entry_cost = c_sz + 3
+                        if entry_cost <= saved_at_calls {
+                            param_plans[slot] = ParamPlan {
+                                action: 2
+                                const_op: cop
+                                is_written: true
+                                read_count: p_reads[p]
+                                needs_local: true
+                            }
+                            this_changed = true
+                            removed_this = true
+                        }
+                    }
+                }
+                if !removed_this {
+                    trailing_all_removed = false
+                }
+            }
+        }
+
+        // Check unused single return value elimination
+        let do_drop_res = false
+        if ft.results.len() == 1 && all_calls_dropped[di] && !func_has_outer_br(f) {
+            let ret_count: u32 = 0
+            for pc in 0..f.code.len() {
+                if f.code[pc] == Instr.Return { ret_count += 1 }
+            }
+            if cc >= ret_count + 1 {
+                do_drop_res = true
+                this_changed = true
+            }
+        }
+
+        func_rewritten.push(this_changed)
+        drop_result.push(do_drop_res)
+        if this_changed { any_rewrite = true }
+    }
+
+    if !any_rewrite {
+        return false
+    }
+
+    // --- Step 3: Rewrite ALL call sites across the module BEFORE changing callee types ---
+    for caller_di in 0..n_funcs {
+        let code = m.funcs[caller_di].code
+        let clen = code.len()
+
+        let touches = for pc in 0..clen {
+            if code[pc] is Instr.Call { func_idx } {
+                if func_idx >= num_imp {
+                    let cdi = (func_idx - num_imp).to_u64()
+                    if cdi < n_funcs && func_rewritten[cdi] {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if !touches {
+            continue
+        }
+
+        let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
+        let drop_before: Vec<u32> = Vec.with_capacity<u32>(clen)
+        let drop_after: Vec<u32> = Vec.with_capacity<u32>(clen)
+        for _ in 0..clen {
+            delete_mask.push(false)
+            drop_before.push(0)
+            drop_after.push(0)
+        }
+
+        for pc in 0..clen {
+            if code[pc] is Instr.Call { func_idx } {
+                if func_idx < num_imp { continue }
+                let callee_di = (func_idx - num_imp).to_u64()
+                if callee_di >= n_funcs || !func_rewritten[callee_di] { continue }
+
+                if drop_result[callee_di] && pc + 1 < clen && code[pc + 1] == Instr.Drop {
+                    delete_mask[pc + 1] = true
+                }
+
+                let np = param_counts[callee_di]
+                if np > 0 {
+                    let spans = find_call_arg_spans_partial(code, pc, np, m)
+                    let base = param_offsets[callee_di]
+                    for p in 0..np.to_u64() {
+                        let plan = param_plans[base + p]
+                        if plan.action == 1 || plan.action == 2 {
+                            let sp = spans[p]
+                            if sp.start != NO_SPAN {
+                                if sp.is_pure {
+                                    for k in sp.start..sp.end {
+                                        delete_mask[k] = true
+                                    }
+                                } else {
+                                    drop_after[sp.end - 1] = drop_after[sp.end - 1] + 1
+                                }
+                            } else {
+                                // Trailing unsliced dead param: sits right on top of stack before Call!
+                                drop_before[pc] = drop_before[pc] + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
+        for pc in 0..clen {
+            let nb = drop_before[pc]
+            for _ in 0..nb {
+                new_code.push(Instr.Drop)
+            }
+            if !delete_mask[pc] {
+                new_code.push(code[pc])
+            }
+            let nd = drop_after[pc]
+            for _ in 0..nd {
+                new_code.push(Instr.Drop)
+            }
+        }
+        m.funcs[caller_di].code = move new_code
+    }
+
+    // --- Step 4: Rewrite each modified callee's signature, locals, and body ---
+    for di in 0..n_funcs {
+        if !func_rewritten[di] {
+            continue
+        }
+        let f = clone_func_body(m.funcs[di])
+        let ft = m.types[f.type_idx.to_u64()]
+        let old_params = ft.params.clone()
+        let old_results = ft.results.clone()
+        let np = param_counts[di]
+        let base = param_offsets[di]
+
+        let new_params: Vec<ValType> = []
+        let old_total_locals = np.to_u64() + f.locals.len()
+        let loc_map: Vec<u32> = Vec.with_capacity<u32>(old_total_locals)
+        for _ in 0..old_total_locals { loc_map.push(NO_INDEX) }
+
+        for p in 0..np.to_u64() {
+            let plan = param_plans[base + p]
+            if plan.action == 0 {
+                let ni = new_params.len().to_u32()
+                new_params.push(old_params[p])
+                loc_map[p] = ni
+            }
+        }
+        let new_np = new_params.len().to_u32()
+
+        let new_locals: Vec<ValType> = Vec.with_capacity<ValType>(f.locals.len() + 4)
+        for i in 0..f.locals.len() {
+            loc_map[np.to_u64() + i] = new_np + i.to_u32()
+            new_locals.push(f.locals[i])
+        }
+
+        let init_prefix: Vec<Instr> = []
+        for p in 0..np.to_u64() {
+            let plan = param_plans[base + p]
+            if plan.needs_local {
+                let ni = new_np + new_locals.len().to_u32()
+                new_locals.push(old_params[p])
+                loc_map[p] = ni
+                if plan.action == 2 {
+                    init_prefix.push(plan.const_op)
+                    init_prefix.push(Instr.LocalSet { idx: ni })
+                }
+            }
+        }
+
+        let new_results: Vec<ValType> = if drop_result[di] { [] } else { move old_results }
+        let new_type_idx = find_or_add_func_type(mut m, move new_params, move new_results)
+
+        let old_code = f.code
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(old_code.len() + init_prefix.len() + 4)
+        for k in 0..init_prefix.len() {
+            new_code.push(init_prefix[k])
+        }
+
+        let last_idx = if old_code.len() > 0 { old_code.len() - 1 } else { 0 }
+        let skip_final_drop = last_idx >= 1 && instr_is_terminator(old_code[last_idx - 1])
+        for pc in 0..old_code.len() {
+            let op = old_code[pc]
+            if drop_result[di] && (op == Instr.Return || (pc == last_idx && !skip_final_drop)) {
+                new_code.push(Instr.Drop)
+            }
+            match op {
+                Instr.LocalGet { idx } => {
+                    if idx < np {
+                        let plan = param_plans[base + idx.to_u64()]
+                        if plan.action == 2 && !plan.needs_local {
+                            new_code.push(plan.const_op)
+                        } else {
+                            new_code.push(Instr.LocalGet { idx: loc_map[idx.to_u64()] })
+                        }
+                    } else {
+                        new_code.push(Instr.LocalGet { idx: loc_map[idx.to_u64()] })
+                    }
+                }
+                Instr.LocalSet { idx } => {
+                    new_code.push(Instr.LocalSet { idx: loc_map[idx.to_u64()] })
+                }
+                Instr.LocalTee { idx } => {
+                    new_code.push(Instr.LocalTee { idx: loc_map[idx.to_u64()] })
+                }
+                _ => new_code.push(op)
+            }
+        }
+
+        m.funcs[di] = FuncBody {
+            type_idx: new_type_idx
+            locals: move new_locals
+            code: move new_code
+            br_tables: move f.br_tables
+            v128_consts: move f.v128_consts
+            simd_mem: move f.simd_mem
+            select_types: move f.select_types
+        }
+    }
+
+    true
+}
+
+pub fn pass_dae(mut m: Module) -> bool {
+    let any_changed = false
+    for _ in 0..4 {
+        if !run_dae_round(mut m) {
+            break
+        }
+        any_changed = true
+    }
+    any_changed
+}

@@ -1,0 +1,414 @@
+namespace bloodywasm_opt
+
+priv fn hex_to_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < hex.len() {
+        let hi = hex_nibble_val(hex.byte(i))
+        let lo = hex_nibble_val(hex.byte(i + 1))
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn hex_nibble_val(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 97 && b <= 102 { return b - 97 + 10 }
+    if b >= 65 && b <= 70 { return b - 65 + 10 }
+    0
+}
+
+test "decode encode roundtrip add module" {
+    // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+    let raw = hex_to_bytes("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+    let res = optimize_wasm(raw, OptOptions.for_level(OptLevel.O0))
+    assert res.ok
+    assert res.bytes.len() == raw.len()
+    for i in 0..raw.len() {
+        assert res.bytes[i] == raw[i]
+    }
+    let m = try { decode_module(raw)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert measure_module_bytes(m) == raw.len()
+}
+
+test "canonical minimal leb128 shrinks overlong encodings" {
+    // Type sec size = 7 encoded as 5-byte LEB128 (87 80 80 80 00)
+    let padded = hex_to_bytes("0061736d010000000187808080000160027f7f017f030201000707010361646400000a09010700200020016a0b")
+    let res = optimize_wasm(padded, OptOptions.for_level(OptLevel.O0))
+    assert res.ok
+    assert res.bytes.len() == padded.len() - 4
+    assert res.report.saved_bytes == 4
+}
+
+test "decode rejects invalid magic and truncated module" {
+    let r1 = optimize_wasm([0x00u8, 0x61u8, 0x73u8, 0x6Eu8, 0x01u8, 0x00u8, 0x00u8, 0x00u8], OptOptions.for_level(OptLevel.O2))
+    assert !r1.ok
+    assert !r1.error.is_empty()
+
+    let r2 = optimize_wasm([0x00u8, 0x61u8], OptOptions.for_level(OptLevel.O2))
+    assert !r2.ok
+}
+
+test "block map iterative matching" {
+    let code: Vec<Instr> = [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.I32Const { v: 1 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.Nop
+        Instr.Else
+        Instr.Br { depth: 1 }
+        Instr.End
+        Instr.End
+        Instr.End
+    ]
+    let bm = compute_block_map(code)
+    assert bm.match_end[0] == 7
+    assert bm.match_open[7] == 0
+    assert bm.match_else[2] == 4
+    assert bm.match_end[2] == 6
+    assert bm.match_end[4] == 6
+    assert bm.match_open[6] == 2
+    assert bm.match_open[8] == NO_INDEX
+}
+
+test "deeply nested blocks 600 levels roundtrip iteratively" {
+    let code: Vec<Instr> = []
+    for _ in 0..600 {
+        code.push(Instr.Block { bt: BlockType.Empty })
+    }
+    code.push(Instr.Nop)
+    for _ in 0..600 {
+        code.push(Instr.End)
+    }
+    code.push(Instr.End)
+
+    let m = Module {
+        types: [FuncType { params: [], results: [] }]
+        imports: []
+        funcs: [FuncBody {
+            type_idx: 0
+            locals: []
+            code: move code
+            br_tables: []
+            v128_consts: []
+            simd_mem: []
+            select_types: []
+        }]
+        tables: []
+        memories: []
+        globals: []
+        exports: [ExportEntry { name: "deep", kind: ExportKind.Func, index: 0 }]
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+    let measured = measure_module_bytes(m)
+    let encoded = encode_module(m)
+    assert encoded.len() == measured
+
+    let m2 = try { decode_module(encoded)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert m2.funcs.len() == 1
+    assert m2.funcs[0].code.len() == 1202
+    let bm = compute_block_map(m2.funcs[0].code)
+    assert bm.match_end[0] == 1200
+    assert bm.match_open[1200] == 0
+}
+
+test "full feature roundtrip: multi-value, ref-types, bulk-memory, sign-ext, simd128, custom" {
+    let m = Module {
+        types: [
+            FuncType { params: [ValType.I32, ValType.I64], results: [ValType.I32, ValType.I32] }
+            FuncType { params: [ValType.I32], results: [ValType.I32] }
+        ]
+        imports: [
+            ImportEntry {
+                module: "env"
+                name: "imp_fn"
+                desc: ImportDesc.Func { type_idx: 1 }
+            }
+        ]
+        funcs: [
+            FuncBody {
+                type_idx: 0
+                locals: [ValType.I32, ValType.I32, ValType.I64, ValType.V128, ValType.FuncRef]
+                code: [
+                    // Sign-ext + sat-trunc + constants including boundary LEB128 values
+                    Instr.I32Const { v: -64 }
+                    Instr.I32Extend8S
+                    Instr.I32Const { v: -65 }
+                    Instr.I32Add
+                    Instr.I32Const { v: 2147483647 }
+                    Instr.I32Xor
+                    Instr.I32Const { v: -2147483648 }
+                    Instr.I32Xor
+                    Instr.Drop
+                    Instr.I64Const { v: -9223372036854775808 }
+                    Instr.I64Extend32S
+                    Instr.Drop
+                    Instr.F32Const { bits: 0x3F80_0000 }
+                    Instr.I32TruncSatF32S
+                    Instr.Drop
+                    // Multi-value block
+                    Instr.Block { bt: BlockType.TypeIdx { idx: 0 } }
+                    Instr.LocalGet { idx: 0 }
+                    Instr.LocalGet { idx: 1 }
+                    Instr.Drop
+                    Instr.I32Const { v: 7 }
+                    Instr.End
+                    Instr.Drop
+                    Instr.Drop
+                    // Reference types + typed select + table ops
+                    Instr.RefNull { rt: ValType.FuncRef }
+                    Instr.RefFunc { func_idx: 1 }
+                    Instr.I32Const { v: 1 }
+                    Instr.SelectTyped { idx: 0 }
+                    Instr.RefIsNull
+                    Instr.Drop
+                    Instr.TableSize { table_idx: 0 }
+                    Instr.Drop
+                    // Bulk memory + passive data
+                    Instr.I32Const { v: 0 }
+                    Instr.I32Const { v: 0 }
+                    Instr.I32Const { v: 4 }
+                    Instr.MemoryInit { data_idx: 1, mem_idx: 0 }
+                    Instr.DataDrop { data_idx: 1 }
+                    Instr.I32Const { v: 0 }
+                    Instr.I32Const { v: 0 }
+                    Instr.I32Const { v: 4 }
+                    Instr.MemoryCopy { dst_mem: 0, src_mem: 0 }
+                    // SIMD128 pass-through: v128.const, load, lane, op, store
+                    Instr.SimdConst { sub: 12, idx: 0 }
+                    Instr.I32Const { v: 0 }
+                    Instr.SimdMem { sub: 0, aux_idx: 0 }
+                    Instr.SimdOp { sub: 174 }
+                    Instr.SimdLane { sub: 27, lane: 2 }
+                    Instr.Drop
+                    Instr.I32Const { v: 0 }
+                    Instr.SimdConst { sub: 12, idx: 0 }
+                    Instr.SimdMemLane { sub: 84, aux_idx: 1 }
+                    Instr.Drop
+                    // br_table
+                    Instr.Block { bt: BlockType.Empty }
+                    Instr.I32Const { v: 0 }
+                    Instr.BrTable { table_idx: 0, default_depth: 0 }
+                    Instr.End
+                    // Return two i32 values
+                    Instr.I32Const { v: 1 }
+                    Instr.I32Const { v: 2 }
+                    Instr.End
+                ]
+                br_tables: [[0u32, 0u32]]
+                v128_consts: [V128Bits { lo: 0x0102_0304_0506_0708, hi: 0x1112_1314_1516_1718 }]
+                simd_mem: [
+                    SimdMemArg { align: 4, offset: 16, lane: 0 }
+                    SimdMemArg { align: 0, offset: 32, lane: 5 }
+                ]
+                select_types: [[ValType.FuncRef]]
+            }
+        ]
+        tables: [
+            TableType { elem_type: ValType.FuncRef, limits: Limits { min: 4, max: .Some(8) } }
+        ]
+        memories: [
+            Limits { min: 1, max: .Some(4) }
+        ]
+        globals: [
+            GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 1024 }, Instr.End] }
+        ]
+        exports: [
+            ExportEntry { name: "main", kind: ExportKind.Func, index: 1 }
+            ExportEntry { name: "mem", kind: ExportKind.Memory, index: 0 }
+        ]
+        start: .None
+        elems: [
+            ElemSegment {
+                mode: ElemMode.Active
+                table_idx: 0
+                offset_expr: [Instr.I32Const { v: 0 }, Instr.End]
+                elem_type: ValType.FuncRef
+                use_exprs: false
+                func_idxs: [1u32]
+                init_exprs: []
+            }
+            ElemSegment {
+                mode: ElemMode.Declarative
+                table_idx: 0
+                offset_expr: []
+                elem_type: ValType.FuncRef
+                use_exprs: false
+                func_idxs: [1u32]
+                init_exprs: []
+            }
+        ]
+        data: [
+            DataSegment {
+                mem_idx: 0
+                offset_expr: [Instr.I32Const { v: 64 }, Instr.End]
+                bytes: [1u8, 2u8, 3u8, 4u8]
+                passive: false
+            }
+            DataSegment {
+                mem_idx: 0
+                offset_expr: []
+                bytes: [9u8, 8u8, 7u8, 6u8]
+                passive: true
+            }
+        ]
+        has_data_count: true
+        custom_sections: [
+            CustomSection { name: "producers", data: [1u8, 2u8, 3u8], after_section: 11 }
+        ]
+    }
+
+    let measured = measure_module_bytes(m)
+    let encoded = encode_module(m)
+    assert encoded.len() == measured
+
+    let m2 = try { decode_module(encoded)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert m2.types.len() == 2
+    assert m2.imports.len() == 1
+    assert m2.funcs.len() == 1
+    assert m2.funcs[0].locals.len() == 5
+    assert m2.elems.len() == 2
+    assert m2.data.len() == 2
+    assert m2.has_data_count
+    assert m2.custom_sections.len() == 1
+    assert m2.custom_sections[0].name == "producers"
+    assert m2.custom_sections[0].after_section == 11
+
+    let re_encoded = encode_module(m2)
+    assert re_encoded.len() == encoded.len()
+    for i in 0..encoded.len() {
+        assert re_encoded[i] == encoded[i]
+    }
+}
+
+test "index remapping helpers update all references" {
+    let m = Module {
+        types: [
+            FuncType { params: [], results: [] }
+            FuncType { params: [ValType.I32], results: [ValType.I32] }
+        ]
+        imports: []
+        funcs: [
+            FuncBody {
+                type_idx: 1
+                locals: [ValType.I32]
+                code: [
+                    Instr.LocalGet { idx: 0 }
+                    Instr.LocalSet { idx: 1 }
+                    Instr.GlobalGet { idx: 0 }
+                    Instr.Call { func_idx: 1 }
+                    Instr.Drop
+                    Instr.LocalGet { idx: 1 }
+                    Instr.End
+                ]
+                br_tables: []
+                v128_consts: []
+                simd_mem: []
+                select_types: []
+            }
+            FuncBody {
+                type_idx: 1
+                locals: []
+                code: [Instr.LocalGet { idx: 0 }, Instr.End]
+                br_tables: []
+                v128_consts: []
+                simd_mem: []
+                select_types: []
+            }
+        ]
+        tables: []
+        memories: []
+        globals: [
+            GlobalDef { val_type: ValType.I32, mutable: false, init: [Instr.I32Const { v: 1 }, Instr.End] }
+            GlobalDef { val_type: ValType.I32, mutable: false, init: [Instr.I32Const { v: 2 }, Instr.End] }
+        ]
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .Some(1)
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+
+    remap_func_indices(mut m, [1u32, 0u32])
+    assert m.exports[0].index == 1
+    assert m.start == .Some(0u32)
+    assert m.funcs[0].code[3] == Instr.Call { func_idx: 0 }
+
+    remap_global_indices(mut m, [1u32, 0u32])
+    assert m.funcs[0].code[2] == Instr.GlobalGet { idx: 1 }
+
+    remap_type_indices(mut m, [1u32, 0u32])
+    assert m.funcs[0].type_idx == 0
+
+    remap_local_indices(mut m.funcs[0], [0u32, 2u32])
+    assert m.funcs[0].code[1] == Instr.LocalSet { idx: 2 }
+    assert m.funcs[0].code[5] == Instr.LocalGet { idx: 2 }
+}
+
+test "inspect wasm and wat disassembly" {
+    let raw = hex_to_bytes("0061736d0100000001070160027f7f017f030201000707010361646400000a09010700200020016a0b")
+    let rep = inspect_wasm(raw, true)
+    assert rep.ok
+    assert rep.type_count == 1
+    assert rep.func_count == 1
+    assert rep.export_count == 1
+    assert rep.exports[0].name == "add"
+    assert !rep.wat.is_empty()
+}
+
+test "wat disassembly handles negative constants including i32 min and i64 min" {
+    let m = Module {
+        types: [FuncType { params: [], results: [] }]
+        imports: []
+        funcs: [FuncBody {
+            type_idx: 0
+            locals: []
+            code: [
+                Instr.I32Const { v: -1 }
+                Instr.Drop
+                Instr.I32Const { v: -2147483648 }
+                Instr.Drop
+                Instr.I64Const { v: -1 }
+                Instr.Drop
+                Instr.I64Const { v: -9223372036854775808 }
+                Instr.Drop
+                Instr.End
+            ]
+            br_tables: []
+            v128_consts: []
+            simd_mem: []
+            select_types: []
+        }]
+        tables: []
+        memories: []
+        globals: []
+        exports: []
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+    let wat = disassemble_module_wat(m, 16, 100)
+    assert !wat.is_empty()
+    assert wat.contains("i32.const -1")
+    assert wat.contains("i32.const -2147483648")
+    assert wat.contains("i64.const -9223372036854775808")
+}
+
+test "opt_options_from_flags matches ABI spec" {
+    let o0 = opt_options_from_flags(0)
+    assert o0.level == OptLevel.O0 && !o0.converge && !o0.strip_debug
+
+    let oz = opt_options_from_flags(5 | 0x08 | 0x40 | 0x80)
+    assert oz.level == OptLevel.Oz && oz.converge && oz.strip_debug && oz.strip_producers && oz.strip_target_features && oz.emit_wat
+
+    let oz_keep = opt_options_from_flags(5 | 0x100)
+    assert oz_keep.level == OptLevel.Oz && !oz_keep.strip_debug
+}

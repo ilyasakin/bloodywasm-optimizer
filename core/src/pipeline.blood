@@ -1,0 +1,411 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Optimization Pipeline Orchestrator (-O0 .. -Oz, --converge)
+// Pure Blood, Zero Unsafe, 100% Deterministic.
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum OptLevel {
+    O0
+    O1
+    O2
+    O3
+    Os
+    Oz
+}
+
+@derive(Copy, Eq, Show)
+pub struct OptOptions {
+    level: OptLevel = OptLevel.O2
+    converge: bool = false
+    max_converge_iters: u32 = 16
+    strip_debug: bool = false
+    strip_producers: bool = false
+    strip_target_features: bool = false
+    emit_wat: bool = false
+    wat_max_funcs: u32 = 16
+    wat_max_lines: u32 = 400
+    record_passes: bool = true
+}
+
+pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
+    let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    OptOptions {
+        level
+        converge: false
+        max_converge_iters: 16
+        strip_debug: size_mode
+        strip_producers: size_mode
+        strip_target_features: false
+        emit_wat: false
+        wat_max_funcs: 16
+        wat_max_lines: 400
+        record_passes: true
+    }
+}
+
+pub fn opt_level_name(level: OptLevel) -> str {
+    match level {
+        OptLevel.O0 => "O0"
+        OptLevel.O1 => "O1"
+        OptLevel.O2 => "O2"
+        OptLevel.O3 => "O3"
+        OptLevel.Os => "Os"
+        OptLevel.Oz => "Oz"
+    }
+}
+
+// Shared Wasm/CLI/SDK bitflag decoder (matches platform ABI #9):
+//   bits 0..2 (0x07): level (0=O0, 1=O1, 2=O2, 3=O3, 4=Os, 5=Oz)
+//   bit 3 (0x08): CONVERGE
+//   bit 4 (0x10): STRIP_DEBUG
+//   bit 5 (0x20): STRIP_PRODUCERS
+//   bit 6 (0x40): STRIP_TARGET_FEATURES
+//   bit 7 (0x80): EMIT_WAT
+//   bit 8 (0x100): KEEP_DEBUG (overrides default -Os/-Oz debug stripping)
+pub fn opt_options_from_flags(flags: u32) -> OptOptions {
+    let level = match flags & 0x07 {
+        0 => OptLevel.O0
+        1 => OptLevel.O1
+        2 => OptLevel.O2
+        3 => OptLevel.O3
+        4 => OptLevel.Os
+        5 => OptLevel.Oz
+        _ => OptLevel.O2
+    }
+    let opts = OptOptions.for_level(level)
+    if (flags & 0x08) != 0 { opts.converge = true }
+    if (flags & 0x10) != 0 { opts.strip_debug = true }
+    if (flags & 0x20) != 0 { opts.strip_producers = true }
+    if (flags & 0x40) != 0 { opts.strip_target_features = true }
+    if (flags & 0x80) != 0 { opts.emit_wat = true }
+    if (flags & 0x100) != 0 { opts.strip_debug = false }
+    opts
+}
+
+priv fn record_pass(
+    mut passes: Vec<PassStat>,
+    name: str,
+    bytes_before: u64,
+    bytes_after: u64,
+    changed: bool,
+    record: bool,
+) {
+    if !record {
+        return ()
+    }
+    passes.push(PassStat {
+        name: name.clone()
+        bytes_before
+        bytes_after
+        delta: bytes_after.to_i64() - bytes_before.to_i64()
+        changed
+    })
+}
+
+priv fn run_one_iteration(
+    mut m: Module,
+    opts: OptOptions,
+    mut passes: Vec<PassStat>,
+    start_bytes: u64,
+) -> (bool, u64) {
+    let any_changed = false
+    let lvl = opts.level
+    let rec = opts.record_passes
+    let cur_bytes = start_bytes
+
+    if opts.strip_debug || opts.strip_producers || opts.strip_target_features {
+        let before = cur_bytes
+        let ch = pass_strip_custom(mut m, opts)
+        if ch {
+            any_changed = true
+            if rec { cur_bytes = measure_module_bytes(m) }
+        }
+        record_pass(mut passes, "strip-custom", before, cur_bytes, ch, rec)
+    }
+
+    if lvl == OptLevel.O0 {
+        if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
+        return (any_changed, cur_bytes)
+    }
+
+    // 1. Fast whole-module cleanup: globals + DCE
+    {
+        let before = cur_bytes
+        let ch = pass_simplify_globals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "simplify-globals", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_module_dce(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "module-dce", before, cur_bytes, ch, rec)
+    }
+
+    // 2. Function-body core optimizations
+    {
+        let before = cur_bytes
+        let ch = pass_vacuum_dce(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "vacuum-dce", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_precompute_and_peephole(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "precompute-peephole", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_simplify_control_flow(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "simplify-control-flow", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_simplify_locals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "simplify-locals", before, cur_bytes, ch, rec)
+    }
+
+    if lvl == OptLevel.O1 {
+        let before = cur_bytes
+        let ch = pass_coalesce_and_reorder_locals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "coalesce-reorder-locals", before, cur_bytes, ch, rec)
+
+        let before2 = cur_bytes
+        let ch2 = pass_dedup_types(mut m)
+        if ch2 { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "dedup-types", before2, cur_bytes, ch2, rec)
+        if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
+        return (any_changed, cur_bytes)
+    }
+
+    // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Inlining, ICF, Post-cleanup
+    {
+        let before = cur_bytes
+        let ch = pass_dae(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "dae", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_inlining(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "inlining", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_simplify_globals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "simplify-globals-post", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_precompute_and_peephole(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "precompute-peephole-post", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_simplify_control_flow(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "simplify-control-flow-post", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_vacuum_dce(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "vacuum-dce-post", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_simplify_locals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "simplify-locals-post", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_coalesce_and_reorder_locals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "coalesce-reorder-locals", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_icf(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "icf", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_module_dce(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "module-dce-post", before, cur_bytes, ch, rec)
+    }
+
+    // 4. Final canonicalization: types, data packing, frequency reordering
+    {
+        let before = cur_bytes
+        let ch = pass_dedup_types(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "dedup-types", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_memory_packing(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "memory-packing", before, cur_bytes, ch, rec)
+    }
+    {
+        let before = cur_bytes
+        let ch = pass_reorder_funcs_globals(mut m)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "reorder-funcs-globals", before, cur_bytes, ch, rec)
+    }
+
+    if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
+    (any_changed, cur_bytes)
+}
+
+pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
+    let original_bytes = bytes.len()
+    let sections_before = scan_raw_sections(bytes)
+
+    let m = try {
+        decode_module(bytes)?
+    } catch {
+        DecodeError { message } => {
+            let rep = OptReport {
+                ok: false
+                error: message.clone()
+                level: opt_level_name(options.level)
+                converge: options.converge
+                original_bytes
+            }
+            let rj = std.json.encode(rep)
+            return OptResult {
+                ok: false
+                error: message
+                bytes: []
+                report: move rep
+                report_json: rj
+            }
+        }
+    }
+
+    let funcs_before = m.funcs.len().to_u32()
+    let instrs_before = count_module_instrs(m)
+    let wat_before = if options.emit_wat {
+        disassemble_module_wat(m, options.wat_max_funcs, options.wat_max_lines)
+    } else {
+        ""
+    }
+
+    let passes: Vec<PassStat> = []
+    let canonical_bytes = measure_module_bytes(m)
+    if canonical_bytes != original_bytes {
+        record_pass(mut passes, "canonical-leb128", original_bytes, canonical_bytes, true, options.record_passes)
+    }
+
+    let cur_bytes = canonical_bytes
+    let max_iters: u32 = if options.converge && options.level != OptLevel.O0 {
+        if options.max_converge_iters == 0 { 1 } else if options.max_converge_iters > 16 { 16 } else { options.max_converge_iters }
+    } else {
+        1
+    }
+
+    let iterations: u32 = 0
+    let has_best = false
+    let best_bytes_len: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let best_out: Vec<u8> = []
+    let best_sections: Vec<SectionStat> = []
+    let best_funcs: u32 = funcs_before
+    let best_instrs: u64 = instrs_before
+    let best_wat = ""
+
+    for iter in 0..max_iters {
+        iterations = iter + 1
+        let iter_start_bytes = cur_bytes
+        let (changed, next_bytes) = run_one_iteration(mut m, options, mut passes, cur_bytes)
+        cur_bytes = next_bytes
+
+        if !options.converge {
+            break
+        }
+
+        // Monotonic convergence guard: snapshot best encoded output whenever strictly smaller,
+        // and stop immediately without regressing if an iteration does not shrink.
+        if !has_best || cur_bytes < best_bytes_len {
+            let (snap_bytes, snap_secs) = encode_module_with_stats(m)
+            best_bytes_len = snap_bytes.len()
+            best_out = move snap_bytes
+            best_sections = move snap_secs
+            best_funcs = m.funcs.len().to_u32()
+            best_instrs = count_module_instrs(m)
+            if options.emit_wat {
+                best_wat = disassemble_module_wat(m, options.wat_max_funcs, options.wat_max_lines)
+            }
+            has_best = true
+            if !changed || cur_bytes >= iter_start_bytes {
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    let (out_bytes, sections_after, funcs_after, instrs_after, wat_after) = if has_best {
+        (move best_out, move best_sections, best_funcs, best_instrs, best_wat)
+    } else {
+        let fa = m.funcs.len().to_u32()
+        let ia = count_module_instrs(m)
+        let wa = if options.emit_wat {
+            disassemble_module_wat(m, options.wat_max_funcs, options.wat_max_lines)
+        } else {
+            ""
+        }
+        let (ob, sa) = encode_module_with_stats(m)
+        (move ob, move sa, fa, ia, wa)
+    }
+
+    let optimized_bytes = out_bytes.len()
+    let saved_bytes = original_bytes.to_i64() - optimized_bytes.to_i64()
+    let saved_percent_x100: i64 = if original_bytes > 0 {
+        (saved_bytes * 10000) / original_bytes.to_i64()
+    } else {
+        0
+    }
+
+    let rep = OptReport {
+        ok: true
+        error: ""
+        level: opt_level_name(options.level)
+        converge: options.converge
+        iterations
+        original_bytes
+        optimized_bytes
+        saved_bytes
+        saved_percent_x100
+        funcs_before
+        funcs_after
+        instrs_before
+        instrs_after
+        sections_before: move sections_before
+        sections_after: move sections_after
+        passes: move passes
+        wat_before
+        wat_after
+    }
+    let report_json = std.json.encode(rep)
+
+    OptResult {
+        ok: true
+        error: ""
+        bytes: move out_bytes
+        report: move rep
+        report_json
+    }
+}

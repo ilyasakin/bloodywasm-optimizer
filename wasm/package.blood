@@ -1,0 +1,26 @@
+Package {
+    name: "bloodywasm_opt.wasm"
+    version: "1.0.0"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "abi_version"
+            "create"
+            "destroy"
+            "optimize_wasm"
+            "last_output_len"
+            "copy_output"
+            "free_output"
+            "inspect_wasm"
+            "last_report_json_len"
+            "last_report_json"
+            "last_wat_len"
+            "last_wat"
+            "last_error_len"
+            "last_error"
+        ]
+    }
+    deps: [
+        Dep { name: "bloodywasm_opt", caps: [] }
+    ]
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "bloodywasm_opt"
+    version: "1.0.0"
+    caps: []
+}

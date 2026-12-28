@@ -1,0 +1,423 @@
+#!/usr/bin/env node
+/**
+ * Comprehensive Zero-Dependency Test Suite for `bloodywasm-optimizer` JS/TS ESM SDK.
+ *
+ * Covers:
+ *  - Zero-import security gate (`WebAssembly.Module.imports(mod).length === 0`)
+ *  - Rejection of synthetic Wasm binaries containing host imports
+ *  - Multi-source loading (auto-load, Uint8Array, ArrayBuffer, WebAssembly.Module, URL, file path)
+ *  - `inspectWasm` structural telemetry & section scanner accuracy
+ *  - `optimizeWasm` across ALL optimization levels (`O0`, `O1`, `O2`, `O3`, `Os`, `Oz`) + `converge`
+ *  - Strip flags (`stripDebug`, `stripProducers`, `stripTargetFeatures`) & `emitWat`
+ *  - Semantic preservation via live V8 `WebAssembly.instantiate` execution before vs after optimization
+ *  - Error handling on invalid / truncated / malformed Wasm bytes (without poisoning subsequent calls)
+ *  - Automatic Wasm trap recovery (`WebAssembly.RuntimeError` -> fresh clean re-instantiation)
+ *  - Strict SHA-256 determinism across repeated runs and independent optimizer instances
+ */
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import {
+  BloodyWasmOptimizer,
+  BloodyWasmOptimizerError,
+  OPTIMIZATION_LEVELS,
+  createOptimizer,
+  inspectWasm,
+  optimizeWasm,
+} from './index.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(__dirname, '..', '..');
+const distWasmPath = resolve(repoRoot, 'dist', 'bloodywasm-optimizer.wasm');
+
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function encodeU32Leb(val) {
+  const out = [];
+  let v = val >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return out;
+}
+
+function encodeS32Leb(val) {
+  const out = [];
+  let v = val | 0;
+  let more = true;
+  while (more) {
+    let b = v & 0x7f;
+    v >>= 7;
+    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
+      more = false;
+    } else {
+      b |= 0x80;
+    }
+    out.push(b);
+  }
+  return out;
+}
+
+function makeSection(id, payload) {
+  return [id, ...encodeU32Leb(payload.length), ...payload];
+}
+
+function makeCustomSection(name, bodyBytes) {
+  const nameBytes = Array.from(new TextEncoder().encode(name));
+  return makeSection(0, [...encodeU32Leb(nameBytes.length), ...nameBytes, ...bodyBytes]);
+}
+
+/**
+ * Build a valid, unoptimized test `.wasm` module containing:
+ *  - Duplicate function types
+ *  - Exported `compute(i32) -> i32` with constant-foldable math, dead nop, redundant locals, dead branch
+ *  - Unreachable dead helper function
+ *  - Custom `name` and `producers` sections
+ */
+function buildSampleUnoptimizedWasm() {
+  // Type section: 2 identical types (i32) -> i32, plus () -> i32
+  const typeSection = makeSection(1, [
+    3, // 3 types
+    0x60, 1, 0x7f, 1, 0x7f, // type 0: (i32) -> i32
+    0x60, 1, 0x7f, 1, 0x7f, // type 1: duplicate (i32) -> i32
+    0x60, 0, 1, 0x7f, // type 2: () -> i32
+  ]);
+
+  // Function section: func 0 (type 0), func 1 (type 1, dead), func 2 (type 2, exported const)
+  const funcSection = makeSection(3, [3, 0, 1, 2]);
+
+  // Memory section: 1 page min
+  const memSection = makeSection(5, [1, 0x00, 1]);
+
+  // Export section: export "compute" -> func 0, "answer" -> func 2
+  const expCompute = Array.from(new TextEncoder().encode('compute'));
+  const expAnswer = Array.from(new TextEncoder().encode('answer'));
+  const exportSection = makeSection(7, [
+    2,
+    expCompute.length, ...expCompute, 0x00, 0,
+    expAnswer.length, ...expAnswer, 0x00, 2,
+  ]);
+
+  // Body 0: (param i32) (local i32 i32) -> ((x + 0) + (20 + 22))
+  const body0Code = [
+    1, 2, 0x7f, // 2 extra i32 locals (local 1, local 2)
+    0x01, // nop
+    0x20, 0, // local.get 0
+    0x41, ...encodeS32Leb(0), // i32.const 0
+    0x6a, // i32.add
+    0x21, 1, // local.set 1
+    0x20, 1, // local.get 1
+    0x41, ...encodeS32Leb(20), // i32.const 20
+    0x41, ...encodeS32Leb(22), // i32.const 22
+    0x6a, // i32.add
+    0x6a, // i32.add
+    0x01, // nop
+    0x0b, // end
+  ];
+
+  // Body 1: dead function never called or exported
+  const body1Code = [
+    0,
+    0x20, 0,
+    0x41, ...encodeS32Leb(999),
+    0x6c, // i32.mul
+    0x0b,
+  ];
+
+  // Body 2: () -> i32 returning (6 * 7)
+  const body2Code = [
+    0,
+    0x41, ...encodeS32Leb(6),
+    0x41, ...encodeS32Leb(7),
+    0x6c, // i32.mul
+    0x0b,
+  ];
+
+  const codeSection = makeSection(10, [
+    3,
+    ...encodeU32Leb(body0Code.length), ...body0Code,
+    ...encodeU32Leb(body1Code.length), ...body1Code,
+    ...encodeU32Leb(body2Code.length), ...body2Code,
+  ]);
+
+  // Active data segment with leading & trailing zeros
+  const dataPayload = [
+    1, // 1 segment
+    0, // mem 0 active
+    0x41, ...encodeS32Leb(16), 0x0b, // offset 16
+    20, // 20 bytes
+    0, 0, 0, 0, 0, 0, 0x42, 0x4c, 0x4f, 0x4f, 0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ];
+  const dataSection = makeSection(11, dataPayload);
+
+  // Custom debug & producers sections
+  const nameCustom = makeCustomSection('name', [1, 2, 3, 4, 5, 6, 7, 8]);
+  const producersCustom = makeCustomSection('producers', [1, 8, 108, 97, 110, 103, 117, 97, 103, 101]);
+
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSection,
+    ...funcSection,
+    ...memSection,
+    ...exportSection,
+    ...codeSection,
+    ...dataSection,
+    ...nameCustom,
+    ...producersCustom,
+  ]);
+}
+
+/**
+ * Build a minimal valid Wasm module that declares 1 host import (used to verify
+ * that `createOptimizer()` strictly rejects any Wasm module with non-zero imports).
+ */
+function buildWasmWithOneImport() {
+  const typeSection = makeSection(1, [1, 0x60, 0, 0]);
+  const importSection = makeSection(2, [
+    1,
+    3, 0x65, 0x6e, 0x76, // "env"
+    4, 0x68, 0x6f, 0x6f, 0x6b, // "hook"
+    0x00, 0, // func type 0
+  ]);
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSection,
+    ...importSection,
+  ]);
+}
+
+let passed = 0;
+async function test(name, fn) {
+  const t0 = performance.now();
+  await fn();
+  const dt = (performance.now() - t0).toFixed(1);
+  passed += 1;
+  console.log(`  PASS  ${name} (${dt} ms)`);
+}
+
+async function main() {
+  console.log('bloodywasm-optimizer JS/TS SDK Test Suite');
+  console.log('=========================================');
+
+  assert.ok(
+    existsSync(distWasmPath),
+    `Missing ${distWasmPath}. Build with ./scripts/build.sh first.`
+  );
+
+  const optimizerWasmBytes = new Uint8Array(readFileSync(distWasmPath));
+  const sampleWasm = buildSampleUnoptimizedWasm();
+  assert.ok(WebAssembly.validate(sampleWasm), 'Synthetic sample Wasm must be valid');
+
+  let opt;
+
+  await test('loads dist/bloodywasm-optimizer.wasm and verifies 0 host imports', async () => {
+    opt = await createOptimizer();
+    assert.ok(opt instanceof BloodyWasmOptimizer);
+    assert.equal(opt.abiVersion, 1, 'Expected ABI version 1');
+    assert.ok(opt.module instanceof WebAssembly.Module);
+    assert.equal(WebAssembly.Module.imports(opt.module).length, 0, 'Must have 0 host imports');
+    assert.equal(opt.imports.length, 0);
+    assert.ok(opt.wasmBytesLength > 0 && opt.wasmBytesLength < 1024 * 1024, 'Must be sub-1MB');
+  });
+
+  await test('rejects any Wasm module that declares host imports', async () => {
+    const withImport = buildWasmWithOneImport();
+    await assert.rejects(
+      () => createOptimizer(withImport),
+      (err) => err instanceof BloodyWasmOptimizerError && /0 host imports/i.test(err.message)
+    );
+  });
+
+  await test('supports all wasmSource loading modes (Uint8Array, ArrayBuffer, Module, URL, path)', async () => {
+    const o1 = await createOptimizer(optimizerWasmBytes);
+    assert.equal(o1.imports.length, 0);
+
+    const o2 = await createOptimizer(optimizerWasmBytes.buffer);
+    assert.equal(o2.imports.length, 0);
+
+    const compiled = await WebAssembly.compile(optimizerWasmBytes);
+    const o3 = await createOptimizer(compiled);
+    assert.equal(o3.wasmBytesLength, null);
+
+    const o4 = await createOptimizer(pathToFileURL(distWasmPath));
+    assert.equal(o4.wasmBytesLength, optimizerWasmBytes.byteLength);
+
+    const o5 = await createOptimizer(distWasmPath);
+    assert.equal(o5.wasmBytesLength, optimizerWasmBytes.byteLength);
+  });
+
+  await test('inspectWasm returns valid structural counts and section breakdown', async () => {
+    const info = await inspectWasm(sampleWasm, { emitWat: true });
+    assert.equal(info.size, sampleWasm.byteLength);
+    assert.equal(info.valid, true);
+    assert.equal(info.typeCount, 3);
+    assert.equal(info.functionCount, 3);
+    assert.equal(info.exportCount, 2);
+    assert.ok(info.totalInstructions > 0, 'Expected non-zero instruction count');
+    assert.ok(info.exports.some((e) => e.name === 'compute'), 'Expected export "compute"');
+    assert.ok(info.sections.length >= 6, `Expected >= 6 sections, got ${info.sections.length}`);
+    assert.ok(info.customSectionCount >= 2, 'Should report custom sections');
+    assert.ok(typeof info.wat === 'string' && info.wat.includes('(module'), 'Expected WAT output');
+  });
+
+  await test('optimizeWasm works across all levels O0..Oz + converge and preserves semantics', async () => {
+    const origInst = await WebAssembly.instantiate(sampleWasm, {});
+    const origVal = origInst.instance.exports.compute(100);
+    const origAns = origInst.instance.exports.answer();
+    assert.equal(origVal, 142);
+    assert.equal(origAns, 42);
+
+    for (const level of OPTIMIZATION_LEVELS) {
+      const res = await optimizeWasm(sampleWasm, {
+        level,
+        converge: level === 'Oz',
+        stripDebug: level === 'Os' || level === 'Oz',
+        stripProducers: level === 'Os' || level === 'Oz',
+        emitWat: level === 'Oz',
+      });
+
+      assert.ok(res.bytes instanceof Uint8Array);
+      assert.equal(res.originalSize, sampleWasm.byteLength);
+      assert.equal(res.optimizedSize, res.bytes.byteLength);
+      assert.equal(res.savedBytes, res.originalSize - res.optimizedSize);
+      assert.ok(res.elapsedMs >= 0);
+      assert.equal(res.report.level, level);
+      assert.ok(Array.isArray(res.report.sections));
+      assert.ok(WebAssembly.validate(res.bytes), `Optimized output at -${level} failed V8 validate`);
+
+      const optInst = await WebAssembly.instantiate(res.bytes, {});
+      assert.equal(optInst.instance.exports.compute(100), origVal, `compute(100) mismatch at -${level}`);
+      assert.equal(optInst.instance.exports.compute(-50), 100 - 50 - 100 + 42, `compute(-50) mismatch at -${level}`);
+      assert.equal(optInst.instance.exports.answer(), origAns, `answer() mismatch at -${level}`);
+    }
+
+    const oz = opt.optimize(sampleWasm, { level: 'Oz', converge: true });
+    assert.ok(
+      oz.optimizedSize < sampleWasm.byteLength,
+      `Expected -Oz to shrink sample Wasm (${oz.optimizedSize} vs ${sampleWasm.byteLength})`
+    );
+  });
+
+  await test('handles empty and malformed Wasm bytes cleanly without poisoning instance', async () => {
+    assert.throws(
+      () => opt.optimize(new Uint8Array(0), { level: 'Oz' }),
+      (err) => err instanceof BloodyWasmOptimizerError
+    );
+    const garbage = new Uint8Array([0xde, 0xad, 0xbe, 0xef, 0x00, 0x01]);
+    assert.throws(
+      () => opt.optimize(garbage, { level: 'Oz' }),
+      (err) => err instanceof BloodyWasmOptimizerError
+    );
+    assert.throws(
+      () => opt.inspect(new Uint8Array([0x00, 0x61, 0x73])),
+      (err) => err instanceof BloodyWasmOptimizerError
+    );
+
+    // Subsequent valid optimization must still succeed cleanly
+    const ok = opt.optimize(sampleWasm, { level: 'O2', emitWat: true });
+    assert.ok(WebAssembly.validate(ok.bytes));
+    if (ok.wat !== undefined) {
+      assert.ok(ok.wat.includes('(module'), 'Expected WAT output to contain "(module"');
+    }
+  });
+
+  await test('automatic Wasm trap recovery re-instantiates cleanly from cached Module', async () => {
+    const recoveryOpt = await createOptimizer(optimizerWasmBytes);
+    const originalInstance = recoveryOpt._instance;
+    const origExport = recoveryOpt._e.optimize_wasm;
+
+    // Simulate a WebAssembly.RuntimeError trap (e.g. unreachable / OOM) during optimize_wasm
+    recoveryOpt._e = {
+      ...recoveryOpt._e,
+      optimize_wasm() {
+        throw new WebAssembly.RuntimeError('simulated unreachable trap');
+      },
+    };
+
+    assert.throws(
+      () => recoveryOpt.optimize(sampleWasm, { level: 'Oz' }),
+      (err) =>
+        err instanceof BloodyWasmOptimizerError &&
+        err.cause instanceof WebAssembly.RuntimeError &&
+        /recovered cleanly/i.test(err.message)
+    );
+
+    assert.equal(recoveryOpt.recoveryCount, 1, 'Expected recoveryCount to increment to 1');
+    assert.notEqual(
+      recoveryOpt._instance,
+      originalInstance,
+      'Expected a brand-new WebAssembly.Instance after trap recovery'
+    );
+    assert.equal(typeof origExport, 'function');
+
+    // Next real call must work cleanly on the recovered instance
+    const postTrap = recoveryOpt.optimize(sampleWasm, { level: 'Oz' });
+    assert.ok(WebAssembly.validate(postTrap.bytes));
+    const inst = await WebAssembly.instantiate(postTrap.bytes, {});
+    assert.equal(inst.instance.exports.compute(5), 47);
+  });
+
+  await test('byte-for-byte SHA-256 determinism across repeated runs and fresh instances', async () => {
+    const r1 = opt.optimize(sampleWasm, { level: 'Oz', converge: true });
+    const r2 = opt.optimize(sampleWasm, { level: 'Oz', converge: true });
+    const freshOpt = await createOptimizer(optimizerWasmBytes);
+    const r3 = freshOpt.optimize(sampleWasm, { level: 'Oz', converge: true });
+
+    const h1 = sha256(r1.bytes);
+    const h2 = sha256(r2.bytes);
+    const h3 = sha256(r3.bytes);
+    assert.equal(h1, h2, 'Repeated runs must be SHA-256 identical');
+    assert.equal(h1, h3, 'Independent instances must be SHA-256 identical');
+  });
+
+  await test('self-optimizes bloodywasm-optimizer.wasm with emitWat and pass telemetry', async () => {
+    const res = opt.optimize(optimizerWasmBytes, {
+      level: 'Oz',
+      stripDebug: true,
+      stripProducers: true,
+      emitWat: true,
+    });
+    assert.ok(WebAssembly.validate(res.bytes), 'Self-optimized Wasm must validate');
+    assert.ok(res.optimizedSize < res.originalSize, 'Self-optimization must shrink binary');
+    assert.ok(res.report.passes.length > 0, 'Expected non-empty pass report');
+    assert.ok(res.report.sections.length > 0, 'Expected non-empty section diff');
+    assert.ok(typeof res.wat === 'string' && res.wat.includes('(module'), 'Expected WAT output');
+
+    const selfMod = await WebAssembly.compile(res.bytes);
+    assert.equal(WebAssembly.Module.imports(selfMod).length, 0, 'Self-optimized Wasm must keep 0 imports');
+  });
+
+  await test('supports reset() and dispose() lifecycle', async () => {
+    const lifeOpt = await createOptimizer(optimizerWasmBytes);
+    const beforeInst = lifeOpt._instance;
+    lifeOpt.reset();
+    assert.notEqual(lifeOpt._instance, beforeInst, 'reset() must create a fresh Wasm instance');
+    const ok = lifeOpt.optimize(sampleWasm, { level: 'O1' });
+    assert.ok(WebAssembly.validate(ok.bytes));
+    lifeOpt.dispose();
+    assert.throws(
+      () => lifeOpt.optimize(sampleWasm, { level: 'O1' }),
+      (err) => err instanceof BloodyWasmOptimizerError && /disposed/i.test(err.message)
+    );
+  });
+
+  await test('validates option type checking', async () => {
+    assert.throws(() => opt.optimize(sampleWasm, { level: 'O9' }), TypeError);
+    assert.throws(() => opt.optimize('not-bytes'), TypeError);
+  });
+
+  console.log(`\nALL ${passed} SDK TESTS PASSED.`);
+}
+
+main().catch((err) => {
+  console.error('\nSDK TEST FAILURE:', err);
+  process.exit(1);
+});

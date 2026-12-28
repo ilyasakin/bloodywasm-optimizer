@@ -1,0 +1,382 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Comprehensive Unit Tests for All 9 Whole-Module Optimization Passes
+// ============================================================================
+
+priv fn empty_test_module() -> Module {
+    Module {
+        types: []
+        imports: []
+        funcs: []
+        tables: []
+        memories: []
+        globals: []
+        exports: []
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+}
+
+priv fn make_func(type_idx: u32, move locals: Vec<ValType>, move code: Vec<Instr>) -> FuncBody {
+    FuncBody {
+        type_idx
+        locals: move locals
+        code: move code
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+}
+
+test "mod pass_strip_custom strips debug/producers/target_features selectively" {
+    let m = empty_test_module()
+    m.custom_sections.push(CustomSection { name: "name", data: [1, 2], after_section: 10 })
+    m.custom_sections.push(CustomSection { name: ".debug_info", data: [3, 4], after_section: 10 })
+    m.custom_sections.push(CustomSection { name: "sourceMappingURL", data: [5], after_section: 10 })
+    m.custom_sections.push(CustomSection { name: "producers", data: [6], after_section: 10 })
+    m.custom_sections.push(CustomSection { name: "target_features", data: [7], after_section: 10 })
+    m.custom_sections.push(CustomSection { name: "user_meta", data: [8, 9], after_section: 10 })
+
+    let opts = OptOptions.for_level(OptLevel.Oz)
+    let ch = pass_strip_custom(mut m, opts)
+    assert ch
+    // -Oz strips debug + producers, keeps target_features and user_meta
+    assert m.custom_sections.len() == 2
+    assert m.custom_sections[0].name == "target_features"
+    assert m.custom_sections[1].name == "user_meta"
+
+    opts.strip_target_features = true
+    let ch2 = pass_strip_custom(mut m, opts)
+    assert ch2
+    assert m.custom_sections.len() == 1
+    assert m.custom_sections[0].name == "user_meta"
+}
+
+test "mod pass_module_dce removes dead funcs globals memories passive data and preserves imports/roots" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [], results: [ValType.I32] })
+    // Imported func 0 (must always stay at index 0)
+    m.imports.push(ImportEntry { module: "env", name: "imp", desc: ImportDesc.Func { type_idx: 0 } })
+    // Defined func 1 (dead)
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 11 }, Instr.End]))
+    // Defined func 2 (exported, reads global 1 and calls func 3)
+    m.funcs.push(make_func(0, [], [Instr.GlobalGet { idx: 1 }, Instr.Call { func_idx: 3 }, Instr.I32Add, Instr.End]))
+    // Defined func 3 (live via func 2)
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 7 }, Instr.End]))
+
+    // Global 0 (dead), Global 1 (live)
+    m.globals.push(GlobalDef { val_type: ValType.I32, mutable: false, init: [Instr.I32Const { v: 99 }, Instr.End] })
+    m.globals.push(GlobalDef { val_type: ValType.I32, mutable: false, init: [Instr.I32Const { v: 5 }, Instr.End] })
+
+    // Dead unreferenced memory + dead passive data segment
+    m.memories.push(Limits { min: 1, max: .None })
+    m.data.push(DataSegment { mem_idx: 0, offset_expr: [], bytes: [1, 2, 3], passive: true })
+
+    m.exports.push(ExportEntry { name: "main", kind: ExportKind.Func, index: 2 })
+
+    let ch = pass_module_dce(mut m)
+    assert ch
+    assert m.imports.len() == 1
+    assert m.funcs.len() == 2
+    assert m.globals.len() == 1
+    assert m.memories.is_empty()
+    assert m.data.is_empty()
+    // Exported func moved from 2 -> 1; its call target moved 3 -> 2; global moved 1 -> 0
+    assert m.exports[0].index == 1
+    assert m.funcs[0].code[0] == (Instr.GlobalGet { idx: 0 })
+    assert m.funcs[0].code[1] == (Instr.Call { func_idx: 2 })
+
+    // Roundtrip encode -> decode must succeed
+    let bytes = encode_module(m)
+    let decoded = try { decode_module(bytes)? } catch { DecodeError { .. } => { assert false; empty_test_module() } }
+    assert decoded.funcs.len() == 2
+}
+
+test "mod pass_dedup_types deduplicates drops unused and normalizes simple blocktypes" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [], results: [] })                  // 0: unused after blocktype norm
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 1: used
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 2: dup of 1
+    m.types.push(FuncType { params: [ValType.F64], results: [] })       // 3: unused
+
+    m.funcs.push(make_func(2, [], [
+        Instr.Block { bt: BlockType.TypeIdx { idx: 0 } }
+        Instr.End
+        Instr.LocalGet { idx: 0 }
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "id", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_dedup_types(mut m)
+    assert ch
+    assert m.types.len() == 1
+    assert m.funcs[0].type_idx == 0
+    assert m.funcs[0].code[0] == (Instr.Block { bt: BlockType.Empty })
+}
+
+test "mod pass_icf folds leaf duplicates callers fixed-point and self-recursive funcs" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+
+    // func 0 & func 1: identical leaves
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    // func 2 calls func 0; func 3 calls func 1 -> become identical in round 2!
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 1 }, Instr.End]))
+    // func 4 & func 5: isomorphic self-recursive functions
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 4 }, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 5 }, Instr.End]))
+
+    m.exports.push(ExportEntry { name: "c1", kind: ExportKind.Func, index: 2 })
+    m.exports.push(ExportEntry { name: "c2", kind: ExportKind.Func, index: 3 })
+    m.exports.push(ExportEntry { name: "r1", kind: ExportKind.Func, index: 4 })
+    m.exports.push(ExportEntry { name: "r2", kind: ExportKind.Func, index: 5 })
+
+    let ch = pass_icf(mut m)
+    assert ch
+    // 6 funcs -> 3 funcs (leaf, caller, self-recursive)
+    assert m.funcs.len() == 3
+    assert m.exports[0].index == m.exports[1].index
+    assert m.exports[2].index == m.exports[3].index
+}
+
+test "mod pass_simplify_globals inlines constant globals and preserves mutable stack pointer" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [], results: [ValType.I32] })
+    // global 0: internal mutable, never written -> becomes immutable & inlined!
+    m.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 42 }, Instr.End] })
+    // global 1: internal mutable stack pointer, written with non-init value -> MUST stay mutable!
+    m.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 1024 }, Instr.End] })
+    // global 2: exported mutable -> MUST stay mutable!
+    m.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 7 }, Instr.End] })
+
+    m.funcs.push(make_func(0, [], [
+        Instr.GlobalGet { idx: 1 }
+        Instr.I32Const { v: 16 }
+        Instr.I32Sub
+        Instr.GlobalSet { idx: 1 }
+        Instr.GlobalGet { idx: 0 }
+        Instr.GlobalGet { idx: 2 }
+        Instr.I32Add
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "f", kind: ExportKind.Func, index: 0 })
+    m.exports.push(ExportEntry { name: "g_exp", kind: ExportKind.Global, index: 2 })
+
+    let ch = pass_simplify_globals(mut m)
+    assert ch
+    assert !m.globals[0].mutable
+    assert m.globals[1].mutable
+    assert m.globals[2].mutable
+    // GlobalGet(0) was replaced by I32Const(42); GlobalGet(2) stayed GlobalGet(2)
+    assert m.funcs[0].code[4] == (Instr.I32Const { v: 42 })
+    assert m.funcs[0].code[5] == (Instr.GlobalGet { idx: 2 })
+}
+
+test "mod pass_inlining inlines single-caller early-return and loop zero-init soundly" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0: (i32) -> i32
+    // func 0 (caller): loops calling func 1
+    m.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.Call { func_idx: 1 }
+        Instr.Drop
+        Instr.End
+        Instr.LocalGet { idx: 0 }
+        Instr.Call { func_idx: 2 }
+        Instr.End
+    ]))
+    // func 1 (single-caller inside loop, reads local 1 before write -> needs zero-init!)
+    m.funcs.push(make_func(0, [ValType.I32], [
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ]))
+    // func 2 (single-caller with early Return -> needs wrapper Block!)
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 99 }
+        Instr.Return
+        Instr.End
+        Instr.I32Const { v: 1 }
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "entry", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_inlining(mut m, OptLevel.Oz)
+    assert ch
+    // Both single-caller callees inlined & removed by DCE!
+    assert m.funcs.len() == 1
+    // Verify no Return leaked into outer function & zero-init I32Const(0) emitted inside loop
+    let has_zero_init = false
+    let has_br = false
+    for i in 0..m.funcs[0].code.len() {
+        assert m.funcs[0].code[i] != Instr.Return
+        if m.funcs[0].code[i] == (Instr.I32Const { v: 0 }) { has_zero_init = true }
+        if m.funcs[0].code[i] is Instr.Br { .. } { has_br = true }
+    }
+    assert has_zero_init
+    assert has_br
+}
+
+test "mod pass_dae drops dead param propagates constant param and drops unused return" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32, ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 1
+
+    // func 0 (exported caller): calls helper(x, 777, 10) twice
+    m.funcs.push(make_func(1, [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 777 }
+        Instr.I32Const { v: 10 }
+        Instr.Call { func_idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 999 }
+        Instr.I32Const { v: 10 }
+        Instr.Call { func_idx: 1 }
+        Instr.I32Add
+        Instr.End
+    ]))
+    // func 1 (internal helper): param 1 is DEAD, param 2 is ALWAYS 10!
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Add
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "main", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_dae(mut m)
+    assert ch
+    // Helper should now take only 1 param (param 0)!
+    let h_ft = m.types[m.funcs[1].type_idx.to_u64()]
+    assert h_ft.params.len() == 1
+    assert h_ft.results.len() == 1
+    // Helper body should have inlined I32Const(10)
+    assert m.funcs[1].code[1] == (Instr.I32Const { v: 10 })
+}
+
+test "mod pass_memory_packing strips splits coalesces and protects OOB & imported memory" {
+    let m = empty_test_module()
+    m.memories.push(Limits { min: 1, max: .None })
+    // Segment 0: 4 leading zeros, [1,2], 20 internal zeros, [3,4], 4 trailing zeros at offset 100
+    let bytes: Vec<u8> = []
+    for _ in 0..4 { bytes.push(0) }
+    bytes.push(1); bytes.push(2)
+    for _ in 0..20 { bytes.push(0) }
+    bytes.push(3); bytes.push(4)
+    for _ in 0..4 { bytes.push(0) }
+    m.data.push(DataSegment {
+        mem_idx: 0
+        offset_expr: [Instr.I32Const { v: 100 }, Instr.End]
+        bytes: move bytes
+        passive: false
+    })
+    // Segment 1: intentionally OOB active segment (offset 70000 > 65536) -> MUST NOT be stripped!
+    m.data.push(DataSegment {
+        mem_idx: 0
+        offset_expr: [Instr.I32Const { v: 70000 }, Instr.End]
+        bytes: [0, 0, 0, 0]
+        passive: false
+    })
+
+    let ch = pass_memory_packing(mut m)
+    assert ch
+    // Seg 0 split into 2 segments ([1,2] at 104 and [3,4] at 126); Seg 1 untouched!
+    assert m.data.len() == 3
+    assert m.data[0].offset_expr[0] == (Instr.I32Const { v: 104 })
+    assert m.data[0].bytes.len() == 2
+    assert m.data[1].offset_expr[0] == (Instr.I32Const { v: 126 })
+    assert m.data[1].bytes.len() == 2
+    assert m.data[2].offset_expr[0] == (Instr.I32Const { v: 70000 })
+    assert m.data[2].bytes.len() == 4
+}
+
+test "mod pass_reorder_funcs_globals promotes hot funcs under 128 preserving locality and idempotency" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [], results: [] })
+    // Imported func 0 stays at 0
+    m.imports.push(ImportEntry { module: "env", name: "imp", desc: ImportDesc.Func { type_idx: 0 } })
+    // Create 130 defined functions (indices 1..130); make index 129 hot (called 5 times by index 130)
+    for _ in 0..128 {
+        m.funcs.push(make_func(0, [], [Instr.End]))
+    }
+    // Def 128 (idx 129): hot func
+    m.funcs.push(make_func(0, [], [Instr.Nop, Instr.End]))
+    // Def 129 (idx 130): entry calling idx 129 five times
+    m.funcs.push(make_func(0, [], [
+        Instr.Call { func_idx: 129 }
+        Instr.Call { func_idx: 129 }
+        Instr.Call { func_idx: 129 }
+        Instr.Call { func_idx: 129 }
+        Instr.Call { func_idx: 129 }
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 130 })
+
+    let ch = pass_reorder_funcs_globals(mut m)
+    assert ch
+    // Hottest defined func (formerly idx 129) must now be promoted to idx 1 (< 128)!
+    let run_idx = m.exports[0].index
+    let run_def = (run_idx - 1).to_u64()
+    assert m.funcs[run_def].code[0] == (Instr.Call { func_idx: 1 })
+    // Running a second time must be idempotent
+    assert !pass_reorder_funcs_globals(mut m)
+}
+
+test "mod pass_icf merges near-identical functions differing by constant into shared helper" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    // Two 26-instr functions identical except for two constant immediates (100/200 and 10/20)
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 100 }, Instr.I32Add,
+        Instr.I32Const { v: 10 }, Instr.I32Mul,
+        Instr.I32Const { v: 100 }, Instr.I32Xor,
+        Instr.I32Const { v: 3 }, Instr.I32Add,
+        Instr.I32Const { v: 5 }, Instr.I32Mul,
+        Instr.I32Const { v: 7 }, Instr.I32Xor,
+        Instr.I32Const { v: 9 }, Instr.I32Add,
+        Instr.I32Const { v: 11 }, Instr.I32Mul,
+        Instr.I32Const { v: 13 }, Instr.I32Xor,
+        Instr.I32Const { v: 15 }, Instr.I32Add,
+        Instr.I32Const { v: 17 }, Instr.I32Mul,
+        Instr.I32Const { v: 19 }, Instr.I32Xor,
+        Instr.End
+    ]))
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 200 }, Instr.I32Add,
+        Instr.I32Const { v: 20 }, Instr.I32Mul,
+        Instr.I32Const { v: 200 }, Instr.I32Xor,
+        Instr.I32Const { v: 3 }, Instr.I32Add,
+        Instr.I32Const { v: 5 }, Instr.I32Mul,
+        Instr.I32Const { v: 7 }, Instr.I32Xor,
+        Instr.I32Const { v: 9 }, Instr.I32Add,
+        Instr.I32Const { v: 11 }, Instr.I32Mul,
+        Instr.I32Const { v: 13 }, Instr.I32Xor,
+        Instr.I32Const { v: 15 }, Instr.I32Add,
+        Instr.I32Const { v: 17 }, Instr.I32Mul,
+        Instr.I32Const { v: 19 }, Instr.I32Xor,
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "f1", kind: ExportKind.Func, index: 0 })
+    m.exports.push(ExportEntry { name: "f2", kind: ExportKind.Func, index: 1 })
+
+    let before = measure_module_bytes(m)
+    let ch = pass_icf(mut m)
+    assert ch
+    // Created 1 shared helper (idx 2) + 2 tiny trampolines, shrinking total bytes!
+    assert m.funcs.len() == 3
+    let after = measure_module_bytes(m)
+    assert after < before
+}

@@ -1,0 +1,1059 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// High-Speed Zero-Copy WebAssembly Binary Decoder (Pure Blood, Zero Unsafe)
+// Supports ALL Wasm sections (0..12) + MVP + Sign-Ext + Bulk-Memory +
+// Non-Trapping Float-to-Int + Multi-Value + Reference-Types + Universal SIMD128
+// ============================================================================
+
+@derive(Copy)
+priv struct Cursor {
+    pos: u64
+    end: u64
+}
+
+priv fn Cursor.remaining(c: Cursor) -> u64 {
+    if c.pos >= c.end { 0 } else { c.end - c.pos }
+}
+
+priv fn Cursor.peek_u8(c: Cursor, data: Vec<u8>) -> u8 fails { DecodeError } {
+    if c.pos >= c.end {
+        fail DecodeError { message: "unexpected end" }
+    }
+    data[c.pos]
+}
+
+priv fn Cursor.read_u8(mut c: Cursor, data: Vec<u8>) -> u8 fails { DecodeError } {
+    if c.pos >= c.end {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let b = data[c.pos]
+    c.pos += 1
+    b
+}
+
+priv fn Cursor.read_bytes(mut c: Cursor, data: Vec<u8>, len: u64) -> Vec<u8> fails { DecodeError } {
+    if len > c.remaining() {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let out = Vec.with_capacity<u8>(len)
+    let stop = c.pos + len
+    for i in c.pos..stop {
+        out.push(data[i])
+    }
+    c.pos = stop
+    out
+}
+
+priv fn Cursor.read_str(mut c: Cursor, data: Vec<u8>) -> str fails { DecodeError } {
+    let len = c.read_u32_leb(data)?.to_u64()
+    let raw = c.read_bytes(data, len)?
+    try {
+        std.text.from_utf8(raw)?
+    } catch {
+        std.Malformed { .. } => fail DecodeError { message: "malformed UTF-8 encoding" }
+    }
+}
+
+priv fn Cursor.read_u32_leb(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeError } {
+    if c.pos >= c.end {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let b0 = data[c.pos]
+    c.pos += 1
+    if b0 < 0x80 {
+        return b0.to_u32()
+    }
+    let result: u32 = (b0 & 0x7F).to_u32()
+    let shift: u32 = 7
+    loop (i: u32 = 1) {
+        let b = c.read_u8(data)?
+        if i == 4 {
+            if (b & 0x80) != 0 {
+                fail DecodeError { message: "integer representation too long" }
+            }
+            if (b & 0xF0) != 0 {
+                fail DecodeError { message: "integer too large" }
+            }
+            let low = (b & 0x0F).to_u32()
+            break result | (low << 28)
+        }
+        let low = (b & 0x7F).to_u32()
+        result = result | (low << shift)
+        if (b & 0x80) == 0 {
+            break result
+        }
+        shift += 7
+        continue(i + 1)
+    }
+}
+
+priv fn Cursor.read_i32_leb(mut c: Cursor, data: Vec<u8>) -> i32 fails { DecodeError } {
+    if c.pos >= c.end {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let b0 = data[c.pos]
+    c.pos += 1
+    if b0 < 0x80 {
+        if (b0 & 0x40) != 0 {
+            return (b0.to_u32() | 0xFFFF_FF80u32).to_i32()
+        }
+        return b0.to_i32()
+    }
+    let result: u64 = (b0 & 0x7F).to_u64()
+    let shift: u32 = 7
+    let last_byte: u8 = b0
+    loop (i: u32 = 1) {
+        let b = c.read_u8(data)?
+        last_byte = b
+        if i == 4 {
+            if (b & 0x80) != 0 {
+                fail DecodeError { message: "integer representation too long" }
+            }
+            let sign_and_unused = b & 0x78
+            if sign_and_unused != 0x00 && sign_and_unused != 0x78 {
+                fail DecodeError { message: "integer too large" }
+            }
+            let low = (b & 0x0F).to_u64()
+            result = result | (low << 28)
+            shift = 35
+            break ()
+        }
+        let low = (b & 0x7F).to_u64()
+        result = result | (low << shift.to_u64())
+        shift += 7
+        if (b & 0x80) == 0 {
+            break ()
+        }
+        continue(i + 1)
+    }
+    let masked = result & 0xFFFF_FFFF
+    let one: u64 = 1
+    let signed = if shift < 32 && (last_byte & 0x40) != 0 {
+        masked | (0xFFFF_FFFF & (~((one << shift.to_u64()) - one)))
+    } else {
+        masked
+    }
+    signed.to_u32().to_i32()
+}
+
+priv fn Cursor.read_s33_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeError } {
+    let result: u64 = 0
+    let shift: u32 = 0
+    let last_byte: u8 = 0
+    loop (i: u32 = 0) {
+        let b = c.read_u8(data)?
+        last_byte = b
+        if i == 4 {
+            if (b & 0x80) != 0 {
+                fail DecodeError { message: "integer representation too long" }
+            }
+            let sign_and_unused = b & 0x70
+            if sign_and_unused != 0x00 && sign_and_unused != 0x70 {
+                fail DecodeError { message: "integer too large" }
+            }
+            let low = (b & 0x1F).to_u64()
+            result = result | (low << 28)
+            shift = 33
+            break ()
+        }
+        let low = (b & 0x7F).to_u64()
+        result = result | (low << shift.to_u64())
+        shift += 7
+        if (b & 0x80) == 0 {
+            break ()
+        }
+        continue(i + 1)
+    }
+    let one: u64 = 1
+    let signed = if shift < 64 && (last_byte & 0x40) != 0 {
+        result | (~((one << shift.to_u64()) - one))
+    } else {
+        result
+    }
+    signed.to_i64()
+}
+
+priv fn Cursor.read_i64_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeError } {
+    if c.pos >= c.end {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let b0 = data[c.pos]
+    c.pos += 1
+    if b0 < 0x80 {
+        if (b0 & 0x40) != 0 {
+            return (b0.to_u64() | 0xFFFF_FFFF_FFFF_FF80u64).to_i64()
+        }
+        return b0.to_i64()
+    }
+    let result: u64 = (b0 & 0x7F).to_u64()
+    let shift: u32 = 7
+    let last_byte: u8 = b0
+    loop (i: u32 = 1) {
+        let b = c.read_u8(data)?
+        last_byte = b
+        if i == 9 {
+            if (b & 0x80) != 0 {
+                fail DecodeError { message: "integer representation too long" }
+            }
+            if b != 0x00 && b != 0x7F {
+                fail DecodeError { message: "integer too large" }
+            }
+            let low = (b & 0x01).to_u64()
+            result = result | (low << 63)
+            shift = 70
+            break ()
+        }
+        let low = (b & 0x7F).to_u64()
+        result = result | (low << shift.to_u64())
+        shift += 7
+        if (b & 0x80) == 0 {
+            break ()
+        }
+        continue(i + 1)
+    }
+    let one: u64 = 1
+    let signed = if shift < 64 && (last_byte & 0x40) != 0 {
+        result | (~((one << shift.to_u64()) - one))
+    } else {
+        result
+    }
+    signed.to_i64()
+}
+
+priv fn Cursor.read_f32_bits(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeError } {
+    if c.remaining() < 4 {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let p = c.pos
+    let b0 = data[p].to_u32()
+    let b1 = data[p + 1].to_u32()
+    let b2 = data[p + 2].to_u32()
+    let b3 = data[p + 3].to_u32()
+    c.pos = p + 4
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+priv fn Cursor.read_f64_bits(mut c: Cursor, data: Vec<u8>) -> u64 fails { DecodeError } {
+    let lo = c.read_f32_bits(data)?.to_u64()
+    let hi = c.read_f32_bits(data)?.to_u64()
+    lo | (hi << 32)
+}
+
+priv fn Cursor.read_v128_bits(mut c: Cursor, data: Vec<u8>) -> V128Bits fails { DecodeError } {
+    let lo = c.read_f64_bits(data)?
+    let hi = c.read_f64_bits(data)?
+    V128Bits { lo, hi }
+}
+
+priv fn section_rank(sec_id: u8) -> u8 fails { DecodeError } {
+    match sec_id {
+        1 => 1
+        2 => 2
+        3 => 3
+        4 => 4
+        5 => 5
+        6 => 6
+        7 => 7
+        8 => 8
+        9 => 9
+        12 => 10
+        10 => 11
+        11 => 12
+        _ => fail DecodeError { message: "malformed section id" }
+    }
+}
+
+priv fn decode_valtype(b: u8) -> ValType fails { DecodeError } {
+    match b {
+        0x7F => ValType.I32
+        0x7E => ValType.I64
+        0x7D => ValType.F32
+        0x7C => ValType.F64
+        0x7B => ValType.V128
+        0x70 => ValType.FuncRef
+        0x6F => ValType.ExternRef
+        _ => fail DecodeError { message: "malformed value type" }
+    }
+}
+
+priv fn decode_reftype(b: u8) -> ValType fails { DecodeError } {
+    match b {
+        0x70 => ValType.FuncRef
+        0x6F => ValType.ExternRef
+        _ => fail DecodeError { message: "malformed reference type" }
+    }
+}
+
+priv fn decode_limits(mut c: Cursor, data: Vec<u8>, is_memory: bool) -> Limits fails { DecodeError } {
+    let flags = c.read_u8(data)?
+    if (flags & 0xF8) != 0 {
+        fail DecodeError { message: "malformed limits flags" }
+    }
+    let has_max = (flags & 0x01) != 0
+    let shared = (flags & 0x02) != 0
+    let memory64 = (flags & 0x04) != 0
+    if shared && (!is_memory || !has_max) {
+        fail DecodeError { message: "shared memory must have maximum" }
+    }
+    let min = c.read_u32_leb(data)?
+    let max: Option<u32> = if has_max {
+        .Some(c.read_u32_leb(data)?)
+    } else {
+        .None
+    }
+    if max is .Some(m) {
+        if min > m {
+            fail DecodeError { message: "size minimum must not be greater than maximum" }
+        }
+        if is_memory && !memory64 && m > MAX_SPEC_PAGES {
+            fail DecodeError { message: "memory size must be at most 65536 pages" }
+        }
+    }
+    if is_memory && !memory64 && min > MAX_SPEC_PAGES {
+        fail DecodeError { message: "memory size must be at most 65536 pages" }
+    }
+    Limits { min, max, shared, memory64 }
+}
+
+priv fn decode_table_type(mut c: Cursor, data: Vec<u8>) -> TableType fails { DecodeError } {
+    let elem_type = decode_reftype(c.read_u8(data)?)?
+    let limits = decode_limits(mut c, data, false)?
+    TableType { elem_type, limits }
+}
+
+priv fn decode_global_type(mut c: Cursor, data: Vec<u8>) -> GlobalType fails { DecodeError } {
+    let vt = decode_valtype(c.read_u8(data)?)?
+    let mut_flag = c.read_u8(data)?
+    if mut_flag != 0x00 && mut_flag != 0x01 {
+        fail DecodeError { message: "malformed mutability" }
+    }
+    GlobalType { val_type: vt, mutable: mut_flag == 0x01 }
+}
+
+priv fn decode_blocktype(mut c: Cursor, data: Vec<u8>) -> BlockType fails { DecodeError } {
+    let b = c.peek_u8(data)?
+    if b == 0x40 {
+        let _ = c.read_u8(data)?
+        return BlockType.Empty
+    }
+    if b == 0x7F { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.I32 } }
+    if b == 0x7E { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.I64 } }
+    if b == 0x7D { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.F32 } }
+    if b == 0x7C { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.F64 } }
+    if b == 0x7B { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.V128 } }
+    if b == 0x70 { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.FuncRef } }
+    if b == 0x6F { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.ExternRef } }
+    let idx = c.read_s33_leb(data)?
+    if idx < 0 || idx > 0xFFFF_FFFF {
+        fail DecodeError { message: "malformed block type" }
+    }
+    BlockType.TypeIdx { idx: idx.to_u32() }
+}
+
+priv fn read_memarg(mut c: Cursor, data: Vec<u8>) -> (u32, u32) fails { DecodeError } {
+    let align = c.read_u32_leb(data)?
+    let offset = c.read_u32_leb(data)?
+    (align, offset)
+}
+
+priv fn decode_simd_instr(
+    mut c: Cursor,
+    data: Vec<u8>,
+    sub: u32,
+    mut v128_consts: Vec<V128Bits>,
+    mut simd_mem: Vec<SimdMemArg>,
+) -> Instr fails { DecodeError } {
+    if sub <= 11 || sub == 92 || sub == 93 {
+        let (align, offset) = read_memarg(mut c, data)?
+        let aux_idx = simd_mem.len().to_u32()
+        simd_mem.push(SimdMemArg { align, offset, lane: 0 })
+        return Instr.SimdMem { sub, aux_idx }
+    }
+    if sub == 12 || sub == 13 {
+        let bits = c.read_v128_bits(data)?
+        let idx = v128_consts.len().to_u32()
+        v128_consts.push(bits)
+        return Instr.SimdConst { sub, idx }
+    }
+    if sub >= 21 && sub <= 34 {
+        let lane = c.read_u8(data)?
+        return Instr.SimdLane { sub, lane }
+    }
+    if sub >= 84 && sub <= 91 {
+        let (align, offset) = read_memarg(mut c, data)?
+        let lane = c.read_u8(data)?
+        let aux_idx = simd_mem.len().to_u32()
+        simd_mem.push(SimdMemArg { align, offset, lane })
+        return Instr.SimdMemLane { sub, aux_idx }
+    }
+    Instr.SimdOp { sub }
+}
+
+priv fn decode_instructions(
+    mut c: Cursor,
+    data: Vec<u8>,
+    mut br_tables: Vec<Vec<u32>>,
+    mut v128_consts: Vec<V128Bits>,
+    mut simd_mem: Vec<SimdMemArg>,
+    mut select_types: Vec<Vec<ValType>>,
+) -> Vec<Instr> fails { DecodeError } {
+    let est = c.remaining() / 2 + 4
+    let ops = Vec.with_capacity<Instr>(est)
+    let depth: u32 = 0
+    let saw_final_end = false
+
+    while c.remaining() > 0 {
+        let byte = c.read_u8(data)?
+        match byte {
+            0x00 => ops.push(Instr.Unreachable)
+            0x01 => ops.push(Instr.Nop)
+            0x02 => {
+                let bt = decode_blocktype(mut c, data)?
+                ops.push(Instr.Block { bt })
+                depth += 1
+            }
+            0x03 => {
+                let bt = decode_blocktype(mut c, data)?
+                ops.push(Instr.Loop { bt })
+                depth += 1
+            }
+            0x04 => {
+                let bt = decode_blocktype(mut c, data)?
+                ops.push(Instr.If { bt })
+                depth += 1
+            }
+            0x05 => {
+                if depth == 0 {
+                    fail DecodeError { message: "unexpected else" }
+                }
+                ops.push(Instr.Else)
+            }
+            0x0B => {
+                ops.push(Instr.End)
+                if depth == 0 {
+                    saw_final_end = true
+                    break
+                }
+                depth -= 1
+            }
+            0x0C => ops.push(Instr.Br { depth: c.read_u32_leb(data)? })
+            0x0D => ops.push(Instr.BrIf { depth: c.read_u32_leb(data)? })
+            0x0E => {
+                let n = c.read_u32_leb(data)?
+                if n.to_u64() > c.remaining() {
+                    fail DecodeError { message: "unexpected end" }
+                }
+                let targets = Vec.with_capacity<u32>(n.to_u64())
+                for _ in 0..n {
+                    targets.push(c.read_u32_leb(data)?)
+                }
+                let default_depth = c.read_u32_leb(data)?
+                let table_idx = br_tables.len().to_u32()
+                br_tables.push(move targets)
+                ops.push(Instr.BrTable { table_idx, default_depth })
+            }
+            0x0F => ops.push(Instr.Return)
+            0x10 => ops.push(Instr.Call { func_idx: c.read_u32_leb(data)? })
+            0x11 => {
+                let type_idx = c.read_u32_leb(data)?
+                let table_idx = c.read_u32_leb(data)?
+                ops.push(Instr.CallIndirect { type_idx, table_idx })
+            }
+            0x1A => ops.push(Instr.Drop)
+            0x1B => ops.push(Instr.Select)
+            0x1C => {
+                let n = c.read_u32_leb(data)?
+                if n.to_u64() > c.remaining() {
+                    fail DecodeError { message: "unexpected end" }
+                }
+                let vts = Vec.with_capacity<ValType>(n.to_u64())
+                for _ in 0..n {
+                    vts.push(decode_valtype(c.read_u8(data)?)?)
+                }
+                let idx = select_types.len().to_u32()
+                select_types.push(move vts)
+                ops.push(Instr.SelectTyped { idx })
+            }
+            0x20 => ops.push(Instr.LocalGet { idx: c.read_u32_leb(data)? })
+            0x21 => ops.push(Instr.LocalSet { idx: c.read_u32_leb(data)? })
+            0x22 => ops.push(Instr.LocalTee { idx: c.read_u32_leb(data)? })
+            0x23 => ops.push(Instr.GlobalGet { idx: c.read_u32_leb(data)? })
+            0x24 => ops.push(Instr.GlobalSet { idx: c.read_u32_leb(data)? })
+            0x25 => ops.push(Instr.TableGet { table_idx: c.read_u32_leb(data)? })
+            0x26 => ops.push(Instr.TableSet { table_idx: c.read_u32_leb(data)? })
+            0x28 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load { align, offset }) }
+            0x29 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load { align, offset }) }
+            0x2A => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F32Load { align, offset }) }
+            0x2B => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F64Load { align, offset }) }
+            0x2C => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load8S { align, offset }) }
+            0x2D => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load8U { align, offset }) }
+            0x2E => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load16S { align, offset }) }
+            0x2F => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load16U { align, offset }) }
+            0x30 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load8S { align, offset }) }
+            0x31 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load8U { align, offset }) }
+            0x32 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load16S { align, offset }) }
+            0x33 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load16U { align, offset }) }
+            0x34 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load32S { align, offset }) }
+            0x35 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load32U { align, offset }) }
+            0x36 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Store { align, offset }) }
+            0x37 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store { align, offset }) }
+            0x38 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F32Store { align, offset }) }
+            0x39 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F64Store { align, offset }) }
+            0x3A => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Store8 { align, offset }) }
+            0x3B => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Store16 { align, offset }) }
+            0x3C => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store8 { align, offset }) }
+            0x3D => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store16 { align, offset }) }
+            0x3E => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store32 { align, offset }) }
+            0x3F => ops.push(Instr.MemorySize { mem_idx: c.read_u32_leb(data)? })
+            0x40 => ops.push(Instr.MemoryGrow { mem_idx: c.read_u32_leb(data)? })
+            0x41 => ops.push(Instr.I32Const { v: c.read_i32_leb(data)? })
+            0x42 => ops.push(Instr.I64Const { v: c.read_i64_leb(data)? })
+            0x43 => ops.push(Instr.F32Const { bits: c.read_f32_bits(data)? })
+            0x44 => ops.push(Instr.F64Const { bits: c.read_f64_bits(data)? })
+            0x45 => ops.push(Instr.I32Eqz)
+            0x46 => ops.push(Instr.I32Eq)
+            0x47 => ops.push(Instr.I32Ne)
+            0x48 => ops.push(Instr.I32LtS)
+            0x49 => ops.push(Instr.I32LtU)
+            0x4A => ops.push(Instr.I32GtS)
+            0x4B => ops.push(Instr.I32GtU)
+            0x4C => ops.push(Instr.I32LeS)
+            0x4D => ops.push(Instr.I32LeU)
+            0x4E => ops.push(Instr.I32GeS)
+            0x4F => ops.push(Instr.I32GeU)
+            0x50 => ops.push(Instr.I64Eqz)
+            0x51 => ops.push(Instr.I64Eq)
+            0x52 => ops.push(Instr.I64Ne)
+            0x53 => ops.push(Instr.I64LtS)
+            0x54 => ops.push(Instr.I64LtU)
+            0x55 => ops.push(Instr.I64GtS)
+            0x56 => ops.push(Instr.I64GtU)
+            0x57 => ops.push(Instr.I64LeS)
+            0x58 => ops.push(Instr.I64LeU)
+            0x59 => ops.push(Instr.I64GeS)
+            0x5A => ops.push(Instr.I64GeU)
+            0x5B => ops.push(Instr.F32Eq)
+            0x5C => ops.push(Instr.F32Ne)
+            0x5D => ops.push(Instr.F32Lt)
+            0x5E => ops.push(Instr.F32Gt)
+            0x5F => ops.push(Instr.F32Le)
+            0x60 => ops.push(Instr.F32Ge)
+            0x61 => ops.push(Instr.F64Eq)
+            0x62 => ops.push(Instr.F64Ne)
+            0x63 => ops.push(Instr.F64Lt)
+            0x64 => ops.push(Instr.F64Gt)
+            0x65 => ops.push(Instr.F64Le)
+            0x66 => ops.push(Instr.F64Ge)
+            0x67 => ops.push(Instr.I32Clz)
+            0x68 => ops.push(Instr.I32Ctz)
+            0x69 => ops.push(Instr.I32Popcnt)
+            0x6A => ops.push(Instr.I32Add)
+            0x6B => ops.push(Instr.I32Sub)
+            0x6C => ops.push(Instr.I32Mul)
+            0x6D => ops.push(Instr.I32DivS)
+            0x6E => ops.push(Instr.I32DivU)
+            0x6F => ops.push(Instr.I32RemS)
+            0x70 => ops.push(Instr.I32RemU)
+            0x71 => ops.push(Instr.I32And)
+            0x72 => ops.push(Instr.I32Or)
+            0x73 => ops.push(Instr.I32Xor)
+            0x74 => ops.push(Instr.I32Shl)
+            0x75 => ops.push(Instr.I32ShrS)
+            0x76 => ops.push(Instr.I32ShrU)
+            0x77 => ops.push(Instr.I32Rotl)
+            0x78 => ops.push(Instr.I32Rotr)
+            0x79 => ops.push(Instr.I64Clz)
+            0x7A => ops.push(Instr.I64Ctz)
+            0x7B => ops.push(Instr.I64Popcnt)
+            0x7C => ops.push(Instr.I64Add)
+            0x7D => ops.push(Instr.I64Sub)
+            0x7E => ops.push(Instr.I64Mul)
+            0x7F => ops.push(Instr.I64DivS)
+            0x80 => ops.push(Instr.I64DivU)
+            0x81 => ops.push(Instr.I64RemS)
+            0x82 => ops.push(Instr.I64RemU)
+            0x83 => ops.push(Instr.I64And)
+            0x84 => ops.push(Instr.I64Or)
+            0x85 => ops.push(Instr.I64Xor)
+            0x86 => ops.push(Instr.I64Shl)
+            0x87 => ops.push(Instr.I64ShrS)
+            0x88 => ops.push(Instr.I64ShrU)
+            0x89 => ops.push(Instr.I64Rotl)
+            0x8A => ops.push(Instr.I64Rotr)
+            0x8B => ops.push(Instr.F32Abs)
+            0x8C => ops.push(Instr.F32Neg)
+            0x8D => ops.push(Instr.F32Ceil)
+            0x8E => ops.push(Instr.F32Floor)
+            0x8F => ops.push(Instr.F32Trunc)
+            0x90 => ops.push(Instr.F32Nearest)
+            0x91 => ops.push(Instr.F32Sqrt)
+            0x92 => ops.push(Instr.F32Add)
+            0x93 => ops.push(Instr.F32Sub)
+            0x94 => ops.push(Instr.F32Mul)
+            0x95 => ops.push(Instr.F32Div)
+            0x96 => ops.push(Instr.F32Min)
+            0x97 => ops.push(Instr.F32Max)
+            0x98 => ops.push(Instr.F32Copysign)
+            0x99 => ops.push(Instr.F64Abs)
+            0x9A => ops.push(Instr.F64Neg)
+            0x9B => ops.push(Instr.F64Ceil)
+            0x9C => ops.push(Instr.F64Floor)
+            0x9D => ops.push(Instr.F64Trunc)
+            0x9E => ops.push(Instr.F64Nearest)
+            0x9F => ops.push(Instr.F64Sqrt)
+            0xA0 => ops.push(Instr.F64Add)
+            0xA1 => ops.push(Instr.F64Sub)
+            0xA2 => ops.push(Instr.F64Mul)
+            0xA3 => ops.push(Instr.F64Div)
+            0xA4 => ops.push(Instr.F64Min)
+            0xA5 => ops.push(Instr.F64Max)
+            0xA6 => ops.push(Instr.F64Copysign)
+            0xA7 => ops.push(Instr.I32WrapI64)
+            0xA8 => ops.push(Instr.I32TruncF32S)
+            0xA9 => ops.push(Instr.I32TruncF32U)
+            0xAA => ops.push(Instr.I32TruncF64S)
+            0xAB => ops.push(Instr.I32TruncF64U)
+            0xAC => ops.push(Instr.I64ExtendI32S)
+            0xAD => ops.push(Instr.I64ExtendI32U)
+            0xAE => ops.push(Instr.I64TruncF32S)
+            0xAF => ops.push(Instr.I64TruncF32U)
+            0xB0 => ops.push(Instr.I64TruncF64S)
+            0xB1 => ops.push(Instr.I64TruncF64U)
+            0xB2 => ops.push(Instr.F32ConvertI32S)
+            0xB3 => ops.push(Instr.F32ConvertI32U)
+            0xB4 => ops.push(Instr.F32ConvertI64S)
+            0xB5 => ops.push(Instr.F32ConvertI64U)
+            0xB6 => ops.push(Instr.F32DemoteF64)
+            0xB7 => ops.push(Instr.F64ConvertI32S)
+            0xB8 => ops.push(Instr.F64ConvertI32U)
+            0xB9 => ops.push(Instr.F64ConvertI64S)
+            0xBA => ops.push(Instr.F64ConvertI64U)
+            0xBB => ops.push(Instr.F64PromoteF32)
+            0xBC => ops.push(Instr.I32ReinterpretF32)
+            0xBD => ops.push(Instr.I64ReinterpretF64)
+            0xBE => ops.push(Instr.F32ReinterpretI32)
+            0xBF => ops.push(Instr.F64ReinterpretI64)
+            0xC0 => ops.push(Instr.I32Extend8S)
+            0xC1 => ops.push(Instr.I32Extend16S)
+            0xC2 => ops.push(Instr.I64Extend8S)
+            0xC3 => ops.push(Instr.I64Extend16S)
+            0xC4 => ops.push(Instr.I64Extend32S)
+            0xD0 => ops.push(Instr.RefNull { rt: decode_reftype(c.read_u8(data)?)? })
+            0xD1 => ops.push(Instr.RefIsNull)
+            0xD2 => ops.push(Instr.RefFunc { func_idx: c.read_u32_leb(data)? })
+            0xFC => {
+                let sub = c.read_u32_leb(data)?
+                match sub {
+                    0 => ops.push(Instr.I32TruncSatF32S)
+                    1 => ops.push(Instr.I32TruncSatF32U)
+                    2 => ops.push(Instr.I32TruncSatF64S)
+                    3 => ops.push(Instr.I32TruncSatF64U)
+                    4 => ops.push(Instr.I64TruncSatF32S)
+                    5 => ops.push(Instr.I64TruncSatF32U)
+                    6 => ops.push(Instr.I64TruncSatF64S)
+                    7 => ops.push(Instr.I64TruncSatF64U)
+                    8 => {
+                        let data_idx = c.read_u32_leb(data)?
+                        let mem_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.MemoryInit { data_idx, mem_idx })
+                    }
+                    9 => {
+                        let data_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.DataDrop { data_idx })
+                    }
+                    10 => {
+                        let dst_mem = c.read_u32_leb(data)?
+                        let src_mem = c.read_u32_leb(data)?
+                        ops.push(Instr.MemoryCopy { dst_mem, src_mem })
+                    }
+                    11 => {
+                        let mem_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.MemoryFill { mem_idx })
+                    }
+                    12 => {
+                        let elem_idx = c.read_u32_leb(data)?
+                        let table_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.TableInit { elem_idx, table_idx })
+                    }
+                    13 => {
+                        let elem_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.ElemDrop { elem_idx })
+                    }
+                    14 => {
+                        let dst_table = c.read_u32_leb(data)?
+                        let src_table = c.read_u32_leb(data)?
+                        ops.push(Instr.TableCopy { dst_table, src_table })
+                    }
+                    15 => {
+                        let table_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.TableGrow { table_idx })
+                    }
+                    16 => {
+                        let table_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.TableSize { table_idx })
+                    }
+                    17 => {
+                        let table_idx = c.read_u32_leb(data)?
+                        ops.push(Instr.TableFill { table_idx })
+                    }
+                    _ => fail DecodeError { message: "illegal 0xFC sub-opcode ${std.text.show(sub)}" }
+                }
+            }
+            0xFD => {
+                let sub = c.read_u32_leb(data)?
+                let simd_op = decode_simd_instr(mut c, data, sub, mut v128_consts, mut simd_mem)?
+                ops.push(simd_op)
+            }
+            _ => fail DecodeError { message: "illegal opcode ${std.text.show(byte)}" }
+        }
+    }
+
+    if !saw_final_end || depth != 0 {
+        fail DecodeError { message: "unexpected end of expression or function" }
+    }
+    ops
+}
+
+priv fn decode_const_expr(mut c: Cursor, data: Vec<u8>) -> Vec<Instr> fails { DecodeError } {
+    let dummy_bt: Vec<Vec<u32>> = []
+    let dummy_v128: Vec<V128Bits> = []
+    let dummy_sm: Vec<SimdMemArg> = []
+    let dummy_st: Vec<Vec<ValType>> = []
+    decode_instructions(mut c, data, mut dummy_bt, mut dummy_v128, mut dummy_sm, mut dummy_st)?
+}
+
+pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
+    let total_end = bytes.len()
+    if total_end < 8 {
+        fail DecodeError { message: "unexpected end of wasm header" }
+    }
+    if bytes[0] != 0x00 || bytes[1] != 0x61 || bytes[2] != 0x73 || bytes[3] != 0x6D {
+        fail DecodeError { message: "magic header not detected" }
+    }
+    if bytes[4] != 0x01 || bytes[5] != 0x00 || bytes[6] != 0x00 || bytes[7] != 0x00 {
+        fail DecodeError { message: "unknown binary version" }
+    }
+    let c = Cursor { pos: 8, end: total_end }
+
+    let types: Vec<FuncType> = []
+    let imports: Vec<ImportEntry> = []
+    let func_type_idxs: Vec<u32> = []
+    let funcs: Vec<FuncBody> = []
+    let tables: Vec<TableType> = []
+    let memories: Vec<Limits> = []
+    let globals: Vec<GlobalDef> = []
+    let exports: Vec<ExportEntry> = []
+    let start: Option<u32> = .None
+    let elems: Vec<ElemSegment> = []
+    let data: Vec<DataSegment> = []
+    let data_count: Option<u32> = .None
+    let custom_sections: Vec<CustomSection> = []
+
+    let last_rank: u8 = 0
+    let last_std_sec_id: u8 = 0
+    let saw_code_section = false
+
+    while c.pos < total_end {
+        c.end = total_end
+        let sec_id = c.read_u8(bytes)?
+        let sec_size = c.read_u32_leb(bytes)?.to_u64()
+        if sec_size > total_end - c.pos {
+            fail DecodeError { message: "unexpected end of section" }
+        }
+        let sec_end = c.pos + sec_size
+        c.end = sec_end
+
+        if sec_id == 0 {
+            let name = c.read_str(bytes)?
+            let rem = c.remaining()
+            let payload = c.read_bytes(bytes, rem)?
+            custom_sections.push(CustomSection {
+                name
+                data: move payload
+                after_section: last_std_sec_id
+            })
+            continue
+        }
+
+        let rank = section_rank(sec_id)?
+        if rank <= last_rank {
+            fail DecodeError { message: "section out of order or duplicate" }
+        }
+        last_rank = rank
+        last_std_sec_id = sec_id
+
+        if sec_id == 1 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                let tag = c.read_u8(bytes)?
+                if tag != 0x60 {
+                    fail DecodeError { message: "expected functype 0x60" }
+                }
+                let p_count = c.read_u32_leb(bytes)?
+                if p_count.to_u64() > c.remaining() {
+                    fail DecodeError { message: "unexpected end" }
+                }
+                let params = Vec.with_capacity<ValType>(p_count.to_u64())
+                for _ in 0..p_count {
+                    params.push(decode_valtype(c.read_u8(bytes)?)?)
+                }
+                let r_count = c.read_u32_leb(bytes)?
+                if r_count.to_u64() > c.remaining() {
+                    fail DecodeError { message: "unexpected end" }
+                }
+                let results = Vec.with_capacity<ValType>(r_count.to_u64())
+                for _ in 0..r_count {
+                    results.push(decode_valtype(c.read_u8(bytes)?)?)
+                }
+                types.push(FuncType { params: move params, results: move results })
+            }
+        } else if sec_id == 2 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                let mod_name = c.read_str(bytes)?
+                let field_name = c.read_str(bytes)?
+                let kind_byte = c.read_u8(bytes)?
+                let desc = match kind_byte {
+                    0x00 => ImportDesc.Func { type_idx: c.read_u32_leb(bytes)? }
+                    0x01 => ImportDesc.Table { tt: decode_table_type(mut c, bytes)? }
+                    0x02 => ImportDesc.Memory { limits: decode_limits(mut c, bytes, true)? }
+                    0x03 => ImportDesc.Global { gt: decode_global_type(mut c, bytes)? }
+                    _ => fail DecodeError { message: "malformed import kind" }
+                }
+                imports.push(ImportEntry { module: mod_name, name: field_name, desc })
+            }
+        } else if sec_id == 3 {
+            let count = c.read_u32_leb(bytes)?
+            if count.to_u64() > c.remaining() {
+                fail DecodeError { message: "unexpected end" }
+            }
+            for _ in 0..count {
+                func_type_idxs.push(c.read_u32_leb(bytes)?)
+            }
+        } else if sec_id == 4 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                tables.push(decode_table_type(mut c, bytes)?)
+            }
+        } else if sec_id == 5 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                memories.push(decode_limits(mut c, bytes, true)?)
+            }
+        } else if sec_id == 6 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                let gt = decode_global_type(mut c, bytes)?
+                let init = decode_const_expr(mut c, bytes)?
+                globals.push(GlobalDef { val_type: gt.val_type, mutable: gt.mutable, init: move init })
+            }
+        } else if sec_id == 7 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                let name = c.read_str(bytes)?
+                let kind_byte = c.read_u8(bytes)?
+                let kind = match kind_byte {
+                    0 => ExportKind.Func
+                    1 => ExportKind.Table
+                    2 => ExportKind.Memory
+                    3 => ExportKind.Global
+                    _ => fail DecodeError { message: "malformed export kind" }
+                }
+                let index = c.read_u32_leb(bytes)?
+                exports.push(ExportEntry { name, kind, index })
+            }
+        } else if sec_id == 8 {
+            start = .Some(c.read_u32_leb(bytes)?)
+        } else if sec_id == 9 {
+            let count = c.read_u32_leb(bytes)?
+            for _ in 0..count {
+                let flag = c.read_u32_leb(bytes)?
+                if flag > 7 {
+                    fail DecodeError { message: "malformed element segment flag" }
+                }
+                let mode = if (flag & 1) == 0 {
+                    ElemMode.Active
+                } else if (flag & 2) == 0 {
+                    ElemMode.Passive
+                } else {
+                    ElemMode.Declarative
+                }
+                let table_idx: u32 = if flag == 2 || flag == 6 {
+                    c.read_u32_leb(bytes)?
+                } else {
+                    0
+                }
+                let offset_expr: Vec<Instr> = if mode == ElemMode.Active {
+                    decode_const_expr(mut c, bytes)?
+                } else {
+                    []
+                }
+                let use_exprs = (flag & 4) != 0
+                let elem_type = if flag == 0 || flag == 4 {
+                    ValType.FuncRef
+                } else if use_exprs {
+                    decode_reftype(c.read_u8(bytes)?)?
+                } else {
+                    let elemkind = c.read_u8(bytes)?
+                    if elemkind != 0x00 {
+                        fail DecodeError { message: "malformed elemkind" }
+                    }
+                    ValType.FuncRef
+                }
+                let item_count = c.read_u32_leb(bytes)?
+                let func_idxs: Vec<u32> = []
+                let init_exprs: Vec<Vec<Instr>> = []
+                if use_exprs {
+                    for _ in 0..item_count {
+                        init_exprs.push(decode_const_expr(mut c, bytes)?)
+                    }
+                } else {
+                    if item_count.to_u64() > c.remaining() {
+                        fail DecodeError { message: "unexpected end" }
+                    }
+                    for _ in 0..item_count {
+                        func_idxs.push(c.read_u32_leb(bytes)?)
+                    }
+                }
+                elems.push(ElemSegment {
+                    mode
+                    table_idx
+                    offset_expr: move offset_expr
+                    elem_type
+                    use_exprs
+                    func_idxs: move func_idxs
+                    init_exprs: move init_exprs
+                })
+            }
+        } else if sec_id == 12 {
+            data_count = .Some(c.read_u32_leb(bytes)?)
+        } else if sec_id == 10 {
+            saw_code_section = true
+            let count = c.read_u32_leb(bytes)?
+            if count.to_u64() != func_type_idxs.len() {
+                fail DecodeError { message: "function and code section have inconsistent lengths" }
+            }
+            for idx in 0..count {
+                c.end = sec_end
+                let body_size = c.read_u32_leb(bytes)?.to_u64()
+                if body_size > sec_end - c.pos {
+                    fail DecodeError { message: "unexpected end of function body" }
+                }
+                let body_end = c.pos + body_size
+                c.end = body_end
+
+                let local_decl_count = c.read_u32_leb(bytes)?
+                let locals: Vec<ValType> = []
+                let total_locals: u64 = 0
+                for _ in 0..local_decl_count {
+                    let n = c.read_u32_leb(bytes)?
+                    let vt = decode_valtype(c.read_u8(bytes)?)?
+                    total_locals += n.to_u64()
+                    if total_locals > 1000000 {
+                        fail DecodeError { message: "too many locals" }
+                    }
+                    for _ in 0..n {
+                        locals.push(vt)
+                    }
+                }
+                let br_tables: Vec<Vec<u32>> = []
+                let v128_consts: Vec<V128Bits> = []
+                let simd_mem: Vec<SimdMemArg> = []
+                let select_types: Vec<Vec<ValType>> = []
+                let code = decode_instructions(
+                    mut c,
+                    bytes,
+                    mut br_tables,
+                    mut v128_consts,
+                    mut simd_mem,
+                    mut select_types,
+                )?
+                if c.pos != body_end {
+                    fail DecodeError { message: "function body size mismatch" }
+                }
+                funcs.push(FuncBody {
+                    type_idx: func_type_idxs[idx.to_u64()]
+                    locals: move locals
+                    code: move code
+                    br_tables: move br_tables
+                    v128_consts: move v128_consts
+                    simd_mem: move simd_mem
+                    select_types: move select_types
+                })
+            }
+            c.end = sec_end
+        } else if sec_id == 11 {
+            let count = c.read_u32_leb(bytes)?
+            if data_count is .Some(dc) {
+                if count != dc {
+                    fail DecodeError { message: "data count and data section have inconsistent lengths" }
+                }
+            }
+            for _ in 0..count {
+                let flag = c.read_u32_leb(bytes)?
+                if flag == 0 {
+                    let offset_expr = decode_const_expr(mut c, bytes)?
+                    let len = c.read_u32_leb(bytes)?.to_u64()
+                    let seg_bytes = c.read_bytes(bytes, len)?
+                    data.push(DataSegment {
+                        mem_idx: 0
+                        offset_expr: move offset_expr
+                        bytes: move seg_bytes
+                        passive: false
+                    })
+                } else if flag == 1 {
+                    let len = c.read_u32_leb(bytes)?.to_u64()
+                    let seg_bytes = c.read_bytes(bytes, len)?
+                    data.push(DataSegment {
+                        mem_idx: 0
+                        offset_expr: []
+                        bytes: move seg_bytes
+                        passive: true
+                    })
+                } else if flag == 2 {
+                    let mem_idx = c.read_u32_leb(bytes)?
+                    let offset_expr = decode_const_expr(mut c, bytes)?
+                    let len = c.read_u32_leb(bytes)?.to_u64()
+                    let seg_bytes = c.read_bytes(bytes, len)?
+                    data.push(DataSegment {
+                        mem_idx
+                        offset_expr: move offset_expr
+                        bytes: move seg_bytes
+                        passive: false
+                    })
+                } else {
+                    fail DecodeError { message: "malformed data segment flag" }
+                }
+            }
+        }
+
+        if c.pos != sec_end {
+            fail DecodeError { message: "section size mismatch" }
+        }
+    }
+
+    if !saw_code_section && !func_type_idxs.is_empty() {
+        fail DecodeError { message: "function and code section have inconsistent lengths" }
+    }
+    if data_count is .Some(dc) {
+        if dc.to_u64() != data.len() {
+            fail DecodeError { message: "data count and data section have inconsistent lengths" }
+        }
+    }
+
+    Module {
+        types: move types
+        imports: move imports
+        funcs: move funcs
+        tables: move tables
+        memories: move memories
+        globals: move globals
+        exports: move exports
+        start
+        elems: move elems
+        data: move data
+        has_data_count: data_count.is_some()
+        custom_sections: move custom_sections
+    }
+}

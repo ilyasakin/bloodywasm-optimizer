@@ -1,0 +1,1707 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Whole-Module Optimization Passes — Owned by @passes-module
+// Pure Blood, Zero Unsafe, Zero Deep Recursion, 100% Deterministic & Sound.
+//
+// This file contains:
+//   - pass_strip_custom          (Custom section & metadata stripping)
+//   - pass_module_dce            (Whole-module iterative reachability GC)
+//   - pass_dedup_types           (Type section dedup, unused drop & hot-sort)
+//   - pass_simplify_globals      (Immutable promotion & constant propagation)
+//   - pass_memory_packing        (Active data zero-stripping/splitting/coalescing)
+//   - pass_reorder_funcs_globals (Frequency-sorted 1-byte LEB128 index layout)
+//   - Shared deterministic helpers used by mod_icf, mod_inline, mod_dae.
+// ============================================================================
+
+// ============================================================================
+// Shared Deterministic Helpers
+// ============================================================================
+
+pub fn clone_func_body(f: FuncBody) -> FuncBody {
+    let bt: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(f.br_tables.len())
+    for i in 0..f.br_tables.len() { bt.push(f.br_tables[i].clone()) }
+    let st: Vec<Vec<ValType>> = Vec.with_capacity<Vec<ValType>>(f.select_types.len())
+    for i in 0..f.select_types.len() { st.push(f.select_types[i].clone()) }
+    FuncBody {
+        type_idx: f.type_idx
+        locals: f.locals.clone()
+        code: f.code.clone()
+        br_tables: move bt
+        v128_consts: f.v128_consts.clone()
+        simd_mem: f.simd_mem.clone()
+        select_types: move st
+    }
+}
+
+pub fn clone_global_def(g: GlobalDef) -> GlobalDef {
+    GlobalDef {
+        val_type: g.val_type
+        mutable: g.mutable
+        init: g.init.clone()
+    }
+}
+
+pub fn clone_elem_segment(el: ElemSegment) -> ElemSegment {
+    let exprs: Vec<Vec<Instr>> = Vec.with_capacity<Vec<Instr>>(el.init_exprs.len())
+    for i in 0..el.init_exprs.len() { exprs.push(el.init_exprs[i].clone()) }
+    ElemSegment {
+        mode: el.mode
+        table_idx: el.table_idx
+        offset_expr: el.offset_expr.clone()
+        elem_type: el.elem_type
+        use_exprs: el.use_exprs
+        func_idxs: el.func_idxs.clone()
+        init_exprs: move exprs
+    }
+}
+
+pub fn clone_data_segment(d: DataSegment) -> DataSegment {
+    DataSegment {
+        mem_idx: d.mem_idx
+        offset_expr: d.offset_expr.clone()
+        bytes: d.bytes.clone()
+        passive: d.passive
+    }
+}
+
+pub fn find_or_add_func_type(mut m: Module, move params: Vec<ValType>, move results: Vec<ValType>) -> u32 {
+    let want = FuncType { params: move params, results: move results }
+    for i in 0..m.types.len() {
+        if func_type_eq(m.types[i], want) {
+            return i.to_u32()
+        }
+    }
+    let idx = m.types.len().to_u32()
+    m.types.push(move want)
+    idx
+}
+
+// Deterministic iterative bottom-up merge sort of index array [0..n)
+// ordered by (keys[idx] DESC, idx ASC). Zero recursion, O(N log N).
+pub fn sort_indices_desc_u64(keys: Vec<u64>) -> Vec<u32> {
+    let n = keys.len()
+    let a: Vec<u32> = Vec.with_capacity<u32>(n)
+    let b: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        a.push(i.to_u32())
+        b.push(0)
+    }
+    if n <= 1 {
+        return a
+    }
+
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let ai = a[i]
+                let aj = a[j]
+                let ki = keys[ai.to_u64()]
+                let kj = keys[aj.to_u64()]
+                if ki > kj || (ki == kj && ai < aj) {
+                    b[k] = ai
+                    i += 1
+                } else {
+                    b[k] = aj
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                b[k] = a[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                b[k] = a[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for t in 0..n {
+            a[t] = b[t]
+        }
+        width *= 2
+    }
+    a
+}
+
+// Deterministic iterative bottom-up merge sort of index array [0..n)
+// ordered by (keys[idx] ASC, idx ASC). Zero recursion, O(N log N).
+pub fn sort_indices_asc_u64(keys: Vec<u64>) -> Vec<u32> {
+    let n = keys.len()
+    let a: Vec<u32> = Vec.with_capacity<u32>(n)
+    let b: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        a.push(i.to_u32())
+        b.push(0)
+    }
+    if n <= 1 {
+        return a
+    }
+
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                let ai = a[i]
+                let aj = a[j]
+                let ki = keys[ai.to_u64()]
+                let kj = keys[aj.to_u64()]
+                if ki < kj || (ki == kj && ai < aj) {
+                    b[k] = ai
+                    i += 1
+                } else {
+                    b[k] = aj
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                b[k] = a[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                b[k] = a[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for t in 0..n {
+            a[t] = b[t]
+        }
+        width *= 2
+    }
+    a
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+// Check if a function is pinned (exported, start, in any elem segment, or referenced by ref.func)
+pub fn compute_pinned_funcs(m: Module) -> Vec<bool> {
+    let total = m.total_funcs().to_u64()
+    let pinned: Vec<bool> = Vec.with_capacity<bool>(total)
+    for _ in 0..total {
+        pinned.push(false)
+    }
+    let num_imp = m.num_imported_funcs()
+    for i in 0..num_imp.to_u64() {
+        pinned[i] = true
+    }
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Func && e.index.to_u64() < total {
+            pinned[e.index.to_u64()] = true
+        }
+    }
+    if m.start is .Some(s) {
+        if s.to_u64() < total {
+            pinned[s.to_u64()] = true
+        }
+    }
+    for i in 0..m.elems.len() {
+        let el = m.elems[i]
+        for j in 0..el.func_idxs.len() {
+            let fi = el.func_idxs[j]
+            if fi.to_u64() < total {
+                pinned[fi.to_u64()] = true
+            }
+        }
+        for j in 0..el.init_exprs.len() {
+            let expr = el.init_exprs[j]
+            for k in 0..expr.len() {
+                if expr[k] is Instr.RefFunc { func_idx } {
+                    if func_idx.to_u64() < total {
+                        pinned[func_idx.to_u64()] = true
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..m.globals.len() {
+        let init = m.globals[i].init
+        for k in 0..init.len() {
+            if init[k] is Instr.RefFunc { func_idx } {
+                if func_idx.to_u64() < total {
+                    pinned[func_idx.to_u64()] = true
+                }
+            }
+        }
+    }
+    for i in 0..m.funcs.len() {
+        let code = m.funcs[i].code
+        for k in 0..code.len() {
+            if code[k] is Instr.RefFunc { func_idx } {
+                if func_idx.to_u64() < total {
+                    pinned[func_idx.to_u64()] = true
+                }
+            }
+        }
+    }
+    pinned
+}
+
+// ============================================================================
+// Pass 1: Custom Section Stripping & Metadata Cleanup
+// ============================================================================
+
+priv fn is_debug_custom_section(name: str) -> bool {
+    if name == "name" || name == "sourceMappingURL" || name == "external_debug_info" {
+        return true
+    }
+    str_starts_with(name, ".debug")
+}
+
+pub fn pass_strip_custom(mut m: Module, opts: OptOptions) -> bool {
+    if m.custom_sections.is_empty() {
+        return false
+    }
+    let old_len = m.custom_sections.len()
+    let kept: Vec<CustomSection> = Vec.with_capacity<CustomSection>(old_len)
+    for i in 0..old_len {
+        let cs = m.custom_sections[i]
+        let strip = false
+        if opts.strip_debug && is_debug_custom_section(cs.name) {
+            strip = true
+        }
+        if opts.strip_producers && cs.name == "producers" {
+            strip = true
+        }
+        if opts.strip_target_features && cs.name == "target_features" {
+            strip = true
+        }
+        if !strip {
+            kept.push(CustomSection {
+                name: cs.name.clone()
+                data: cs.data.clone()
+                after_section: cs.after_section
+            })
+        }
+    }
+    if kept.len() == old_len {
+        return false
+    }
+    m.custom_sections = move kept
+    true
+}
+
+// ============================================================================
+// Pass 2: Whole-Module Reachability GC (DCE / Tree-Shaking)
+// ============================================================================
+
+priv fn instr_uses_mem0(op: Instr) -> bool {
+    match op {
+        Instr.I32Load { .. } => true
+        Instr.I64Load { .. } => true
+        Instr.F32Load { .. } => true
+        Instr.F64Load { .. } => true
+        Instr.I32Load8S { .. } => true
+        Instr.I32Load8U { .. } => true
+        Instr.I32Load16S { .. } => true
+        Instr.I32Load16U { .. } => true
+        Instr.I64Load8S { .. } => true
+        Instr.I64Load8U { .. } => true
+        Instr.I64Load16S { .. } => true
+        Instr.I64Load16U { .. } => true
+        Instr.I64Load32S { .. } => true
+        Instr.I64Load32U { .. } => true
+        Instr.I32Store { .. } => true
+        Instr.I64Store { .. } => true
+        Instr.F32Store { .. } => true
+        Instr.F64Store { .. } => true
+        Instr.I32Store8 { .. } => true
+        Instr.I32Store16 { .. } => true
+        Instr.I64Store8 { .. } => true
+        Instr.I64Store16 { .. } => true
+        Instr.I64Store32 { .. } => true
+        Instr.SimdMem { .. } => true
+        Instr.SimdMemLane { .. } => true
+        _ => false
+    }
+}
+
+priv fn mark_func_live(
+    idx: u32,
+    num_imp_funcs: u32,
+    mut func_live: Vec<bool>,
+    mut func_wl: Vec<u32>,
+) {
+    if idx < num_imp_funcs {
+        return ()
+    }
+    let def_i = (idx - num_imp_funcs).to_u64()
+    if def_i < func_live.len() && !func_live[def_i] {
+        func_live[def_i] = true
+        func_wl.push(def_i.to_u32())
+    }
+}
+
+priv fn mark_global_live(
+    idx: u32,
+    num_imp_globals: u32,
+    mut global_live: Vec<bool>,
+    mut global_wl: Vec<u32>,
+) {
+    if idx < num_imp_globals {
+        return ()
+    }
+    let def_i = (idx - num_imp_globals).to_u64()
+    if def_i < global_live.len() && !global_live[def_i] {
+        global_live[def_i] = true
+        global_wl.push(def_i.to_u32())
+    }
+}
+
+priv fn mark_table_live(idx: u32, num_imp_tables: u32, mut table_live: Vec<bool>) {
+    if idx < num_imp_tables {
+        return ()
+    }
+    let def_i = (idx - num_imp_tables).to_u64()
+    if def_i < table_live.len() {
+        table_live[def_i] = true
+    }
+}
+
+priv fn mark_mem_live(idx: u32, num_imp_mems: u32, mut mem_live: Vec<bool>) {
+    if idx < num_imp_mems {
+        return ()
+    }
+    let def_i = (idx - num_imp_mems).to_u64()
+    if def_i < mem_live.len() {
+        mem_live[def_i] = true
+    }
+}
+
+priv fn mark_elem_live(idx: u32, mut elem_live: Vec<bool>, mut elem_wl: Vec<u32>) {
+    if idx.to_u64() < elem_live.len() && !elem_live[idx.to_u64()] {
+        elem_live[idx.to_u64()] = true
+        elem_wl.push(idx)
+    }
+}
+
+priv fn mark_data_live(idx: u32, mut data_live: Vec<bool>, mut data_wl: Vec<u32>) {
+    if idx.to_u64() < data_live.len() && !data_live[idx.to_u64()] {
+        data_live[idx.to_u64()] = true
+        data_wl.push(idx)
+    }
+}
+
+priv fn scan_const_expr_refs(
+    expr: Vec<Instr>,
+    num_imp_funcs: u32,
+    num_imp_globals: u32,
+    mut func_live: Vec<bool>,
+    mut func_wl: Vec<u32>,
+    mut global_live: Vec<bool>,
+    mut global_wl: Vec<u32>,
+    mut ref_func_seen: Vec<bool>,
+) {
+    for i in 0..expr.len() {
+        match expr[i] {
+            Instr.GlobalGet { idx } => {
+                mark_global_live(idx, num_imp_globals, mut global_live, mut global_wl)
+            }
+            Instr.RefFunc { func_idx } => {
+                mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
+                if func_idx.to_u64() < ref_func_seen.len() {
+                    ref_func_seen[func_idx.to_u64()] = true
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn pass_module_dce(mut m: Module) -> bool {
+    let num_imp_funcs = m.num_imported_funcs()
+    let num_imp_globals = m.num_imported_globals()
+    let num_imp_tables = m.num_imported_tables()
+    let num_imp_mems = m.num_imported_memories()
+
+    let n_funcs = m.funcs.len()
+    let n_globals = m.globals.len()
+    let n_tables = m.tables.len()
+    let n_mems = m.memories.len()
+    let n_elems = m.elems.len()
+    let n_data = m.data.len()
+    let total_funcs = num_imp_funcs.to_u64() + n_funcs
+
+    let func_live: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+    for _ in 0..n_funcs { func_live.push(false) }
+    let global_live: Vec<bool> = Vec.with_capacity<bool>(n_globals)
+    for _ in 0..n_globals { global_live.push(false) }
+    let table_live: Vec<bool> = Vec.with_capacity<bool>(n_tables)
+    for _ in 0..n_tables { table_live.push(false) }
+    let mem_live: Vec<bool> = Vec.with_capacity<bool>(n_mems)
+    for _ in 0..n_mems { mem_live.push(false) }
+    let elem_live: Vec<bool> = Vec.with_capacity<bool>(n_elems)
+    for _ in 0..n_elems { elem_live.push(false) }
+    let data_live: Vec<bool> = Vec.with_capacity<bool>(n_data)
+    for _ in 0..n_data { data_live.push(false) }
+    let ref_func_seen: Vec<bool> = Vec.with_capacity<bool>(total_funcs)
+    for _ in 0..total_funcs { ref_func_seen.push(false) }
+
+    let func_wl: Vec<u32> = []
+    let global_wl: Vec<u32> = []
+    let elem_wl: Vec<u32> = []
+    let data_wl: Vec<u32> = []
+
+    // Root 1: All exports
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        match e.kind {
+            ExportKind.Func => mark_func_live(e.index, num_imp_funcs, mut func_live, mut func_wl)
+            ExportKind.Table => mark_table_live(e.index, num_imp_tables, mut table_live)
+            ExportKind.Memory => mark_mem_live(e.index, num_imp_mems, mut mem_live)
+            ExportKind.Global => mark_global_live(e.index, num_imp_globals, mut global_live, mut global_wl)
+        }
+    }
+
+    // Root 2: Start function
+    if m.start is .Some(s) {
+        mark_func_live(s, num_imp_funcs, mut func_live, mut func_wl)
+    }
+
+    // Root 3: Active element segments (preserve instantiation effects & table init traps!)
+    for i in 0..n_elems {
+        if m.elems[i].mode == ElemMode.Active {
+            mark_elem_live(i.to_u32(), mut elem_live, mut elem_wl)
+        }
+    }
+
+    // Root 4: Active data segments (preserve instantiation effects & OOB memory traps!)
+    for i in 0..n_data {
+        if !m.data[i].passive {
+            mark_data_live(i.to_u32(), mut data_live, mut data_wl)
+        }
+    }
+
+    // Iterative worklist propagation (zero recursion)
+    let f_head: u64 = 0
+    let g_head: u64 = 0
+    let e_head: u64 = 0
+    let d_head: u64 = 0
+
+    loop {
+        while f_head < func_wl.len() || g_head < global_wl.len() || e_head < elem_wl.len() || d_head < data_wl.len() {
+            while f_head < func_wl.len() {
+                let def_i = func_wl[f_head].to_u64()
+                f_head += 1
+                let code = m.funcs[def_i].code
+                for k in 0..code.len() {
+                    let op = code[k]
+                    if instr_uses_mem0(op) {
+                        mark_mem_live(0, num_imp_mems, mut mem_live)
+                    }
+                    match op {
+                        Instr.Call { func_idx } => {
+                            mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
+                        }
+                        Instr.RefFunc { func_idx } => {
+                            mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
+                            if func_idx.to_u64() < total_funcs {
+                                ref_func_seen[func_idx.to_u64()] = true
+                            }
+                        }
+                        Instr.GlobalGet { idx } => {
+                            mark_global_live(idx, num_imp_globals, mut global_live, mut global_wl)
+                        }
+                        Instr.GlobalSet { idx } => {
+                            mark_global_live(idx, num_imp_globals, mut global_live, mut global_wl)
+                        }
+                        Instr.CallIndirect { table_idx, .. } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableGet { table_idx } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableSet { table_idx } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableGrow { table_idx } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableSize { table_idx } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableFill { table_idx } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableCopy { dst_table, src_table } => {
+                            mark_table_live(dst_table, num_imp_tables, mut table_live)
+                            mark_table_live(src_table, num_imp_tables, mut table_live)
+                        }
+                        Instr.TableInit { elem_idx, table_idx } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                            mark_elem_live(elem_idx, mut elem_live, mut elem_wl)
+                        }
+                        Instr.ElemDrop { elem_idx } => {
+                            mark_elem_live(elem_idx, mut elem_live, mut elem_wl)
+                        }
+                        Instr.MemorySize { mem_idx } => {
+                            mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
+                        }
+                        Instr.MemoryGrow { mem_idx } => {
+                            mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
+                        }
+                        Instr.MemoryFill { mem_idx } => {
+                            mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
+                        }
+                        Instr.MemoryCopy { dst_mem, src_mem } => {
+                            mark_mem_live(dst_mem, num_imp_mems, mut mem_live)
+                            mark_mem_live(src_mem, num_imp_mems, mut mem_live)
+                        }
+                        Instr.MemoryInit { data_idx, mem_idx } => {
+                            mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
+                            mark_data_live(data_idx, mut data_live, mut data_wl)
+                        }
+                        Instr.DataDrop { data_idx } => {
+                            mark_data_live(data_idx, mut data_live, mut data_wl)
+                        }
+                        _ => ()
+                    }
+                }
+            }
+
+            while g_head < global_wl.len() {
+                let def_i = global_wl[g_head].to_u64()
+                g_head += 1
+                scan_const_expr_refs(
+                    m.globals[def_i].init,
+                    num_imp_funcs,
+                    num_imp_globals,
+                    mut func_live,
+                    mut func_wl,
+                    mut global_live,
+                    mut global_wl,
+                    mut ref_func_seen,
+                )
+            }
+
+            while e_head < elem_wl.len() {
+                let ei = elem_wl[e_head].to_u64()
+                e_head += 1
+                let el = m.elems[ei]
+                if el.mode == ElemMode.Active {
+                    mark_table_live(el.table_idx, num_imp_tables, mut table_live)
+                    scan_const_expr_refs(
+                        el.offset_expr,
+                        num_imp_funcs,
+                        num_imp_globals,
+                        mut func_live,
+                        mut func_wl,
+                        mut global_live,
+                        mut global_wl,
+                        mut ref_func_seen,
+                    )
+                }
+                for j in 0..el.func_idxs.len() {
+                    mark_func_live(el.func_idxs[j], num_imp_funcs, mut func_live, mut func_wl)
+                }
+                for j in 0..el.init_exprs.len() {
+                    scan_const_expr_refs(
+                        el.init_exprs[j],
+                        num_imp_funcs,
+                        num_imp_globals,
+                        mut func_live,
+                        mut func_wl,
+                        mut global_live,
+                        mut global_wl,
+                        mut ref_func_seen,
+                    )
+                }
+            }
+
+            while d_head < data_wl.len() {
+                let di = data_wl[d_head].to_u64()
+                d_head += 1
+                let d = m.data[di]
+                if !d.passive {
+                    mark_mem_live(d.mem_idx, num_imp_mems, mut mem_live)
+                    scan_const_expr_refs(
+                        d.offset_expr,
+                        num_imp_funcs,
+                        num_imp_globals,
+                        mut func_live,
+                        mut func_wl,
+                        mut global_live,
+                        mut global_wl,
+                        mut ref_func_seen,
+                    )
+                }
+            }
+        }
+
+        // Preserve declarative elem segments that declare any live `ref.func` target
+        // and feed their referenced functions back into the worklist!
+        let added_decl = false
+        for i in 0..n_elems {
+            if !elem_live[i] && m.elems[i].mode == ElemMode.Declarative {
+                let el = m.elems[i]
+                let needed = false
+                for j in 0..el.func_idxs.len() {
+                    let fi = el.func_idxs[j].to_u64()
+                    if fi < total_funcs && ref_func_seen[fi] {
+                        needed = true
+                    }
+                }
+                for j in 0..el.init_exprs.len() {
+                    let expr = el.init_exprs[j]
+                    for k in 0..expr.len() {
+                        if expr[k] is Instr.RefFunc { func_idx } {
+                            if func_idx.to_u64() < total_funcs && ref_func_seen[func_idx.to_u64()] {
+                                needed = true
+                            }
+                        }
+                    }
+                }
+                if needed {
+                    mark_elem_live(i.to_u32(), mut elem_live, mut elem_wl)
+                    added_decl = true
+                }
+            }
+        }
+        if !added_decl {
+            break ()
+        }
+    }
+
+    let changed = false
+
+    // Compact functions
+    let dead_funcs: u64 = 0
+    for i in 0..n_funcs { if !func_live[i] { dead_funcs += 1 } }
+    if dead_funcs > 0 {
+        changed = true
+        let func_map: Vec<u32> = Vec.with_capacity<u32>(total_funcs)
+        for i in 0..num_imp_funcs { func_map.push(i) }
+        let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs - dead_funcs)
+        let next_idx = num_imp_funcs
+        for i in 0..n_funcs {
+            if func_live[i] {
+                func_map.push(next_idx)
+                next_idx += 1
+                new_funcs.push(clone_func_body(m.funcs[i]))
+            } else {
+                func_map.push(NO_INDEX)
+            }
+        }
+        m.funcs = move new_funcs
+        remap_func_indices(mut m, func_map)
+    }
+
+    // Compact globals
+    let dead_globals: u64 = 0
+    for i in 0..n_globals { if !global_live[i] { dead_globals += 1 } }
+    if dead_globals > 0 {
+        changed = true
+        let global_map: Vec<u32> = Vec.with_capacity<u32>(num_imp_globals.to_u64() + n_globals)
+        for i in 0..num_imp_globals { global_map.push(i) }
+        let new_globals: Vec<GlobalDef> = Vec.with_capacity<GlobalDef>(n_globals - dead_globals)
+        let next_idx = num_imp_globals
+        for i in 0..n_globals {
+            if global_live[i] {
+                global_map.push(next_idx)
+                next_idx += 1
+                new_globals.push(clone_global_def(m.globals[i]))
+            } else {
+                global_map.push(NO_INDEX)
+            }
+        }
+        m.globals = move new_globals
+        remap_global_indices(mut m, global_map)
+    }
+
+    // Compact tables
+    let dead_tables: u64 = 0
+    for i in 0..n_tables { if !table_live[i] { dead_tables += 1 } }
+    if dead_tables > 0 {
+        changed = true
+        let table_map: Vec<u32> = Vec.with_capacity<u32>(num_imp_tables.to_u64() + n_tables)
+        for i in 0..num_imp_tables { table_map.push(i) }
+        let new_tables: Vec<TableType> = Vec.with_capacity<TableType>(n_tables - dead_tables)
+        let next_idx = num_imp_tables
+        for i in 0..n_tables {
+            if table_live[i] {
+                table_map.push(next_idx)
+                next_idx += 1
+                new_tables.push(m.tables[i])
+            } else {
+                table_map.push(NO_INDEX)
+            }
+        }
+        m.tables = move new_tables
+        remap_table_indices(mut m, table_map)
+    }
+
+    // Compact memories
+    let dead_mems: u64 = 0
+    for i in 0..n_mems { if !mem_live[i] { dead_mems += 1 } }
+    if dead_mems > 0 {
+        changed = true
+        let mem_map: Vec<u32> = Vec.with_capacity<u32>(num_imp_mems.to_u64() + n_mems)
+        for i in 0..num_imp_mems { mem_map.push(i) }
+        let new_mems: Vec<Limits> = Vec.with_capacity<Limits>(n_mems - dead_mems)
+        let next_idx = num_imp_mems
+        for i in 0..n_mems {
+            if mem_live[i] {
+                mem_map.push(next_idx)
+                next_idx += 1
+                new_mems.push(m.memories[i])
+            } else {
+                mem_map.push(NO_INDEX)
+            }
+        }
+        m.memories = move new_mems
+        remap_memory_indices(mut m, mem_map)
+    }
+
+    // Compact elems
+    let dead_elems: u64 = 0
+    for i in 0..n_elems { if !elem_live[i] { dead_elems += 1 } }
+    if dead_elems > 0 {
+        changed = true
+        let elem_map: Vec<u32> = Vec.with_capacity<u32>(n_elems)
+        let new_elems: Vec<ElemSegment> = Vec.with_capacity<ElemSegment>(n_elems - dead_elems)
+        let next_idx: u32 = 0
+        for i in 0..n_elems {
+            if elem_live[i] {
+                elem_map.push(next_idx)
+                next_idx += 1
+                new_elems.push(clone_elem_segment(m.elems[i]))
+            } else {
+                elem_map.push(NO_INDEX)
+            }
+        }
+        m.elems = move new_elems
+        remap_elem_indices(mut m, elem_map)
+    }
+
+    // Compact data segments
+    let dead_data: u64 = 0
+    for i in 0..n_data { if !data_live[i] { dead_data += 1 } }
+    if dead_data > 0 {
+        changed = true
+        let data_map: Vec<u32> = Vec.with_capacity<u32>(n_data)
+        let new_data: Vec<DataSegment> = Vec.with_capacity<DataSegment>(n_data - dead_data)
+        let next_idx: u32 = 0
+        for i in 0..n_data {
+            if data_live[i] {
+                data_map.push(next_idx)
+                next_idx += 1
+                new_data.push(clone_data_segment(m.data[i]))
+            } else {
+                data_map.push(NO_INDEX)
+            }
+        }
+        m.data = move new_data
+        remap_data_indices(mut m, data_map)
+    }
+
+    changed
+}
+
+// ============================================================================
+// Pass 3: Type Section Deduplication, BlockType Normalization & Hot-Sorting
+// ============================================================================
+
+priv fn normalize_blocktype_if_simple(bt: BlockType, types: Vec<FuncType>) -> (BlockType, bool) {
+    if bt is BlockType.TypeIdx { idx } {
+        if idx.to_u64() < types.len() {
+            let ft = types[idx.to_u64()]
+            if ft.params.is_empty() {
+                if ft.results.is_empty() {
+                    return (BlockType.Empty, true)
+                }
+                if ft.results.len() == 1 {
+                    return (BlockType.Value { vt: ft.results[0] }, true)
+                }
+            }
+        }
+    }
+    (bt, false)
+}
+
+pub fn pass_dedup_types(mut m: Module) -> bool {
+    let n_types = m.types.len()
+    if n_types == 0 {
+        return false
+    }
+
+    let changed = false
+
+    // Step 0: Normalize BlockType.TypeIdx with ()->() or ()->(T) to 1-byte Empty/Value
+    for f in mut m.funcs {
+        for j in 0..f.code.len() {
+            match f.code[j] {
+                Instr.Block { bt } => {
+                    let (nbt, ch) = normalize_blocktype_if_simple(bt, m.types)
+                    if ch { f.code[j] = Instr.Block { bt: nbt }; changed = true }
+                }
+                Instr.Loop { bt } => {
+                    let (nbt, ch) = normalize_blocktype_if_simple(bt, m.types)
+                    if ch { f.code[j] = Instr.Loop { bt: nbt }; changed = true }
+                }
+                Instr.If { bt } => {
+                    let (nbt, ch) = normalize_blocktype_if_simple(bt, m.types)
+                    if ch { f.code[j] = Instr.If { bt: nbt }; changed = true }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Step 1: Count exact references per type index
+    let counts: Vec<u64> = Vec.with_capacity<u64>(n_types)
+    for _ in 0..n_types { counts.push(0) }
+
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Func { type_idx } {
+            if type_idx.to_u64() < n_types {
+                counts[type_idx.to_u64()] = counts[type_idx.to_u64()] + 1
+            }
+        }
+    }
+    for i in 0..m.funcs.len() {
+        let tidx = m.funcs[i].type_idx.to_u64()
+        if tidx < n_types {
+            counts[tidx] = counts[tidx] + 1
+        }
+        let code = m.funcs[i].code
+        for j in 0..code.len() {
+            match code[j] {
+                Instr.Block { bt } => {
+                    if bt is BlockType.TypeIdx { idx } {
+                        if idx.to_u64() < n_types {
+                            counts[idx.to_u64()] = counts[idx.to_u64()] + 2
+                        }
+                    }
+                }
+                Instr.Loop { bt } => {
+                    if bt is BlockType.TypeIdx { idx } {
+                        if idx.to_u64() < n_types {
+                            counts[idx.to_u64()] = counts[idx.to_u64()] + 2
+                        }
+                    }
+                }
+                Instr.If { bt } => {
+                    if bt is BlockType.TypeIdx { idx } {
+                        if idx.to_u64() < n_types {
+                            counts[idx.to_u64()] = counts[idx.to_u64()] + 2
+                        }
+                    }
+                }
+                Instr.CallIndirect { type_idx, .. } => {
+                    if type_idx.to_u64() < n_types {
+                        counts[type_idx.to_u64()] = counts[type_idx.to_u64()] + 2
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Step 2: Deduplicate used types & accumulate combined usage counts
+    let canon_types: Vec<FuncType> = []
+    let canon_counts: Vec<u64> = []
+    let old_to_canon: Vec<u32> = Vec.with_capacity<u32>(n_types)
+
+    for i in 0..n_types {
+        if counts[i] == 0 {
+            old_to_canon.push(NO_INDEX)
+            continue
+        }
+        let found = NO_INDEX
+        for c in 0..canon_types.len() {
+            if func_type_eq(canon_types[c], m.types[i]) {
+                found = c.to_u32()
+                break
+            }
+        }
+        if found != NO_INDEX {
+            old_to_canon.push(found)
+            canon_counts[found.to_u64()] = canon_counts[found.to_u64()] + counts[i]
+        } else {
+            let cid = canon_types.len().to_u32()
+            canon_types.push(FuncType {
+                params: m.types[i].params.clone()
+                results: m.types[i].results.clone()
+            })
+            canon_counts.push(counts[i])
+            old_to_canon.push(cid)
+        }
+    }
+
+    // Step 3: Sort canonical types by usage frequency descending (keeps hottest types < 64 for 1-byte s33/u32 LEB128!)
+    let order = sort_indices_desc_u64(canon_counts)
+    let canon_to_new: Vec<u32> = Vec.with_capacity<u32>(canon_types.len())
+    for _ in 0..canon_types.len() { canon_to_new.push(0) }
+    let final_types: Vec<FuncType> = Vec.with_capacity<FuncType>(canon_types.len())
+    for new_i in 0..order.len() {
+        let cid = order[new_i].to_u64()
+        canon_to_new[cid] = new_i.to_u32()
+        final_types.push(FuncType {
+            params: canon_types[cid].params.clone()
+            results: canon_types[cid].results.clone()
+        })
+    }
+
+    let type_map: Vec<u32> = Vec.with_capacity<u32>(n_types)
+    let remapped = final_types.len() != n_types
+    for i in 0..n_types {
+        let cid = old_to_canon[i]
+        if cid == NO_INDEX {
+            type_map.push(NO_INDEX)
+            remapped = true
+        } else {
+            let ni = canon_to_new[cid.to_u64()]
+            type_map.push(ni)
+            if ni != i.to_u32() {
+                remapped = true
+            }
+        }
+    }
+
+    if !remapped {
+        return changed
+    }
+
+    m.types = move final_types
+    remap_type_indices(mut m, type_map)
+    true
+}
+
+// ============================================================================
+// Pass 5: Global Constant Propagation & Immutable Global Elimination
+// ============================================================================
+
+priv fn simple_const_init(init: Vec<Instr>) -> Option<Instr> {
+    if init.len() == 2 && init[1] == Instr.End {
+        let op = init[0]
+        match op {
+            Instr.I32Const { .. } => return .Some(op)
+            Instr.I64Const { .. } => return .Some(op)
+            Instr.F32Const { .. } => return .Some(op)
+            Instr.F64Const { .. } => return .Some(op)
+            Instr.RefNull { .. } => return .Some(op)
+            Instr.RefFunc { .. } => return .Some(op)
+            _ => ()
+        }
+    }
+    .None
+}
+
+priv fn simple_const_encoded_size(op: Instr) -> u64 {
+    match op {
+        Instr.I32Const { v } => 1 + leb_i32_size(v).to_u64()
+        Instr.I64Const { v } => 1 + leb_i64_size(v).to_u64()
+        Instr.F32Const { .. } => 5
+        Instr.F64Const { .. } => 9
+        Instr.RefNull { .. } => 2
+        Instr.RefFunc { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
+        _ => 10
+    }
+}
+
+pub fn pass_simplify_globals(mut m: Module) -> bool {
+    let n_globals = m.globals.len()
+    if n_globals == 0 {
+        return false
+    }
+    let num_imp = m.num_imported_globals()
+
+    let is_exported: Vec<bool> = Vec.with_capacity<bool>(n_globals)
+    let write_count: Vec<u32> = Vec.with_capacity<u32>(n_globals)
+    let read_count: Vec<u32> = Vec.with_capacity<u32>(n_globals)
+    let all_writes_match_init: Vec<bool> = Vec.with_capacity<bool>(n_globals)
+    let has_const_init: Vec<bool> = Vec.with_capacity<bool>(n_globals)
+    let const_inits: Vec<Instr> = Vec.with_capacity<Instr>(n_globals)
+
+    for i in 0..n_globals {
+        let g_idx = num_imp + i.to_u32()
+        is_exported.push(m.is_global_exported(g_idx))
+        write_count.push(0)
+        read_count.push(0)
+        if simple_const_init(m.globals[i].init) is .Some(c) {
+            has_const_init.push(true)
+            const_inits.push(c)
+            all_writes_match_init.push(true)
+        } else {
+            has_const_init.push(false)
+            const_inits.push(Instr.Nop)
+            all_writes_match_init.push(false)
+        }
+    }
+
+    // Scan all function instructions for reads and writes of defined globals
+    for fi in 0..m.funcs.len() {
+        let code = m.funcs[fi].code
+        for pc in 0..code.len() {
+            match code[pc] {
+                Instr.GlobalGet { idx } => {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals {
+                            read_count[di] = read_count[di] + 1
+                        }
+                    }
+                }
+                Instr.GlobalSet { idx } => {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals {
+                            write_count[di] = write_count[di] + 1
+                            if all_writes_match_init[di] {
+                                if pc == 0 || code[pc - 1] != const_inits[di] {
+                                    all_writes_match_init[di] = false
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Count reads in global inits, elem/data offsets
+    for i in 0..n_globals {
+        let init = m.globals[i].init
+        for k in 0..init.len() {
+            if init[k] is Instr.GlobalGet { idx } {
+                if idx >= num_imp {
+                    let di = (idx - num_imp).to_u64()
+                    if di < n_globals { read_count[di] = read_count[di] + 1 }
+                }
+            }
+        }
+    }
+    for i in 0..m.elems.len() {
+        let oe = m.elems[i].offset_expr
+        for k in 0..oe.len() {
+            if oe[k] is Instr.GlobalGet { idx } {
+                if idx >= num_imp {
+                    let di = (idx - num_imp).to_u64()
+                    if di < n_globals { read_count[di] = read_count[di] + 1 }
+                }
+            }
+        }
+    }
+    for i in 0..m.data.len() {
+        let oe = m.data[i].offset_expr
+        for k in 0..oe.len() {
+            if oe[k] is Instr.GlobalGet { idx } {
+                if idx >= num_imp {
+                    let di = (idx - num_imp).to_u64()
+                    if di < n_globals { read_count[di] = read_count[di] + 1 }
+                }
+            }
+        }
+    }
+
+    let changed = false
+    let drop_writes: Vec<bool> = Vec.with_capacity<bool>(n_globals)
+    for _ in 0..n_globals { drop_writes.push(false) }
+
+    // Step 1: Promote internal mutable globals that are never written (or only written with init value) to immutable
+    for i in 0..n_globals {
+        if m.globals[i].mutable && !is_exported[i] {
+            if write_count[i] == 0 {
+                m.globals[i].mutable = false
+                changed = true
+            } else if all_writes_match_init[i] {
+                m.globals[i].mutable = false
+                drop_writes[i] = true
+                changed = true
+            }
+        }
+    }
+
+    // Step 2: Decide which immutable constant globals to inline into GlobalGet sites
+    let inline_global: Vec<bool> = Vec.with_capacity<bool>(n_globals)
+    let any_inline = false
+    let any_drop_writes = false
+    for i in 0..n_globals {
+        if drop_writes[i] { any_drop_writes = true }
+        let do_inline = false
+        if !m.globals[i].mutable && has_const_init[i] && read_count[i] > 0 {
+            let g_idx = num_imp + i.to_u32()
+            let get_sz = 1u64 + leb_u32_size(g_idx).to_u64()
+            let c_sz = simple_const_encoded_size(const_inits[i])
+            if c_sz <= get_sz {
+                do_inline = true
+            } else if !is_exported[i] {
+                // Cost of keeping global def: 2 (type+mut) + c_sz + 1 (End)
+                let def_sz = 3u64 + c_sz
+                let extra = read_count[i].to_u64() * (c_sz - get_sz)
+                if extra <= def_sz {
+                    do_inline = true
+                }
+            }
+        }
+        if do_inline { any_inline = true }
+        inline_global.push(do_inline)
+    }
+
+    if !any_inline && !any_drop_writes {
+        return changed
+    }
+
+    // Apply replacements in all function bodies
+    for f in mut m.funcs {
+        for pc in 0..f.code.len() {
+            match f.code[pc] {
+                Instr.GlobalSet { idx } => {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals && drop_writes[di] {
+                            f.code[pc] = Instr.Drop
+                            changed = true
+                        }
+                    }
+                }
+                Instr.GlobalGet { idx } => {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals && inline_global[di] {
+                            f.code[pc] = const_inits[di]
+                            changed = true
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    // Apply inlining in global inits, elem offsets, and data offsets too
+    if any_inline {
+        for g in mut m.globals {
+            for k in 0..g.init.len() {
+                if g.init[k] is Instr.GlobalGet { idx } {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals && inline_global[di] {
+                            g.init[k] = const_inits[di]
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        for el in mut m.elems {
+            for k in 0..el.offset_expr.len() {
+                if el.offset_expr[k] is Instr.GlobalGet { idx } {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals && inline_global[di] {
+                            el.offset_expr[k] = const_inits[di]
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        for d in mut m.data {
+            for k in 0..d.offset_expr.len() {
+                if d.offset_expr[k] is Instr.GlobalGet { idx } {
+                    if idx >= num_imp {
+                        let di = (idx - num_imp).to_u64()
+                        if di < n_globals && inline_global[di] {
+                            d.offset_expr[k] = const_inits[di]
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    changed
+}
+
+// ============================================================================
+// Pass 7: Active Data Segment Packing & Coalescing (memory-packing)
+// ============================================================================
+
+priv fn module_has_bulk_data_refs(m: Module) -> bool {
+    for i in 0..m.funcs.len() {
+        let code = m.funcs[i].code
+        for j in 0..code.len() {
+            match code[j] {
+                Instr.MemoryInit { .. } => return true
+                Instr.DataDrop { .. } => return true
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn data_const_offset(expr: Vec<Instr>) -> Option<u64> {
+    if expr.len() == 2 && expr[1] == Instr.End {
+        if expr[0] is Instr.I32Const { v } {
+            return .Some(v.to_u32().to_u64())
+        }
+    }
+    .None
+}
+
+priv fn make_i32_offset_expr(off: u64) -> Vec<Instr> {
+    [Instr.I32Const { v: off.to_u32().to_i32() }, Instr.End]
+}
+
+priv fn active_data_header_cost(mem_idx: u32, off: u64, data_len: u64) -> u64 {
+    let base: u64 = if mem_idx == 0 { 1 } else { 1 + leb_u32_size(mem_idx).to_u64() }
+    // mode + I32Const(1 + leb) + End(1) + leb(len)
+    base + 2 + leb_i32_size(off.to_u32().to_i32()).to_u64() + leb_u32_size(data_len.to_u32()).to_u64()
+}
+
+pub fn pass_memory_packing(mut m: Module) -> bool {
+    let n_data = m.data.len()
+    if n_data == 0 {
+        return false
+    }
+
+    let num_imp_mems = m.num_imported_memories()
+    let has_bulk_refs = module_has_bulk_data_refs(m)
+
+    // Precompute offset & length of each segment for overlap checks
+    let seg_known: Vec<bool> = Vec.with_capacity<bool>(n_data)
+    let seg_off: Vec<u64> = Vec.with_capacity<u64>(n_data)
+    let seg_end: Vec<u64> = Vec.with_capacity<u64>(n_data)
+    for i in 0..n_data {
+        let d = m.data[i]
+        if !d.passive {
+            if data_const_offset(d.offset_expr) is .Some(off) {
+                seg_known.push(true)
+                seg_off.push(off)
+                seg_end.push(off + d.bytes.len())
+            } else {
+                seg_known.push(false)
+                seg_off.push(0)
+                seg_end.push(0)
+            }
+        } else {
+            seg_known.push(false)
+            seg_off.push(0)
+            seg_end.push(0)
+        }
+    }
+
+    let new_data: Vec<DataSegment> = Vec.with_capacity<DataSegment>(n_data)
+    let changed = false
+
+    for i in 0..n_data {
+        let d = m.data[i]
+        // Must be active, internally-defined memory, known constant offset
+        if d.passive || m.is_memory_imported(d.mem_idx) || !seg_known[i] {
+            new_data.push(clone_data_segment(d))
+            continue
+        }
+
+        let off = seg_off[i]
+        let blen = d.bytes.len()
+        let mem_def = (d.mem_idx - num_imp_mems).to_u64()
+        if mem_def >= m.memories.len() {
+            new_data.push(clone_data_segment(d))
+            continue
+        }
+        let mem_bytes = m.memories[mem_def].min.to_u64() * 65536
+        // CRITICAL SOUNDNESS: Never strip/split out-of-bounds active segments (must preserve instantiation trap!)
+        if off + blen > mem_bytes {
+            new_data.push(clone_data_segment(d))
+            continue
+        }
+
+        // CRITICAL SOUNDNESS: Never strip zeros if any earlier active segment on same memory could overlap!
+        let overlaps_earlier = for j in 0..i {
+            if !m.data[j].passive && m.data[j].mem_idx == d.mem_idx {
+                if !seg_known[j] {
+                    break true
+                }
+                if seg_off[j] < off + blen && seg_end[j] > off {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if overlaps_earlier {
+            new_data.push(clone_data_segment(d))
+            continue
+        }
+
+        // Find first and last non-zero byte
+        let first_nz: u64 = 0
+        while first_nz < blen && d.bytes[first_nz] == 0 {
+            first_nz += 1
+        }
+        if first_nz == blen {
+            // Entire segment is zero and guaranteed in-bounds & non-overlapping!
+            if !has_bulk_refs {
+                changed = true
+                continue
+            }
+            if blen > 0 {
+                changed = true
+                new_data.push(DataSegment {
+                    mem_idx: d.mem_idx
+                    offset_expr: make_i32_offset_expr(off)
+                    bytes: []
+                    passive: false
+                })
+            } else {
+                new_data.push(clone_data_segment(d))
+            }
+            continue
+        }
+
+        let last_nz = blen - 1
+        while last_nz > first_nz && d.bytes[last_nz] == 0 {
+            last_nz -= 1
+        }
+
+        let trimmed_len = last_nz - first_nz + 1
+        if first_nz > 0 || trimmed_len < blen {
+            changed = true
+        }
+
+        // If bulk data refs exist, we cannot split (would shift data segment indices); just emit trimmed segment
+        if has_bulk_refs {
+            let trimmed: Vec<u8> = Vec.with_capacity<u8>(trimmed_len)
+            for k in first_nz..(last_nz + 1) {
+                trimmed.push(d.bytes[k])
+            }
+            new_data.push(DataSegment {
+                mem_idx: d.mem_idx
+                offset_expr: make_i32_offset_expr(off + first_nz)
+                bytes: move trimmed
+                passive: false
+            })
+            continue
+        }
+
+        // Split long internal zero runs whenever zero_run > new segment header cost
+        let chunk_start = first_nz
+        let pos = first_nz
+        while pos <= last_nz {
+            if d.bytes[pos] == 0 {
+                let z_start = pos
+                while pos <= last_nz && d.bytes[pos] == 0 {
+                    pos += 1
+                }
+                let z_len = pos - z_start
+                let next_off = off + pos
+                let est_rem = last_nz + 1 - pos
+                let split_cost = active_data_header_cost(d.mem_idx, next_off, est_rem)
+                if z_len > split_cost {
+                    // Emit chunk [chunk_start .. z_start)
+                    let clen = z_start - chunk_start
+                    let cbytes: Vec<u8> = Vec.with_capacity<u8>(clen)
+                    for k in chunk_start..z_start {
+                        cbytes.push(d.bytes[k])
+                    }
+                    new_data.push(DataSegment {
+                        mem_idx: d.mem_idx
+                        offset_expr: make_i32_offset_expr(off + chunk_start)
+                        bytes: move cbytes
+                        passive: false
+                    })
+                    chunk_start = pos
+                    changed = true
+                }
+            } else {
+                pos += 1
+            }
+        }
+
+        // Emit final chunk [chunk_start .. last_nz + 1)
+        let flen = last_nz + 1 - chunk_start
+        let fbytes: Vec<u8> = Vec.with_capacity<u8>(flen)
+        for k in chunk_start..(last_nz + 1) {
+            fbytes.push(d.bytes[k])
+        }
+        new_data.push(DataSegment {
+            mem_idx: d.mem_idx
+            offset_expr: make_i32_offset_expr(off + chunk_start)
+            bytes: move fbytes
+            passive: false
+        })
+    }
+
+    // Coalesce adjacent active segments with tiny gaps if no bulk data refs
+    if !has_bulk_refs && new_data.len() >= 2 {
+        let merged: Vec<DataSegment> = Vec.with_capacity<DataSegment>(new_data.len())
+        let i: u64 = 0
+        while i < new_data.len() {
+            let cur = new_data[i]
+            if !cur.passive && !m.is_memory_imported(cur.mem_idx) {
+                if data_const_offset(cur.offset_expr) is .Some(cur_off) {
+                    let cur_mem = cur.mem_idx
+                    let cur_bytes = cur.bytes.clone()
+                    let j = i + 1
+                    while j < new_data.len() {
+                        let nxt = new_data[j]
+                        if nxt.passive || nxt.mem_idx != cur_mem {
+                            break
+                        }
+                        if data_const_offset(nxt.offset_expr) is .Some(nxt_off) {
+                            let cur_end = cur_off + cur_bytes.len()
+                            let mem_def = (cur_mem - num_imp_mems).to_u64()
+                            let mem_bytes = if mem_def < m.memories.len() { m.memories[mem_def].min.to_u64() * 65536 } else { 0 }
+                            if nxt_off >= cur_end && nxt_off + nxt.bytes.len() <= mem_bytes {
+                                let gap = nxt_off - cur_end
+                                let hdr_cost = active_data_header_cost(cur_mem, nxt_off, nxt.bytes.len())
+                                if gap < hdr_cost {
+                                    for _ in 0..gap { cur_bytes.push(0) }
+                                    for b in 0..nxt.bytes.len() { cur_bytes.push(nxt.bytes[b]) }
+                                    changed = true
+                                    j += 1
+                                    continue
+                                }
+                            }
+                        }
+                        break
+                    }
+                    merged.push(DataSegment {
+                        mem_idx: cur_mem
+                        offset_expr: make_i32_offset_expr(cur_off)
+                        bytes: move cur_bytes
+                        passive: false
+                    })
+                    i = j
+                    continue
+                }
+            }
+            merged.push(clone_data_segment(cur))
+            i += 1
+        }
+        if changed {
+            m.data = move merged
+        }
+    } else if changed {
+        m.data = move new_data
+    }
+
+    changed
+}
+
+// ============================================================================
+// Pass 8: Locality-Preserving Function & Global Hot-Index Promotion (< 128)
+// Promotes ONLY the top hottest functions/globals into 1-byte LEB128 indices
+// (0..127) while keeping original relative order within both the hot partition
+// and the cold partition! Gets 100% of raw LEB128 byte savings while preserving
+// LLVM/module code locality for Brotli-11 compression!
+// ============================================================================
+
+priv fn build_locality_hot_order(freq: Vec<u64>, num_imp: u32) -> (Vec<u32>, bool) {
+    let n = freq.len()
+    let total = num_imp.to_u64() + n
+    if total <= 128 || num_imp >= 128 || n <= 1 {
+        let ident: Vec<u32> = Vec.with_capacity<u32>(n)
+        for i in 0..n { ident.push(i.to_u32()) }
+        return (move ident, false)
+    }
+
+    let slots = (128u32 - num_imp).to_u64()
+    let ranked = sort_indices_desc_u64(freq)
+    let is_hot: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { is_hot.push(false) }
+
+    let limit = if slots < n { slots } else { n }
+    for r in 0..limit {
+        let di = ranked[r].to_u64()
+        if freq[di] >= 4 {
+            is_hot[di] = true
+        } else {
+            break
+        }
+    }
+
+    // Emit hot items in ORIGINAL relative order, followed by cold items in ORIGINAL relative order!
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        if is_hot[i] { order.push(i.to_u32()) }
+    }
+    for i in 0..n {
+        if !is_hot[i] { order.push(i.to_u32()) }
+    }
+
+    let is_ident = for i in 0..n {
+        if order[i] != i.to_u32() { break false }
+    } else {
+        true
+    }
+    (move order, !is_ident)
+}
+
+pub fn pass_reorder_funcs_globals(mut m: Module) -> bool {
+    let changed = false
+
+    // --- Part 1: Promote hottest defined functions into 1-byte LEB128 indices (< 128) ---
+    let n_funcs = m.funcs.len()
+    let num_imp_f = m.num_imported_funcs()
+    if num_imp_f.to_u64() + n_funcs > 128 && num_imp_f < 128 {
+        let freq_f: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+        for _ in 0..n_funcs { freq_f.push(0) }
+
+        for i in 0..n_funcs {
+            let code = m.funcs[i].code
+            for k in 0..code.len() {
+                match code[k] {
+                    Instr.Call { func_idx } => {
+                        if func_idx >= num_imp_f {
+                            let di = (func_idx - num_imp_f).to_u64()
+                            if di < n_funcs { freq_f[di] = freq_f[di] + 1 }
+                        }
+                    }
+                    Instr.RefFunc { func_idx } => {
+                        if func_idx >= num_imp_f {
+                            let di = (func_idx - num_imp_f).to_u64()
+                            if di < n_funcs { freq_f[di] = freq_f[di] + 1 }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        for i in 0..m.exports.len() {
+            let e = m.exports[i]
+            if e.kind == ExportKind.Func && e.index >= num_imp_f {
+                let di = (e.index - num_imp_f).to_u64()
+                if di < n_funcs { freq_f[di] = freq_f[di] + 1 }
+            }
+        }
+        if m.start is .Some(s) {
+            if s >= num_imp_f {
+                let di = (s - num_imp_f).to_u64()
+                if di < n_funcs { freq_f[di] = freq_f[di] + 1 }
+            }
+        }
+        for i in 0..m.elems.len() {
+            let el = m.elems[i]
+            for j in 0..el.func_idxs.len() {
+                let fi = el.func_idxs[j]
+                if fi >= num_imp_f {
+                    let di = (fi - num_imp_f).to_u64()
+                    if di < n_funcs { freq_f[di] = freq_f[di] + 1 }
+                }
+            }
+        }
+
+        let (order, moved_f) = build_locality_hot_order(freq_f, num_imp_f)
+        if moved_f {
+            let total_f = num_imp_f.to_u64() + n_funcs
+            let func_map: Vec<u32> = Vec.with_capacity<u32>(total_f)
+            for i in 0..num_imp_f { func_map.push(i) }
+            for _ in 0..n_funcs { func_map.push(0) }
+            let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs)
+            for new_pos in 0..n_funcs {
+                let old_def = order[new_pos].to_u64()
+                func_map[num_imp_f.to_u64() + old_def] = num_imp_f + new_pos.to_u32()
+                new_funcs.push(clone_func_body(m.funcs[old_def]))
+            }
+            m.funcs = move new_funcs
+            remap_func_indices(mut m, func_map)
+            changed = true
+        }
+    }
+
+    // --- Part 2: Promote hottest defined globals into 1-byte LEB128 indices (< 128) ---
+    let n_globals = m.globals.len()
+    let num_imp_g = m.num_imported_globals()
+    if num_imp_g.to_u64() + n_globals > 128 && num_imp_g < 128 {
+        let has_inter_dep = false
+        for i in 0..n_globals {
+            let init = m.globals[i].init
+            for k in 0..init.len() {
+                if init[k] is Instr.GlobalGet { idx } {
+                    if idx >= num_imp_g {
+                        has_inter_dep = true
+                        break
+                    }
+                }
+            }
+            if has_inter_dep { break }
+        }
+
+        if !has_inter_dep {
+            let freq_g: Vec<u64> = Vec.with_capacity<u64>(n_globals)
+            for _ in 0..n_globals { freq_g.push(0) }
+
+            for i in 0..m.funcs.len() {
+                let code = m.funcs[i].code
+                for k in 0..code.len() {
+                    match code[k] {
+                        Instr.GlobalGet { idx } => {
+                            if idx >= num_imp_g {
+                                let di = (idx - num_imp_g).to_u64()
+                                if di < n_globals { freq_g[di] = freq_g[di] + 1 }
+                            }
+                        }
+                        Instr.GlobalSet { idx } => {
+                            if idx >= num_imp_g {
+                                let di = (idx - num_imp_g).to_u64()
+                                if di < n_globals { freq_g[di] = freq_g[di] + 1 }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            for i in 0..m.exports.len() {
+                let e = m.exports[i]
+                if e.kind == ExportKind.Global && e.index >= num_imp_g {
+                    let di = (e.index - num_imp_g).to_u64()
+                    if di < n_globals { freq_g[di] = freq_g[di] + 1 }
+                }
+            }
+
+            let (order_g, moved_g) = build_locality_hot_order(freq_g, num_imp_g)
+            if moved_g {
+                let total_g = num_imp_g.to_u64() + n_globals
+                let global_map: Vec<u32> = Vec.with_capacity<u32>(total_g)
+                for i in 0..num_imp_g { global_map.push(i) }
+                for _ in 0..n_globals { global_map.push(0) }
+                let new_globals: Vec<GlobalDef> = Vec.with_capacity<GlobalDef>(n_globals)
+                for new_pos in 0..n_globals {
+                    let old_def = order_g[new_pos].to_u64()
+                    global_map[num_imp_g.to_u64() + old_def] = num_imp_g + new_pos.to_u32()
+                    new_globals.push(clone_global_def(m.globals[old_def]))
+                }
+                m.globals = move new_globals
+                remap_global_indices(mut m, global_map)
+                changed = true
+            }
+        }
+    }
+
+    changed
+}

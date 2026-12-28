@@ -1,0 +1,354 @@
+namespace bloodywasm_opt.wasm
+
+// ============================================================================
+// bloodywasm-optimizer v1.0.0 — Zero-Import Pure-Blood Wasm Library ABI
+// caps: [], 0 unsafe, 0 Wasm host imports, 100% deterministic.
+//
+// Built-in Blood wasm32 cdylib exports:
+//   - memory
+//   - __wasm_call_ctors()
+//   - blood_alloc(len: i32, align: i32) -> i32   (pass align = 16)
+//   - blood_free(ptr: i32, len: i32)
+//
+// Lifecycle (same proven handle pattern as bloodpdf / bloodpsx / bloodquake):
+//   let handle = e.create();                     // returns non-zero u64 (BigInt in JS)
+//   let rc = e.optimize_wasm(handle, ptr, len, flags);
+//   ... copy_output / last_report_json / last_wat / last_error / free_output ...
+//   e.destroy(handle);
+// ============================================================================
+
+priv struct WasmState {
+    last_output: Vec<u8>
+    last_report_json: str
+    last_wat: str
+    last_error: str
+}
+
+priv fn WasmState.new() -> WasmState {
+    WasmState {
+        last_output: []
+        last_report_json: ""
+        last_wat: ""
+        last_error: ""
+    }
+}
+
+priv fn copy_input_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.filled<u8>(src.len(), 0)
+    if src.len() > 0 {
+        let _ = std.slice.copy_bytes(mut out.view_of_mut(), src)
+    }
+    out
+}
+
+priv fn copy_slice_out(src: [u8], mut out: [u8]) -> i32 {
+    let n = if src.len() < out.len() { src.len() } else { out.len() }
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut out, src[0..n])
+    }
+    n.to_i32()
+}
+
+priv fn copy_str_out(s: str, mut out: [u8]) -> i32 {
+    let raw = std.bytes.of_str(s)
+    copy_slice_out(raw, mut out)
+}
+
+/// ABI version for host compatibility verification.
+@export("abi_version")
+pub fn abi_version() -> u32 {
+    1
+}
+
+/// Allocates a persistent optimizer state handle on the linear-memory heap.
+/// Returns a non-zero opaque u64 handle (BigInt in JS), or 0 on allocation failure.
+@export("create")
+pub fn create() -> u64 {
+    let st = WasmState.new()
+    match std.hot.try_box_new(move st) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Destroys an optimizer state handle and frees all cached buffers.
+@export("destroy")
+pub fn destroy(handle: u64) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    if std.hot.try_box_drop<WasmState>(handle) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Optimizes a WebAssembly binary with the packed `flags` bitfield:
+///   bits 0..2 (0x07): level (0=O0, 1=O1, 2=O2, 3=O3, 4=Os, 5=Oz)
+///   bit 3     (0x08): CONVERGE (--converge)
+///   bit 4     (0x10): STRIP_DEBUG (--strip-debug)
+///   bit 5     (0x20): STRIP_PRODUCERS (--strip-producers)
+///   bit 6     (0x40): STRIP_TARGET_FEATURES (--strip-target-features)
+///   bit 7     (0x80): EMIT_WAT (--wat / emitWat)
+///   bit 8    (0x100): KEEP_DEBUG (overrides default -Os/-Oz debug stripping)
+///
+/// Returns >= 0 (byte length of optimized Wasm) on success, or < 0 on error:
+///   -1: invalid handle
+///   -2: empty input
+///   -3: invalid Wasm / decode error
+///   -4: optimization produced empty output
+@export("optimize_wasm")
+pub fn optimize_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+
+    // Release previous buffers first to keep peak linear memory low.
+    st.last_output = []
+    st.last_report_json = ""
+    st.last_wat = ""
+    st.last_error = ""
+
+    let rc: i32 = if input.len() == 0 {
+        st.last_error = "empty Wasm input"
+        -2
+    } else {
+        let in_vec = copy_input_bytes(input)
+        let opts = bloodywasm_opt.opt_options_from_flags(flags)
+        let res = bloodywasm_opt.optimize_wasm(in_vec, opts)
+        st.last_report_json = res.report_json
+        if !res.ok {
+            st.last_error = res.error
+            -3
+        } else if res.bytes.is_empty() {
+            st.last_error = "optimizer produced empty output"
+            -4
+        } else {
+            if opts.emit_wat {
+                st.last_wat = res.report.wat_after
+            }
+            let out_len = res.bytes.len().to_i32()
+            st.last_output = res.bytes
+            out_len
+        }
+    }
+
+    std.hot.box_put(handle, move st)
+    rc
+}
+
+/// Returns byte length of the last optimized Wasm output.
+@export("last_output_len")
+pub fn last_output_len(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return 0
+    }
+    let n = st.last_output.len().to_u32()
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Copies the last optimized Wasm output into `out`. Returns bytes copied or < 0 on error.
+@export("copy_output")
+pub fn copy_output(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    let n = copy_slice_out(st.last_output.view_of(), mut out)
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Releases cached output, report, WAT, and error buffers inside linear memory.
+@export("free_output")
+pub fn free_output(handle: u64) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    st.last_output = []
+    st.last_report_json = ""
+    st.last_wat = ""
+    st.last_error = ""
+    std.hot.box_put(handle, move st)
+    0
+}
+
+/// Inspects a WebAssembly binary and stores structured JSON telemetry in `last_report_json`
+/// (and optional WAT disassembly in `last_wat` when bit 7 / 0x80 is set in `flags`).
+/// Returns >= 0 (UTF-8 byte length of JSON report) on success, or < 0 on error.
+@export("inspect_wasm")
+pub fn inspect_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+
+    st.last_output = []
+    st.last_report_json = ""
+    st.last_wat = ""
+    st.last_error = ""
+
+    let rc: i32 = if input.len() == 0 {
+        st.last_error = "empty Wasm input"
+        -2
+    } else {
+        let emit_wat = (flags & 0x80) != 0
+        let in_vec = copy_input_bytes(input)
+        let rep = bloodywasm_opt.inspect_wasm(in_vec, emit_wat)
+        if !rep.ok {
+            st.last_error = rep.error.clone()
+            st.last_report_json = std.json.encode(rep)
+            -3
+        } else {
+            if emit_wat {
+                st.last_wat = rep.wat.clone()
+            }
+            let json = std.json.encode(rep)
+            let n = json.len().to_i32()
+            st.last_report_json = json
+            n
+        }
+    }
+
+    std.hot.box_put(handle, move st)
+    rc
+}
+
+/// Returns UTF-8 byte length of the last JSON report (from `optimize_wasm` or `inspect_wasm`).
+@export("last_report_json_len")
+pub fn last_report_json_len(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return 0
+    }
+    let n = st.last_report_json.len().to_u32()
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Copies the last UTF-8 JSON report into `out`. Returns bytes copied or < 0 on error.
+@export("last_report_json")
+pub fn last_report_json(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    let n = copy_str_out(st.last_report_json, mut out)
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Returns UTF-8 byte length of the last emitted WAT disassembly.
+@export("last_wat_len")
+pub fn last_wat_len(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return 0
+    }
+    let n = st.last_wat.len().to_u32()
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Copies the last UTF-8 WAT disassembly into `out`. Returns bytes copied or < 0 on error.
+@export("last_wat")
+pub fn last_wat(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    let n = copy_str_out(st.last_wat, mut out)
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Returns UTF-8 byte length of the last error message (0 if none).
+@export("last_error_len")
+pub fn last_error_len(handle: u64) -> u32 {
+    if handle == 0 {
+        return 0
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return 0
+    }
+    let n = st.last_error.len().to_u32()
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Copies the last UTF-8 error message into `out`. Returns bytes copied or < 0 on error.
+@export("last_error")
+pub fn last_error(handle: u64, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    let n = copy_str_out(st.last_error, mut out)
+    std.hot.box_put(handle, move st)
+    n
+}
+
+test "wasm abi optimize and inspect roundtrip" {
+    // Minimal valid empty Wasm module: \0asm + version 1
+    let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+    assert abi_version() == 1
+
+    let h = create()
+    assert h != 0
+
+    let rc = optimize_wasm(h, minimal.view_of(), 5)
+    assert rc == 8
+    assert last_output_len(h) == 8
+    assert last_error_len(h) == 0
+
+    let out = Vec.filled<u8>(8, 0)
+    let copied = copy_output(h, mut out.view_of_mut())
+    assert copied == 8
+    assert out[0] == 0x00 && out[1] == 0x61 && out[2] == 0x73 && out[3] == 0x6D
+
+    let rlen = last_report_json_len(h)
+    assert rlen > 0
+    let rbuf = Vec.filled<u8>(rlen.to_u64(), 0)
+    assert last_report_json(h, mut rbuf.view_of_mut()) == rlen.to_i32()
+
+    let irc = inspect_wasm(h, minimal.view_of(), 0x80)
+    assert irc > 0
+    assert last_wat_len(h) > 0
+
+    // Invalid Wasm returns negative error code and populates last_error
+    let bad: Vec<u8> = [0xDE, 0xAD, 0xBE, 0xEF]
+    let erc = optimize_wasm(h, bad.view_of(), 2)
+    assert erc < 0
+    assert last_error_len(h) > 0
+
+    assert free_output(h) == 0
+    assert last_output_len(h) == 0
+    assert last_error_len(h) == 0
+
+    assert destroy(h) == 0
+}

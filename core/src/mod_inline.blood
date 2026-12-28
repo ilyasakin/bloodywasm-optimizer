@@ -1,0 +1,806 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Pass 6: Function Inlining (Zero-Overhead Arg Substitution, Size/Speed-Aware)
+// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+//
+// Highlights:
+//   - Single-caller non-pinned function inlining (removes entire callee!)
+//   - Zero-overhead argument substitution: read-only LocalGet & constant args
+//     are substituted directly into the callee body, deleting call-site pushes
+//     with ZERO LocalSet and ZERO fresh local allocation!
+//   - Direct stack pass-through for simple 1..4 param helpers (0 local overhead!)
+//   - Trailing-Return wrapper elimination (skips 3-byte Block..End wrapper!)
+//   - Loop-aware zero-initialization of callee non-param locals (100% sound!)
+//   - Multi-value result wrapper Block support (handles Return & outer Br)
+//   - Full aux table remapping (br_tables, v128_consts, simd_mem, select_types)
+// ============================================================================
+
+@derive(Copy)
+priv struct CalleeInfo {
+    calls_self: bool
+    has_calls: bool
+    needs_wrapper: bool
+    direct_stack_params: bool
+    code_bytes: u64
+    instr_count: u64
+    n_params: u32
+    n_locals: u32
+}
+
+// Per-parameter substitution mode at a specific inline call site:
+//   0 = STACK (pop off stack into fresh caller local via LocalSet)
+//   1 = DEAD  (pure arg deleted at call site, param never read/written in callee)
+//   2 = SUBST (single LocalGet or Const deleted at call site, substituted for every LocalGet(p))
+@derive(Copy)
+priv struct ParamSub {
+    mode: u8
+    op: Instr
+}
+
+priv struct InlineSite {
+    call_pc: u64
+    callee_di: u64
+    in_loop: bool
+    subs: Vec<ParamSub>
+}
+
+priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32) -> CalleeInfo {
+    let f = m.funcs[def_i]
+    let self_idx = num_imp + def_i.to_u32()
+    let ft_idx = f.type_idx.to_u64()
+    let n_params: u32 = if ft_idx < m.types.len() { m.types[ft_idx].params.len().to_u32() } else { 0 }
+    let n_locals = f.locals.len().to_u32()
+
+    let code_len = f.code.len()
+    if code_len == 0 || f.code[code_len - 1] != Instr.End {
+        return CalleeInfo {
+            calls_self: true
+            has_calls: true
+            needs_wrapper: true
+            direct_stack_params: false
+            code_bytes: 999999
+            instr_count: 999999
+            n_params
+            n_locals
+        }
+    }
+
+    let body_len = code_len - 1
+    let eff_body_len = body_len
+
+    let calls_self = false
+    let has_calls = false
+    let needs_wrapper = false
+    let code_bytes: u64 = 0
+    let depth: u32 = 0
+
+    for i in 0..eff_body_len {
+        let op = f.code[i]
+        code_bytes += instr_encoded_size(op, f.br_tables, f.simd_mem, f.select_types)
+        match op {
+            Instr.Block { .. } => depth += 1
+            Instr.Loop { .. } => depth += 1
+            Instr.If { .. } => depth += 1
+            Instr.End => {
+                if depth > 0 { depth -= 1 }
+            }
+            Instr.Return => { needs_wrapper = true }
+            Instr.Unreachable => {
+                if depth == 0 { needs_wrapper = true }
+            }
+            Instr.Br { depth: bd } => {
+                if bd >= depth { needs_wrapper = true }
+            }
+            Instr.BrIf { depth: bd } => {
+                if bd >= depth { needs_wrapper = true }
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                if default_depth >= depth { needs_wrapper = true }
+                let targets = f.br_tables[table_idx.to_u64()]
+                for t in 0..targets.len() {
+                    if targets[t] >= depth { needs_wrapper = true }
+                }
+            }
+            Instr.Call { func_idx } => {
+                has_calls = true
+                if func_idx == self_idx { calls_self = true }
+            }
+            Instr.CallIndirect { .. } => {
+                has_calls = true
+            }
+            _ => ()
+        }
+    }
+
+    // Direct stack pass-through for 1..4 params when body starts with LocalGet(0..n-1)
+    let direct_stack_params = false
+    if n_params >= 1 && n_params <= 4 && !needs_wrapper && eff_body_len >= n_params.to_u64() {
+        let ok = for p in 0..n_params {
+            if f.code[p.to_u64()] != (Instr.LocalGet { idx: p }) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            ok = for k in n_params.to_u64()..eff_body_len {
+                match f.code[k] {
+                    Instr.LocalGet { idx } => { if idx < n_params { break false } }
+                    Instr.LocalSet { idx } => { if idx < n_params { break false } }
+                    Instr.LocalTee { idx } => { if idx < n_params { break false } }
+                    _ => ()
+                }
+            } else {
+                true
+            }
+        }
+        direct_stack_params = ok
+    }
+
+    CalleeInfo {
+        calls_self
+        has_calls
+        needs_wrapper
+        direct_stack_params
+        code_bytes
+        instr_count: eff_body_len
+        n_params
+        n_locals
+    }
+}
+
+priv fn callee_param_rw(f: FuncBody, n_params: u32) -> (Vec<u32>, Vec<bool>) {
+    let reads: Vec<u32> = Vec.with_capacity<u32>(n_params.to_u64())
+    let writes: Vec<bool> = Vec.with_capacity<bool>(n_params.to_u64())
+    for _ in 0..n_params {
+        reads.push(0)
+        writes.push(false)
+    }
+    for i in 0..f.code.len() {
+        match f.code[i] {
+            Instr.LocalGet { idx } => {
+                if idx < n_params { reads[idx.to_u64()] = reads[idx.to_u64()] + 1 }
+            }
+            Instr.LocalSet { idx } => {
+                if idx < n_params { writes[idx.to_u64()] = true }
+            }
+            Instr.LocalTee { idx } => {
+                if idx < n_params { writes[idx.to_u64()] = true }
+            }
+            _ => ()
+        }
+    }
+    (move reads, move writes)
+}
+
+priv fn callee_locals_definitely_init(f: FuncBody, n_params: u32) -> Vec<bool> {
+    let n_loc = f.locals.len()
+    let def_init: Vec<bool> = Vec.with_capacity<bool>(n_loc)
+    let seen_read: Vec<bool> = Vec.with_capacity<bool>(n_loc)
+    for _ in 0..n_loc {
+        def_init.push(false)
+        seen_read.push(false)
+    }
+    if n_loc == 0 || f.code.len() <= 1 {
+        return def_init
+    }
+    let body_len = f.code.len() - 1
+    for i in 0..body_len {
+        let op = f.code[i]
+        match op {
+            Instr.Block { .. } => break
+            Instr.Loop { .. } => break
+            Instr.If { .. } => break
+            Instr.Br { .. } => break
+            Instr.BrIf { .. } => break
+            Instr.BrTable { .. } => break
+            Instr.Return => break
+            Instr.Unreachable => break
+            Instr.LocalGet { idx } => {
+                if idx >= n_params {
+                    let li = (idx - n_params).to_u64()
+                    if li < n_loc { seen_read[li] = true }
+                }
+            }
+            Instr.LocalSet { idx } => {
+                if idx >= n_params {
+                    let li = (idx - n_params).to_u64()
+                    if li < n_loc && !seen_read[li] { def_init[li] = true }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                if idx >= n_params {
+                    let li = (idx - n_params).to_u64()
+                    if li < n_loc && !seen_read[li] { def_init[li] = true }
+                }
+            }
+            _ => ()
+        }
+    }
+    def_init
+}
+
+priv fn callee_locals_referenced(f: FuncBody, n_params: u32) -> Vec<bool> {
+    let n_loc = f.locals.len()
+    let used: Vec<bool> = Vec.with_capacity<bool>(n_loc)
+    for _ in 0..n_loc { used.push(false) }
+    for i in 0..f.code.len() {
+        match f.code[i] {
+            Instr.LocalGet { idx } => {
+                if idx >= n_params {
+                    let li = (idx - n_params).to_u64()
+                    if li < n_loc { used[li] = true }
+                }
+            }
+            Instr.LocalSet { idx } => {
+                if idx >= n_params {
+                    let li = (idx - n_params).to_u64()
+                    if li < n_loc { used[li] = true }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                if idx >= n_params {
+                    let li = (idx - n_params).to_u64()
+                    if li < n_loc { used[li] = true }
+                }
+            }
+            _ => ()
+        }
+    }
+    used
+}
+
+priv fn should_inline_callee(
+    info: CalleeInfo,
+    callee_idx: u32,
+    call_count: u32,
+    is_pinned: bool,
+    level: OptLevel,
+) -> bool {
+    if info.calls_self || call_count == 0 {
+        return false
+    }
+
+    // Single-caller internal non-pinned function: inlining deletes the entire callee
+    // with ZERO code duplication! Cap callee size so we never create high-entropy
+    // mega-functions that hurt Brotli-11 or cause V8 TurboFan bailouts.
+    if call_count == 1 && !is_pinned {
+        match level {
+            OptLevel.Oz => {
+                return info.instr_count <= 48 && info.n_locals <= 6
+            }
+            OptLevel.Os => {
+                return info.instr_count <= 64 && info.n_locals <= 8
+            }
+            OptLevel.O2 => {
+                return info.instr_count <= 72 && info.n_locals <= 8
+            }
+            OptLevel.O3 => {
+                return info.instr_count <= 100 && info.n_locals <= 10
+            }
+            _ => return false
+        }
+    }
+
+    // Multi-caller or pinned callee:
+    // NEVER inline multi-caller functions containing calls (prevents re-inlining
+    // merge_similar_funcs trampolines in --converge and avoids Brotli-11 / V8 bloat!).
+    if info.has_calls {
+        return false
+    }
+
+    let call_bytes = 1u64 + leb_u32_size(callee_idx).to_u64()
+    let eff_body_bytes = if info.direct_stack_params {
+        let saved = info.n_params.to_u64() * 2
+        if info.code_bytes > saved { info.code_bytes - saved } else { 0 }
+    } else {
+        info.code_bytes
+    }
+    let wrap_bytes: u64 = if info.needs_wrapper { 3 } else { 0 }
+    let site_bytes = eff_body_bytes + wrap_bytes
+
+    match level {
+        OptLevel.Oz => {
+            // Strictly non-increasing raw size, leaf-only, tiny (zero Brotli-11 blowup!)
+            info.n_locals == 0 && info.instr_count <= 5 && site_bytes <= call_bytes
+        }
+        OptLevel.Os => {
+            info.n_locals == 0 && info.instr_count <= 6 && site_bytes <= call_bytes + 1
+        }
+        OptLevel.O2 => {
+            info.n_locals <= 2 && info.instr_count <= 10 && site_bytes <= 16 && call_count <= 24
+        }
+        OptLevel.O3 => {
+            info.n_locals <= 2 && info.instr_count <= 14 && site_bytes <= 22 && call_count <= 32
+        }
+        _ => false
+    }
+}
+
+priv fn zero_const_for_valtype(vt: ValType, mut caller_v128: Vec<V128Bits>) -> Instr {
+    match vt {
+        ValType.I32 => Instr.I32Const { v: 0 }
+        ValType.I64 => Instr.I64Const { v: 0 }
+        ValType.F32 => Instr.F32Const { bits: 0 }
+        ValType.F64 => Instr.F64Const { bits: 0 }
+        ValType.FuncRef => Instr.RefNull { rt: ValType.FuncRef }
+        ValType.ExternRef => Instr.RefNull { rt: ValType.ExternRef }
+        ValType.V128 => {
+            let idx = caller_v128.len().to_u32()
+            caller_v128.push(V128Bits { lo: 0, hi: 0 })
+            Instr.SimdConst { sub: 12, idx }
+        }
+    }
+}
+
+priv fn wrapper_blocktype_for_results(mut m: Module, move results: Vec<ValType>) -> BlockType {
+    if results.is_empty() {
+        return BlockType.Empty
+    }
+    if results.len() == 1 {
+        return BlockType.Value { vt: results[0] }
+    }
+    let empty_params: Vec<ValType> = []
+    let tidx = find_or_add_func_type(mut m, move empty_params, move results)
+    BlockType.TypeIdx { idx: tidx }
+}
+
+// Check whether caller local `cloc` is modified anywhere in `code[from..to)`.
+priv fn local_modified_in_range(code: Vec<Instr>, from: u64, to: u64, cloc: u32) -> bool {
+    for k in from..to {
+        match code[k] {
+            Instr.LocalSet { idx } => { if idx == cloc { return true } }
+            Instr.LocalTee { idx } => { if idx == cloc { return true } }
+            _ => ()
+        }
+    }
+    false
+}
+
+// Plan per-parameter zero-overhead substitutions at `call_pc` in `caller_code`.
+// Only commits deletions into `delete_mask` when `est_locals + added_locals <= max_caller_locals`.
+priv fn plan_param_subs(
+    caller_code: Vec<Instr>,
+    call_pc: u64,
+    min_safe_pc: u64,
+    callee: FuncBody,
+    info: CalleeInfo,
+    m: Module,
+    est_locals: u64,
+    max_caller_locals: u64,
+    mut delete_mask: Vec<bool>,
+) -> Option<(Vec<ParamSub>, u32)> {
+    let n_params = info.n_params
+    let subs: Vec<ParamSub> = Vec.with_capacity<ParamSub>(n_params.to_u64())
+    for _ in 0..n_params {
+        subs.push(ParamSub { mode: 0, op: Instr.Nop })
+    }
+    if n_params == 0 || info.direct_stack_params {
+        if est_locals + info.n_locals.to_u64() <= max_caller_locals {
+            return .Some((move subs, 0))
+        }
+        return .None
+    }
+
+    let (p_reads, p_writes) = callee_param_rw(callee, n_params)
+    let spans = find_call_arg_spans_partial(caller_code, call_pc, n_params, m)
+    let stack_params_needed: u32 = 0
+
+    for p in 0..n_params.to_u64() {
+        let sp = spans[p]
+        let can_edit = sp.start != NO_SPAN && sp.start >= min_safe_pc
+        if can_edit {
+            let clean = for k in sp.start..sp.end {
+                if delete_mask[k] { break false }
+            } else {
+                true
+            }
+            if clean && !p_writes[p] {
+                if p_reads[p] == 0 && sp.is_pure {
+                    subs[p] = ParamSub { mode: 1, op: Instr.Nop }
+                    continue
+                }
+                if sp.end == sp.start + 1 {
+                    let arg_op = caller_code[sp.start]
+                    if arg_op is Instr.LocalGet { idx: cloc } {
+                        if !local_modified_in_range(caller_code, sp.end, call_pc, cloc) {
+                            subs[p] = ParamSub { mode: 2, op: arg_op }
+                            continue
+                        }
+                    } else if span_single_const(caller_code, sp) is .Some(cop) {
+                        let c_sz = dae_const_size(cop)
+                        let r = p_reads[p].to_u64()
+                        if r * c_sz <= c_sz + 2 + r * 2 {
+                            subs[p] = ParamSub { mode: 2, op: cop }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        stack_params_needed += 1
+    }
+
+    if est_locals + stack_params_needed.to_u64() + info.n_locals.to_u64() > max_caller_locals {
+        return .None
+    }
+
+    // Commit deletions ONLY after accepting the inline site!
+    for p in 0..n_params.to_u64() {
+        if subs[p].mode == 1 || subs[p].mode == 2 {
+            let sp = spans[p]
+            for k in sp.start..sp.end {
+                delete_mask[k] = true
+            }
+        }
+    }
+
+    .Some((move subs, stack_params_needed))
+}
+
+priv fn inline_call_into_buf(
+    mut m: Module,
+    callee: FuncBody,
+    info: CalleeInfo,
+    in_loop: bool,
+    subs: Vec<ParamSub>,
+    mut caller_locals: Vec<ValType>,
+    caller_n_params: u32,
+    mut caller_br_tables: Vec<Vec<u32>>,
+    mut caller_v128: Vec<V128Bits>,
+    mut caller_simd_mem: Vec<SimdMemArg>,
+    mut caller_select_types: Vec<Vec<ValType>>,
+    mut out_code: Vec<Instr>,
+) {
+    let ft = m.types[callee.type_idx.to_u64()]
+    let callee_params = ft.params.clone()
+    let callee_results = ft.results.clone()
+
+    let n_params = info.n_params
+    let n_locals = info.n_locals
+    let total_callee_locals = n_params + n_locals
+
+    let loc_map: Vec<u32> = Vec.with_capacity<u32>(total_callee_locals.to_u64())
+    for _ in 0..total_callee_locals { loc_map.push(NO_INDEX) }
+
+    // Allocate caller locals ONLY for non-substituted (mode == 0) params!
+    let start_pc: u64 = 0
+    if info.direct_stack_params {
+        start_pc = n_params.to_u64()
+    } else if n_params > 0 {
+        for p in 0..n_params {
+            if subs[p.to_u64()].mode == 0 {
+                let new_idx = caller_n_params + caller_locals.len().to_u32()
+                caller_locals.push(callee_params[p.to_u64()])
+                loc_map[p.to_u64()] = new_idx
+            }
+        }
+        // Pop remaining stacked arguments in reverse order
+        let p = n_params
+        while p > 0 {
+            p -= 1
+            if subs[p.to_u64()].mode == 0 {
+                out_code.push(Instr.LocalSet { idx: loc_map[p.to_u64()] })
+            }
+        }
+    }
+
+    // Allocate caller locals for referenced callee non-param locals & zero-init if inside a loop
+    if n_locals > 0 {
+        let used = callee_locals_referenced(callee, n_params)
+        let def_init = if in_loop { callee_locals_definitely_init(callee, n_params) } else { [] }
+        for li in 0..n_locals.to_u64() {
+            if used[li] {
+                let vt = callee.locals[li]
+                let new_idx = caller_n_params + caller_locals.len().to_u32()
+                caller_locals.push(vt)
+                loc_map[n_params.to_u64() + li] = new_idx
+                if in_loop && !def_init[li] {
+                    let z = zero_const_for_valtype(vt, mut caller_v128)
+                    out_code.push(z)
+                    out_code.push(Instr.LocalSet { idx: new_idx })
+                }
+            }
+        }
+    }
+
+    // Copy aux tables from callee into caller with base offsets
+    let bt_base = caller_br_tables.len().to_u32()
+    for i in 0..callee.br_tables.len() {
+        caller_br_tables.push(callee.br_tables[i].clone())
+    }
+    let v128_base = caller_v128.len().to_u32()
+    for i in 0..callee.v128_consts.len() {
+        caller_v128.push(callee.v128_consts[i])
+    }
+    let sm_base = caller_simd_mem.len().to_u32()
+    for i in 0..callee.simd_mem.len() {
+        caller_simd_mem.push(callee.simd_mem[i])
+    }
+    let st_base = caller_select_types.len().to_u32()
+    for i in 0..callee.select_types.len() {
+        caller_select_types.push(callee.select_types[i].clone())
+    }
+
+    if info.needs_wrapper {
+        let wbt = wrapper_blocktype_for_results(mut m, move callee_results)
+        out_code.push(Instr.Block { bt: wbt })
+    }
+
+    let body_end = callee.code.len() - 1
+    let depth: u32 = 0
+    for pc in start_pc..body_end {
+        let op = callee.code[pc]
+        match op {
+            Instr.Block { .. } => {
+                depth += 1
+                out_code.push(op)
+            }
+            Instr.Loop { .. } => {
+                depth += 1
+                out_code.push(op)
+            }
+            Instr.If { .. } => {
+                depth += 1
+                out_code.push(op)
+            }
+            Instr.End => {
+                if depth > 0 { depth -= 1 }
+                out_code.push(op)
+            }
+            Instr.Return => {
+                out_code.push(Instr.Br { depth })
+            }
+            Instr.LocalGet { idx } => {
+                if idx < n_params && !info.direct_stack_params && subs[idx.to_u64()].mode == 2 {
+                    out_code.push(subs[idx.to_u64()].op)
+                } else {
+                    out_code.push(Instr.LocalGet { idx: loc_map[idx.to_u64()] })
+                }
+            }
+            Instr.LocalSet { idx } => {
+                out_code.push(Instr.LocalSet { idx: loc_map[idx.to_u64()] })
+            }
+            Instr.LocalTee { idx } => {
+                out_code.push(Instr.LocalTee { idx: loc_map[idx.to_u64()] })
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                out_code.push(Instr.BrTable { table_idx: bt_base + table_idx, default_depth })
+            }
+            Instr.SimdConst { sub, idx } => {
+                out_code.push(Instr.SimdConst { sub, idx: v128_base + idx })
+            }
+            Instr.SimdMem { sub, aux_idx } => {
+                out_code.push(Instr.SimdMem { sub, aux_idx: sm_base + aux_idx })
+            }
+            Instr.SimdMemLane { sub, aux_idx } => {
+                out_code.push(Instr.SimdMemLane { sub, aux_idx: sm_base + aux_idx })
+            }
+            Instr.SelectTyped { idx } => {
+                out_code.push(Instr.SelectTyped { idx: st_base + idx })
+            }
+            _ => out_code.push(op)
+        }
+    }
+
+    if info.needs_wrapper {
+        out_code.push(Instr.End)
+    }
+}
+
+pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
+    if level == OptLevel.O0 || level == OptLevel.O1 {
+        return false
+    }
+    let any_changed = false
+    let num_imp = m.num_imported_funcs()
+
+    // Up to 3 iterative rounds (fast, collapses single-caller helper chains cleanly)
+    for _ in 0..3 {
+        let n_funcs = m.funcs.len()
+        if n_funcs <= 1 {
+            break
+        }
+        let pinned = compute_pinned_funcs(m)
+
+        let call_counts: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+        for _ in 0..n_funcs { call_counts.push(0) }
+        for fi in 0..n_funcs {
+            let code = m.funcs[fi].code
+            for pc in 0..code.len() {
+                if code[pc] is Instr.Call { func_idx } {
+                    if func_idx >= num_imp {
+                        let di = (func_idx - num_imp).to_u64()
+                        if di < n_funcs {
+                            call_counts[di] = call_counts[di] + 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
+        let eligible: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+        let any_eligible = false
+        for di in 0..n_funcs {
+            let info = analyze_callee(m, di, num_imp)
+            let f_idx = num_imp + di.to_u32()
+            let ok = should_inline_callee(info, f_idx, call_counts[di], pinned[f_idx.to_u64()], level)
+            if ok { any_eligible = true }
+            infos.push(info)
+            eligible.push(ok)
+        }
+        if !any_eligible {
+            break
+        }
+
+        let round_changed = false
+        let max_caller_code: u64 = match level {
+            OptLevel.O2 => 550
+            OptLevel.O3 => 850
+            OptLevel.Os => 1600
+            OptLevel.Oz => 1200
+            _ => 600
+        }
+        let max_caller_locals: u64 = match level {
+            OptLevel.O2 => 40
+            OptLevel.O3 => 56
+            OptLevel.Os => 36
+            OptLevel.Oz => 28
+            _ => 32
+        }
+
+        for caller_di in 0..n_funcs {
+            if eligible[caller_di] {
+                continue
+            }
+            let caller = m.funcs[caller_di]
+            let caller_type_idx = caller.type_idx
+            let caller_code = caller.code.clone()
+            let clen = caller_code.len()
+
+            let has_target = for pc in 0..clen {
+                if caller_code[pc] is Instr.Call { func_idx } {
+                    if func_idx >= num_imp {
+                        let cdi = (func_idx - num_imp).to_u64()
+                        if cdi < n_funcs && cdi != caller_di && eligible[cdi] {
+                            break true
+                        }
+                    }
+                }
+            } else {
+                false
+            }
+            if !has_target {
+                continue
+            }
+
+            let caller_n_params = m.func_param_count(caller_di)
+            let est_code_len = clen
+            let est_locals = caller_n_params.to_u64() + caller.locals.len()
+
+            // Pass 1: Plan all inline sites & mark deleted pure/substituted arg pushes
+            let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
+            for _ in 0..clen { delete_mask.push(false) }
+            let sites: Vec<InlineSite> = []
+            let block_is_loop: Vec<bool> = []
+            let loop_depth: u32 = 0
+            let min_safe_pc: u64 = 0
+
+            for pc in 0..clen {
+                let op = caller_code[pc]
+                match op {
+                    Instr.Block { .. } => block_is_loop.push(false)
+                    Instr.If { .. } => block_is_loop.push(false)
+                    Instr.Loop { .. } => {
+                        block_is_loop.push(true)
+                        loop_depth += 1
+                    }
+                    Instr.End => {
+                        if !block_is_loop.is_empty() {
+                            let was_loop = block_is_loop.pop() catch { NotFound {} => false }
+                            if was_loop && loop_depth > 0 { loop_depth -= 1 }
+                        }
+                    }
+                    Instr.Call { func_idx } => {
+                        if func_idx >= num_imp {
+                            let cdi = (func_idx - num_imp).to_u64()
+                            if cdi < n_funcs && cdi != caller_di && eligible[cdi] {
+                                let info = infos[cdi]
+                                if est_code_len + info.instr_count <= max_caller_code {
+                                    if plan_param_subs(
+                                        caller_code,
+                                        pc,
+                                        min_safe_pc,
+                                        m.funcs[cdi],
+                                        info,
+                                        m,
+                                        est_locals,
+                                        max_caller_locals,
+                                        mut delete_mask,
+                                    ) is .Some((subs, stack_params)) {
+                                        est_code_len += info.instr_count
+                                        est_locals += stack_params.to_u64() + info.n_locals.to_u64()
+                                        sites.push(InlineSite {
+                                            call_pc: pc
+                                            callee_di: cdi
+                                            in_loop: loop_depth > 0
+                                            subs: move subs
+                                        })
+                                        min_safe_pc = pc + 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+
+            if sites.is_empty() {
+                continue
+            }
+
+            // Pass 2: Emit rewritten caller body with inlined callees
+            let new_locals = caller.locals.clone()
+            let new_bt: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(caller.br_tables.len())
+            for bi in 0..caller.br_tables.len() { new_bt.push(caller.br_tables[bi].clone()) }
+            let new_v128 = caller.v128_consts.clone()
+            let new_sm = caller.simd_mem.clone()
+            let new_st: Vec<Vec<ValType>> = Vec.with_capacity<Vec<ValType>>(caller.select_types.len())
+            for si in 0..caller.select_types.len() { new_st.push(caller.select_types[si].clone()) }
+            let new_code: Vec<Instr> = Vec.with_capacity<Instr>(est_code_len + 16)
+
+            let site_i: u64 = 0
+            for pc in 0..clen {
+                if delete_mask[pc] {
+                    continue
+                }
+                if site_i < sites.len() && sites[site_i].call_pc == pc {
+                    let cdi = sites[site_i].callee_di
+                    let in_lp = sites[site_i].in_loop
+                    let subs = sites[site_i].subs.clone()
+                    let info = infos[cdi]
+                    let callee = clone_func_body(m.funcs[cdi])
+                    inline_call_into_buf(
+                        mut m,
+                        callee,
+                        info,
+                        in_lp,
+                        subs,
+                        mut new_locals,
+                        caller_n_params,
+                        mut new_bt,
+                        mut new_v128,
+                        mut new_sm,
+                        mut new_st,
+                        mut new_code,
+                    )
+                    site_i += 1
+                } else {
+                    new_code.push(caller_code[pc])
+                }
+            }
+
+            m.funcs[caller_di] = FuncBody {
+                type_idx: caller_type_idx
+                locals: move new_locals
+                code: move new_code
+                br_tables: move new_bt
+                v128_consts: move new_v128
+                simd_mem: move new_sm
+                select_types: move new_st
+            }
+            round_changed = true
+            any_changed = true
+        }
+
+        if !round_changed {
+            break
+        }
+        let _ = pass_module_dce(mut m)
+    }
+
+    any_changed
+}

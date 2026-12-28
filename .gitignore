@@ -1,0 +1,13 @@
+.blood/
+dist/
+*.wasm
+web/*.wasm
+sdk/js/*.wasm
+node_modules/
+.DS_Store
+*.log
+*.tmp
+*.o
+*.a
+*.dSYM/
+bloodywasm-optimizer

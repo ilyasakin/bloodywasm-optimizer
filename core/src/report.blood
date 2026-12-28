@@ -1,0 +1,269 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Telemetry, Inspection & Pass-by-Pass JSON Reports (Deterministic, Pure Blood)
+// ============================================================================
+
+@derive(std.Json)
+pub struct SectionStat {
+    id: u8
+    name: str
+    bytes: u64
+    count: u32
+}
+
+@derive(std.Json)
+pub struct PassStat {
+    name: str
+    bytes_before: u64
+    bytes_after: u64
+    delta: i64
+    changed: bool
+}
+
+@derive(std.Json)
+pub struct InspectImport {
+    module: str
+    name: str
+    kind: str
+}
+
+@derive(std.Json)
+pub struct InspectExport {
+    name: str
+    kind: str
+    index: u32
+}
+
+@derive(std.Json)
+pub struct InspectReport {
+    ok: bool
+    error: str = ""
+    total_bytes: u64 = 0
+    type_count: u32 = 0
+    import_count: u32 = 0
+    func_count: u32 = 0
+    table_count: u32 = 0
+    memory_count: u32 = 0
+    global_count: u32 = 0
+    export_count: u32 = 0
+    elem_count: u32 = 0
+    data_count: u32 = 0
+    custom_count: u32 = 0
+    total_instrs: u64 = 0
+    sections: Vec<SectionStat> = []
+    imports: Vec<InspectImport> = []
+    exports: Vec<InspectExport> = []
+    wat: str = ""
+}
+
+@derive(std.Json)
+pub struct OptReport {
+    ok: bool
+    error: str = ""
+    level: str = "O2"
+    converge: bool = false
+    iterations: u32 = 0
+    original_bytes: u64 = 0
+    optimized_bytes: u64 = 0
+    saved_bytes: i64 = 0
+    saved_percent_x100: i64 = 0
+    funcs_before: u32 = 0
+    funcs_after: u32 = 0
+    instrs_before: u64 = 0
+    instrs_after: u64 = 0
+    sections_before: Vec<SectionStat> = []
+    sections_after: Vec<SectionStat> = []
+    passes: Vec<PassStat> = []
+    wat_before: str = ""
+    wat_after: str = ""
+}
+
+pub struct OptResult {
+    ok: bool
+    error: str
+    bytes: Vec<u8>
+    report: OptReport
+    report_json: str
+}
+
+pub fn count_module_instrs(m: Module) -> u64 {
+    let n: u64 = 0
+    for i in 0..m.funcs.len() {
+        n += m.funcs[i].code.len()
+    }
+    n
+}
+
+pub fn section_id_name(id: u8) -> str {
+    match id {
+        0 => "custom"
+        1 => "type"
+        2 => "import"
+        3 => "function"
+        4 => "table"
+        5 => "memory"
+        6 => "global"
+        7 => "export"
+        8 => "start"
+        9 => "element"
+        10 => "code"
+        11 => "data"
+        12 => "datacount"
+        _ => "unknown"
+    }
+}
+
+// Fast raw section scanner on input bytes so `sections_before` reflects exact raw input bytes
+// (including non-minimal LEB128 padding before optimization!).
+pub fn scan_raw_sections(bytes: Vec<u8>) -> Vec<SectionStat> {
+    let out: Vec<SectionStat> = []
+    let n = bytes.len()
+    if n < 8 {
+        return out
+    }
+    let pos: u64 = 8
+    while pos < n {
+        let start_pos = pos
+        let sec_id = bytes[pos]
+        pos += 1
+        // Read u32 LEB128 section size
+        let size: u64 = 0
+        let shift: u64 = 0
+        let ok = false
+        while pos < n && shift < 35 {
+            let b = bytes[pos]
+            pos += 1
+            size = size | ((b & 0x7F).to_u64() << shift)
+            if (b & 0x80) == 0 {
+                ok = true
+                break
+            }
+            shift += 7
+        }
+        if !ok || size > n - pos {
+            break
+        }
+        let payload_start = pos
+        let sec_end = pos + size
+        let name = section_id_name(sec_id)
+        let count: u32 = 0
+        if sec_id == 0 {
+            // Read custom section name length + bytes
+            let p = payload_start
+            let nlen: u64 = 0
+            let sh: u64 = 0
+            let nok = false
+            while p < sec_end && sh < 35 {
+                let b = bytes[p]
+                p += 1
+                nlen = nlen | ((b & 0x7F).to_u64() << sh)
+                if (b & 0x80) == 0 {
+                    nok = true
+                    break
+                }
+                sh += 7
+            }
+            if nok && nlen <= sec_end - p {
+                let nb = Vec.with_capacity<u8>(nlen)
+                for k in p..(p + nlen) {
+                    nb.push(bytes[k])
+                }
+                let cname = try { std.text.from_utf8(nb)? } catch { std.Malformed { .. } => "?" }
+                name = "custom:$cname"
+            }
+            count = 1
+        } else if sec_id == 8 || sec_id == 12 {
+            count = 1
+        } else if payload_start < sec_end {
+            let p = payload_start
+            let cnt: u32 = 0
+            let sh: u32 = 0
+            while p < sec_end && sh < 35 {
+                let b = bytes[p]
+                p += 1
+                cnt = cnt | ((b & 0x7F).to_u32() << sh)
+                if (b & 0x80) == 0 {
+                    break
+                }
+                sh += 7
+            }
+            count = cnt
+        }
+        out.push(SectionStat {
+            id: sec_id
+            name
+            bytes: sec_end - start_pos
+            count
+        })
+        pos = sec_end
+    }
+    out
+}
+
+pub fn build_inspect_report(bytes: Vec<u8>, emit_wat: bool) -> InspectReport {
+    let total_bytes = bytes.len()
+    let raw_sections = scan_raw_sections(bytes)
+    let m = try {
+        decode_module(bytes)?
+    } catch {
+        DecodeError { message } => {
+            return InspectReport {
+                ok: false
+                error: message
+                total_bytes
+            }
+        }
+    }
+
+    let imports: Vec<InspectImport> = []
+    for i in 0..m.imports.len() {
+        let imp = m.imports[i]
+        let kind = match imp.desc {
+            ImportDesc.Func { .. } => "func"
+            ImportDesc.Table { .. } => "table"
+            ImportDesc.Memory { .. } => "memory"
+            ImportDesc.Global { .. } => "global"
+        }
+        imports.push(InspectImport { module: imp.module, name: imp.name, kind })
+    }
+
+    let exports: Vec<InspectExport> = []
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        let kind = match e.kind {
+            ExportKind.Func => "func"
+            ExportKind.Table => "table"
+            ExportKind.Memory => "memory"
+            ExportKind.Global => "global"
+        }
+        exports.push(InspectExport { name: e.name, kind, index: e.index })
+    }
+
+    let wat = if emit_wat {
+        disassemble_module_wat(m, 32, 600)
+    } else {
+        ""
+    }
+
+    InspectReport {
+        ok: true
+        error: ""
+        total_bytes
+        type_count: m.types.len().to_u32()
+        import_count: m.imports.len().to_u32()
+        func_count: m.funcs.len().to_u32()
+        table_count: m.tables.len().to_u32()
+        memory_count: m.memories.len().to_u32()
+        global_count: m.globals.len().to_u32()
+        export_count: m.exports.len().to_u32()
+        elem_count: m.elems.len().to_u32()
+        data_count: m.data.len().to_u32()
+        custom_count: m.custom_sections.len().to_u32()
+        total_instrs: count_module_instrs(m)
+        sections: move raw_sections
+        imports: move imports
+        exports: move exports
+        wat
+    }
+}

@@ -1,0 +1,669 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Comprehensive Unit Tests for Function-Body Optimization Passes
+// ============================================================================
+
+priv fn make_test_module(
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+    locals: Vec<ValType>,
+    code: Vec<Instr>,
+) -> Module {
+    let ft = FuncType { params: params.clone(), results: results.clone() }
+    let f = FuncBody {
+        type_idx: 0
+        locals: locals.clone()
+        code: code.clone()
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+    Module {
+        types: [move ft]
+        imports: []
+        funcs: [move f]
+        tables: []
+        memories: [Limits { min: 1, max: .None, shared: false, memory64: false }]
+        globals: []
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+}
+
+test "fn_eval integer constant folding and trap guards" {
+    // Normal folding + wrapping + shift masking
+    let m = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: 10 }
+        Instr.I32Const { v: 32 }
+        Instr.I32Shl // 10 << (32 & 31) == 10
+        Instr.I32Const { v: 5 }
+        Instr.I32Add
+        Instr.I32Const { v: 3 }
+        Instr.I32Mul // (10 + 5) * 3 = 45
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m, OptLevel.Oz)
+    assert m.funcs[0].code.len() == 2
+    assert m.funcs[0].code[0] == (Instr.I32Const { v: 45 })
+
+    // Trap guard: div by zero MUST NOT fold!
+    let m_div0 = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: 42 }
+        Instr.I32Const { v: 0 }
+        Instr.I32DivS
+        Instr.End
+    ])
+    assert !pass_precompute_and_peephole(mut m_div0, OptLevel.Oz)
+    assert m_div0.funcs[0].code.len() == 4
+
+    // Trap guard: INT_MIN / -1 MUST NOT fold!
+    let m_ovf = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: std.i32.MIN }
+        Instr.I32Const { v: -1 }
+        Instr.I32DivS
+        Instr.End
+    ])
+    assert !pass_precompute_and_peephole(mut m_ovf, OptLevel.Oz)
+    assert m_ovf.funcs[0].code.len() == 4
+
+    // Wasm semantics: INT_MIN %_s -1 == 0 (does NOT trap!)
+    let m_rem = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: std.i32.MIN }
+        Instr.I32Const { v: -1 }
+        Instr.I32RemS
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_rem, OptLevel.Oz)
+    assert m_rem.funcs[0].code.len() == 2
+    assert m_rem.funcs[0].code[0] == (Instr.I32Const { v: 0 })
+}
+
+test "fn_eval ieee754 negative zero nan payload and float cmp guards" {
+    // f32.min(-0.0, +0.0) == -0.0 (0x8000_0000)
+    let m_min = make_test_module([], [ValType.F32], [], [
+        Instr.F32Const { bits: 0x8000_0000 }
+        Instr.F32Const { bits: 0x0000_0000 }
+        Instr.F32Min
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_min, OptLevel.Oz)
+    assert m_min.funcs[0].code[0] == (Instr.F32Const { bits: 0x8000_0000 })
+
+    // f32.max(-0.0, +0.0) == +0.0 (0x0000_0000)
+    let m_max = make_test_module([], [ValType.F32], [], [
+        Instr.F32Const { bits: 0x8000_0000 }
+        Instr.F32Const { bits: 0x0000_0000 }
+        Instr.F32Max
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_max, OptLevel.Oz)
+    assert m_max.funcs[0].code[0] == (Instr.F32Const { bits: 0x0000_0000 })
+
+    // f32.neg preserves exact custom NaN payload bits!
+    let payload_nan: u32 = 0x7FC1_2345
+    let m_nan = make_test_module([], [ValType.F32], [], [
+        Instr.F32Const { bits: payload_nan }
+        Instr.F32Neg
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_nan, OptLevel.Oz)
+    assert m_nan.funcs[0].code[0] == (Instr.F32Const { bits: 0xFFC1_2345 })
+
+    // Trapping i32.trunc_f32_s(NaN) MUST NOT fold!
+    let m_trunc = make_test_module([], [ValType.I32], [], [
+        Instr.F32Const { bits: 0x7FC0_0000 }
+        Instr.I32TruncF32S
+        Instr.End
+    ])
+    assert !pass_precompute_and_peephole(mut m_trunc, OptLevel.Oz)
+    assert m_trunc.funcs[0].code.len() == 3
+
+    // Saturating i32.trunc_sat_f32_s(NaN) == 0 (folds!)
+    let m_sat = make_test_module([], [ValType.I32], [], [
+        Instr.F32Const { bits: 0x7FC0_0000 }
+        Instr.I32TruncSatF32S
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_sat, OptLevel.Oz)
+    assert m_sat.funcs[0].code[0] == (Instr.I32Const { v: 0 })
+
+    // Float comparison followed by i32.eqz MUST NOT invert (NaN semantics!)
+    let m_fcmp = make_test_module([ValType.F32, ValType.F32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.F32Lt
+        Instr.I32Eqz
+        Instr.End
+    ])
+    assert !pass_precompute_and_peephole(mut m_fcmp, OptLevel.Oz)
+    assert m_fcmp.funcs[0].code.len() == 5
+}
+
+test "fn_peephole algebraic identities strength reduction and memory offset soundness" {
+    // (x + 3) + 5 -> x + 8, x * 16 -> x << 4, i32.const 0; i32.eq -> i32.eqz
+    let m = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 3 }
+        Instr.I32Add
+        Instr.I32Const { v: 5 }
+        Instr.I32Add
+        Instr.I32Const { v: 16 }
+        Instr.I32Mul
+        Instr.I32Const { v: 0 }
+        Instr.I32Eq
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m, OptLevel.Oz)
+    assert m.funcs[0].code.len() == 7
+    assert m.funcs[0].code[1] == (Instr.I32Const { v: 8 })
+    assert m.funcs[0].code[3] == (Instr.I32Const { v: 4 })
+    assert m.funcs[0].code[4] == Instr.I32Shl
+    assert m.funcs[0].code[5] == Instr.I32Eqz
+
+    // Self-cancelling pure duplicate: local.get 0; local.get 0; i32.xor -> i32.const 0
+    let m_dup = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Xor
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_dup, OptLevel.Oz)
+    assert m_dup.funcs[0].code.len() == 2
+    assert m_dup.funcs[0].code[0] == (Instr.I32Const { v: 0 })
+
+    // Memory constant base folding (sound when base + offset <= u32::MAX)
+    let m_load_ok = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: 100 }
+        Instr.I32Load { align: 2, offset: 24 }
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_load_ok, OptLevel.Oz)
+    assert m_load_ok.funcs[0].code[0] == (Instr.I32Const { v: 0 })
+    assert m_load_ok.funcs[0].code[1] == (Instr.I32Load { align: 2, offset: 124 })
+
+    // Memory constant base wrapping guard: base = -4 (0xFFFF_FFFC) + offset 8 > u32::MAX MUST NOT fold!
+    let m_load_ovf = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: -4 }
+        Instr.I32Load { align: 2, offset: 8 }
+        Instr.End
+    ])
+    assert !pass_precompute_and_peephole(mut m_load_ovf, OptLevel.Oz)
+    assert m_load_ovf.funcs[0].code[0] == (Instr.I32Const { v: -4 })
+
+    // Non-constant `local.get 0 + (-4)` before load MUST NEVER fold into memarg.offset!
+    let m_load_var = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: -4 }
+        Instr.I32Add
+        Instr.I32Load { align: 2, offset: 8 }
+        Instr.End
+    ])
+    let _ = pass_precompute_and_peephole(mut m_load_var, OptLevel.Oz)
+    assert m_load_var.funcs[0].code[3] == (Instr.I32Load { align: 2, offset: 8 })
+}
+
+test "fn_vacuum unreachable pruning drop peeling and const if" {
+    let m = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.Nop
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Add
+        Instr.Drop // pure tree peeled completely!
+        Instr.I32Const { v: 1 }
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } }
+        Instr.I32Const { v: 99 }
+        Instr.Return
+        Instr.I32Const { v: 123 } // unreachable dead tail!
+        Instr.Else
+        Instr.I32Const { v: 0 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_vacuum_dce(mut m)
+    // Expect: Block (Value I32); I32Const 99; Return; End; End
+    assert m.funcs[0].code.len() == 5
+    assert m.funcs[0].code[0] == (Instr.Block { bt: BlockType.Value { vt: ValType.I32 } })
+    assert m.funcs[0].code[1] == (Instr.I32Const { v: 99 })
+    assert m.funcs[0].code[2] == Instr.Return
+}
+
+test "fn_cfg unused block unwrap br_if merge block_to_if and stack soundness" {
+    // Nested unused block unwrapping decrements inner branch depth cleanly
+    let m_unwrap = make_test_module([ValType.I32], [], [], [
+        Instr.Block { bt: BlockType.Empty }      // outer (targeted!)
+        Instr.Block { bt: BlockType.Empty }      // inner (untargeted!)
+        Instr.LocalGet { idx: 0 }
+        Instr.BrIf { depth: 1 }                  // targets outer -> becomes depth 0!
+        Instr.End
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_unwrap, OptLevel.Oz)
+    // First unwrap removes inner block (BrIf 1 -> BrIf 0), then block->if turns it into `if`!
+    let has_block = for i in 0..m_unwrap.funcs[0].code.len() {
+        if m_unwrap.funcs[0].code[i] is Instr.Block { .. } { break true }
+    } else { false }
+    assert !has_block
+
+    // Block { cond1; br_if 0; cond2; br_if 0; nop-call } -> merges br_if with i32.or then converts to `if`!
+    let m_merge = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 4 }
+        Instr.I32LtU
+        Instr.BrIf { depth: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 8 }
+        Instr.I32GtU
+        Instr.BrIf { depth: 0 }
+        Instr.Unreachable
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_merge, OptLevel.Oz)
+    let has_or = for i in 0..m_merge.funcs[0].code.len() {
+        if m_merge.funcs[0].code[i] == Instr.I32Or { break true }
+    } else { false }
+    let has_if = for i in 0..m_merge.funcs[0].code.len() {
+        if m_merge.funcs[0].code[i] == (Instr.If { bt: BlockType.Empty }) { break true }
+    } else { false }
+    assert has_or
+    assert has_if
+
+    // Soundness guard: `block { i32.const 42; local.get 0; br_if 0; drop }` has extra value on stack
+    // before `br_if 0`, so it MUST NOT convert to `if (empty)`!
+    let m_guard = make_test_module([ValType.I32], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.I32Const { v: 42 }
+        Instr.LocalGet { idx: 0 }
+        Instr.BrIf { depth: 0 }
+        Instr.Drop
+        Instr.End
+        Instr.End
+    ])
+    let _ = pass_simplify_control_flow(mut m_guard, OptLevel.Oz)
+    assert m_guard.funcs[0].code[0] == (Instr.Block { bt: BlockType.Empty })
+}
+
+test "fn_cfg if to select and br_table trimming" {
+    let m_sel = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } }
+        Instr.I32Const { v: 10 }
+        Instr.Else
+        Instr.I32Const { v: 20 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_sel, OptLevel.Oz)
+    assert m_sel.funcs[0].code.len() == 5
+    assert m_sel.funcs[0].code[0] == (Instr.I32Const { v: 10 })
+    assert m_sel.funcs[0].code[1] == (Instr.I32Const { v: 20 })
+    assert m_sel.funcs[0].code[2] == (Instr.LocalGet { idx: 0 })
+    assert m_sel.funcs[0].code[3] == Instr.Select
+
+    // br_table where all targets == default collapses to `drop; br`
+    let m_bt = make_test_module([ValType.I32], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.BrTable { table_idx: 0, default_depth: 0 }
+        Instr.Unreachable
+        Instr.End
+        Instr.End
+    ])
+    m_bt.funcs[0].br_tables.push([0u32, 0u32, 0u32])
+    assert pass_simplify_control_flow(mut m_bt, OptLevel.Oz)
+    let has_bt = for i in 0..m_bt.funcs[0].code.len() {
+        if m_bt.funcs[0].code[i] is Instr.BrTable { .. } { break true }
+    } else { false }
+    assert !has_bt
+}
+
+test "fn_locals zero_init tee copy_prop coalescing and loop liveness soundness" {
+    // 1. Entry zero-init removal + teeing + copy propagation
+    let m = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.I32Const { v: 0 }
+        Instr.LocalSet { idx: 1 }     // redundant zero-init -> removed!
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 2 }     // copy: local 2 = local 0
+        Instr.LocalGet { idx: 2 }     // copy-prop -> local.get 0!
+        Instr.LocalGet { idx: 1 }     // reads zero-initialized local 1
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m)
+    assert pass_coalesce_and_reorder_locals(mut m)
+    // Local 2 became dead after copy prop, only local 1 survives (1 non-param local)!
+    assert m.funcs[0].locals.len() == 1
+
+    // 2. Non-overlapping dominated locals coalesce into 1 local, and types group cleanly!
+    let m_coal = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I64, ValType.I32], [
+        // local 1 (I32): live [1..2]
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.Drop
+        // local 3 (I32): live [5..6] — disjoint from local 1, can coalesce!
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 3 }
+        Instr.LocalGet { idx: 3 }
+        Instr.End
+    ])
+    assert pass_coalesce_and_reorder_locals(mut m_coal)
+    // Unused I64 local 2 dropped, local 1 & local 3 coalesced into 1 I32 local!
+    assert m_coal.funcs[0].locals.len() == 1
+    assert m_coal.funcs[0].locals[0] == ValType.I32
+
+    // 3. SOUNDNESS: local carried across a loop back-edge MUST NOT coalesce with
+    //    a temporary defined later inside the loop!
+    let m_loop = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        // local 1 set before loop
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.Loop { bt: BlockType.Empty }
+        // local 1 read early in loop
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Sub
+        Instr.LocalSet { idx: 1 }
+        // local 2 defined & read AFTER local 1's last pc inside the loop!
+        Instr.I32Const { v: 77 }
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Eqz
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    let _ = pass_coalesce_and_reorder_locals(mut m_loop)
+    // Both locals MUST remain distinct (2 locals)!
+    assert m_loop.funcs[0].locals.len() == 2
+
+    // 4. SOUNDNESS: local relying on implicit zero-init MUST NOT coalesce with an earlier local!
+    let m_uninit = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        // local 1 used early [1..2]
+        Instr.I32Const { v: 99 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.Drop
+        // local 2 read WITHOUT prior set (relies on implicit 0!)
+        Instr.LocalGet { idx: 2 }
+        Instr.End
+    ])
+    let _ = pass_coalesce_and_reorder_locals(mut m_uninit)
+    assert m_uninit.funcs[0].locals.len() == 2
+}
+
+test "fn_cfg unwind soundness guards and block return value promotion" {
+    // Repro 1 (W3C unwind.0.wasm): extra values on stack before `br 0` MUST keep `br 0`!
+    let m_unwind = make_test_module([], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.I32Const { v: 3 }
+        Instr.I64Const { v: 1 }
+        Instr.Br { depth: 0 }
+        Instr.End
+        Instr.End
+    ])
+    let _ = pass_simplify_control_flow(mut m_unwind, OptLevel.Oz)
+    let has_br = for i in 0..m_unwind.funcs[0].code.len() {
+        if m_unwind.funcs[0].code[i] is Instr.Br { .. } { break true }
+    } else { false }
+    assert has_br
+
+    // Repro 2 (W3C return.0.wasm): extra value on stack before trailing `return` MUST keep `return`!
+    let m_ret = make_test_module([], [ValType.I32], [], [
+        Instr.I32Const { v: 6 }
+        Instr.I32Const { v: 9 }
+        Instr.Return
+        Instr.End
+    ])
+    let _ = pass_simplify_control_flow(mut m_ret, OptLevel.Oz)
+    assert m_ret.funcs[0].code[2] == Instr.Return
+
+    // Block+If+Br return-value promotion: collapses ALL the way to `select` with 0 locals!
+    let m_prom = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 11 }
+        Instr.LocalSet { idx: 1 }
+        Instr.Br { depth: 1 }
+        Instr.End
+        Instr.I32Const { v: 22 }
+        Instr.LocalSet { idx: 1 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_prom, OptLevel.Oz)
+    assert pass_simplify_locals(mut m_prom)
+    assert pass_coalesce_and_reorder_locals(mut m_prom)
+    // Collapsed all the way to `i32.const 11; i32.const 22; local.get 0; select; end`!
+    assert m_prom.funcs[0].locals.len() == 0
+    assert m_prom.funcs[0].code.len() == 5
+    assert m_prom.funcs[0].code[3] == Instr.Select
+
+    // Stack-preserving sinking: `local.set 1; <net-0 store>; local.get 1` -> `<net-0 store>`!
+    let m_sink = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 7 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 1 }
+        Instr.I32Const { v: 0 }
+        Instr.I32Const { v: 99 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_sink)
+    assert pass_coalesce_and_reorder_locals(mut m_sink)
+    assert m_sink.funcs[0].locals.len() == 0
+
+    // Block { cond; If { A; br 1 }; B } -> cond; If { A } Else { B }
+    let m_else = make_test_module([ValType.I32], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.Br { depth: 1 }
+        Instr.End
+        Instr.I32Const { v: 0 }
+        Instr.I32Const { v: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_else, OptLevel.Oz)
+    let has_else = for i in 0..m_else.funcs[0].code.len() {
+        if m_else.funcs[0].code[i] == Instr.Else { break true }
+    } else { false }
+    let has_blk = for i in 0..m_else.funcs[0].code.len() {
+        if m_else.funcs[0].code[i] is Instr.Block { .. } { break true }
+    } else { false }
+    assert has_else
+    assert !has_blk
+
+    // Hoist `local.set` out of `if/else` even when `local.get` is later (unlocks `select` + Case B sinking!)
+    let m_hoist = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 100 }
+        Instr.LocalSet { idx: 1 }
+        Instr.Else
+        Instr.I32Const { v: 200 }
+        Instr.LocalSet { idx: 1 }
+        Instr.End
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load { align: 2, offset: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Or
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_hoist, OptLevel.Oz)
+    assert pass_simplify_locals(mut m_hoist)
+    assert pass_coalesce_and_reorder_locals(mut m_hoist)
+    // `if..else` became `select` AND `local.set 1; local.get 0; i32.load; local.get 1; i32.or`
+    // sank straight onto the stack -> 0 locals left!!
+    assert m_hoist.funcs[0].locals.len() == 0
+
+    // Dead `local.set` immediately before `return` / `unreachable` is eliminated!
+    let m_dead_ret = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.I32Const { v: 7 }
+        Instr.Return
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_dead_ret)
+    assert pass_coalesce_and_reorder_locals(mut m_dead_ret)
+    assert m_dead_ret.funcs[0].locals.len() == 0
+
+    // Regression (#34 bloodpdf func 446): If where `then` sets local 1, `else` has `br 0` setting
+    // local 2 + trailing `unreachable`, and `end+1` reads local 1 MUST NOT promote to `if (result)`!
+    let m_if_mismatch = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 1 }
+        Instr.LocalSet { idx: 1 }
+        Instr.Else
+        Instr.I32Const { v: 2 }
+        Instr.LocalSet { idx: 2 }
+        Instr.Br { depth: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    let _ = pass_simplify_control_flow(mut m_if_mismatch, OptLevel.Oz)
+    assert m_if_mismatch.funcs[0].code[1] == (Instr.If { bt: BlockType.Empty })
+
+    // Whole-function dominating single-def read-only-param copy prop across loops + pure expr sinking
+    let m_dom = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 2 }   // single-def copy of read-only param 0!
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 2 }   // inside loop -> replaced with local.get 0!
+        Instr.I32Const { v: 4 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 3 }   // pure expr sunk across store address!
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 3 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 2 }
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_dom)
+    assert pass_coalesce_and_reorder_locals(mut m_dom)
+    assert m_dom.funcs[0].locals.len() == 0
+}
+
+test "fn_cfg trap tail code folding multi-tail and stack soundness" {
+    // Function returning i32 with 3 identical trap checks (1 with extra value on stack!)
+    // + 2 identical second trap checks -> folds BOTH into shared trap epilogues!
+    let m = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        // Trap A #1
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 5 }
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        // Trap B #1 inside a loop
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 12 }
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        Instr.End
+        // Trap A #2 with an extra value (42) live on operand stack!
+        Instr.I32Const { v: 42 }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 5 }
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        // Trap B #2
+        Instr.LocalGet { idx: 1 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 12 }
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        // Trap A #3
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 5 }
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        Instr.End
+    ])
+    let bytes_before = measure_module_bytes(m)
+    assert pass_simplify_control_flow(mut m, OptLevel.Oz)
+    let bytes_after = measure_module_bytes(m)
+    assert bytes_after < bytes_before
+    // All 5 `if` trap checks collapsed into 2 shared `unreachable` tails!
+    let unr_after: u32 = 0
+    for i in 0..m.funcs[0].code.len() {
+        if m.funcs[0].code[i] == Instr.Unreachable { unr_after += 1 }
+    }
+    assert unr_after == 2
+
+    // Nested LLVM-style switch/trap blocks:
+    //   block $t1 { block $t2 { block $t3 { cond1; br_if $t3; cond2; br_if $t2; cond3; br_if $t1; i32.const 1; return }
+    //     <trap> } <trap> } <trap>
+    // -> collapses ALL 3 duplicate traps + ALL 3 trampoline blocks into ONE shared wrapper!
+    let m_nest = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.BrIf { depth: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.BrIf { depth: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.BrIf { depth: 2 }
+        Instr.I32Const { v: 1 }
+        Instr.Return
+        Instr.End
+        Instr.I32Const { v: 318830374 }
+        Instr.I32Const { v: 15 }
+        Instr.Drop
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        Instr.I32Const { v: 318830374 }
+        Instr.I32Const { v: 15 }
+        Instr.Drop
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+        Instr.I32Const { v: 318830374 }
+        Instr.I32Const { v: 15 }
+        Instr.Drop
+        Instr.Drop
+        Instr.Unreachable
+        Instr.End
+    ])
+    let nb_before = measure_module_bytes(m_nest)
+    assert pass_simplify_control_flow(mut m_nest, OptLevel.Oz)
+    let nb_after = measure_module_bytes(m_nest)
+    assert nb_after + 15 < nb_before
+    let unr_nest: u32 = 0
+    for i in 0..m_nest.funcs[0].code.len() {
+        if m_nest.funcs[0].code[i] == Instr.Unreachable { unr_nest += 1 }
+    }
+    assert unr_nest == 1
+}

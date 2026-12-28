@@ -1,0 +1,1042 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Constant Folding, Precomputation & Peephole Algebraic Simplification
+// Single-pass iterative O(N) engine per function — zero recursion, 100% sound.
+// ============================================================================
+
+priv fn pop_p(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+// Helper: fold constant base address into load memarg offset when 100% sound
+// (base + offset <= u32::MAX, so 64-bit unsigned memarg addition matches exactly)
+// and strictly size-optimal (unsigned LEB128 <= signed LEB128 for all non-negative values).
+priv fn try_fold_load_const_addr(base: i32, load_op: Instr) -> Option<Instr> {
+    if base == 0 {
+        return .None
+    }
+    let bu = base.to_u32().to_u64()
+    match load_op {
+        Instr.I32Load { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.F32Load { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.F32Load { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.F64Load { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.F64Load { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I32Load8S { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load8S { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I32Load8U { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load8U { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I32Load16S { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load16S { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I32Load16U { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load16U { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load8S { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load8S { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load8U { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load8U { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load16S { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load16S { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load16U { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load16U { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load32S { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load32S { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Load32U { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load32U { align, offset: addr.to_u32() }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn try_fold_store_const_addr(base: i32, store_op: Instr) -> Option<Instr> {
+    if base == 0 {
+        return .None
+    }
+    let bu = base.to_u32().to_u64()
+    match store_op {
+        Instr.I32Store { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Store { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Store { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.F32Store { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.F32Store { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.F64Store { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.F64Store { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I32Store8 { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Store8 { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I32Store16 { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Store16 { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Store8 { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store8 { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Store16 { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store16 { align, offset: addr.to_u32() }) } else { .None }
+        }
+        Instr.I64Store32 { align, offset } => {
+            let addr = bu + offset.to_u64()
+            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store32 { align, offset: addr.to_u32() }) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+// Helper: drop the top value on `out` cleanly (peeling pure leaf immediately).
+priv fn push_drop_fast(mut out: Vec<Instr>) {
+    if !out.is_empty() && is_pure_leaf(out[out.len() - 1]) {
+        let _ = pop_p(mut out)
+    } else if !out.is_empty() && out[out.len() - 1] is Instr.LocalTee { idx } {
+        out[out.len() - 1] = Instr.LocalSet { idx }
+    } else {
+        out.push(Instr.Drop)
+    }
+}
+
+// Push one instruction onto `out` while applying constant folding and peephole
+// algebraic simplifications within the current basic block (`bb_start` marks
+// the earliest index in `out` belonging to the current basic block).
+priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: bool) -> bool {
+    let changed = false
+    let cur = op
+
+    // Bounded reduction loop (handles chained rewrites like `(x + 1) + 2 -> x + 3`
+    // or `i32.const 0; i32.eq; i32.eqz -> ...`)
+    for _ in 0..8 {
+        let avail = out.len() - bb_start
+
+        // ------------------------------------------------------------------
+        // 1. Constant folding: binary on top 2 constants
+        // ------------------------------------------------------------------
+        if avail >= 2 {
+            let lhs = out[out.len() - 2]
+            let rhs = out[out.len() - 1]
+            if fold_binary_const(lhs, rhs, cur) is .Some(folded) {
+                let _ = pop_p(mut out)
+                out[out.len() - 1] = folded
+                return true
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 2. Constant folding: unary on top 1 constant
+        // ------------------------------------------------------------------
+        if avail >= 1 {
+            let top = out[out.len() - 1]
+            if fold_unary_const(top, cur) is .Some(folded) {
+                out[out.len() - 1] = folded
+                return true
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 3. Constant BrIf & truthiness simplifications before BrIf / If / Select
+        // ------------------------------------------------------------------
+        if cur is Instr.BrIf { depth } && avail >= 1 {
+            if out[out.len() - 1] is Instr.I32Const { v } {
+                let _ = pop_p(mut out)
+                if v != 0 {
+                    out.push(Instr.Br { depth })
+                }
+                return true
+            }
+        }
+
+        if cur is Instr.BrIf { .. } || cur is Instr.If { .. } || cur == Instr.Select || cur is Instr.SelectTyped { .. } {
+            // `i32.eqz; i32.eqz; br_if/if/select` -> drop double eqz!
+            if avail >= 2 && out[out.len() - 1] == Instr.I32Eqz && out[out.len() - 2] == Instr.I32Eqz {
+                let _ = pop_p(mut out)
+                let _ = pop_p(mut out)
+                changed = true
+                continue
+            }
+            // `i32.const 0; i32.ne; br_if/if/select` -> drop `const 0; ne`!
+            if avail >= 2 && out[out.len() - 1] == Instr.I32Ne && out[out.len() - 2] == (Instr.I32Const { v: 0 }) {
+                let _ = pop_p(mut out)
+                let _ = pop_p(mut out)
+                changed = true
+                continue
+            }
+        }
+
+        // Constant `select` and `eqz; select`
+        if (cur == Instr.Select || cur is Instr.SelectTyped { .. }) && avail >= 3 {
+            let c_op = out[out.len() - 1]
+            let b_op = out[out.len() - 2]
+            let a_op = out[out.len() - 3]
+            if c_op is Instr.I32Const { v } {
+                if v != 0 && is_pure_leaf(b_op) {
+                    let _ = pop_p(mut out)
+                    let _ = pop_p(mut out)
+                    return true
+                }
+                if v == 0 && is_pure_leaf(a_op) && is_pure_leaf(b_op) {
+                    let _ = pop_p(mut out)
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = b_op
+                    return true
+                }
+            }
+            // `a; b; cond; i32.eqz; select` -> swap pure leaves `a` and `b` and drop `i32.eqz`!
+            if avail >= 4 && c_op == Instr.I32Eqz {
+                let cond_op = out[out.len() - 2]
+                let b2 = out[out.len() - 3]
+                let a2 = out[out.len() - 4]
+                if is_pure_const_or_local(a2) && is_pure_const_or_local(b2) && is_pure_const_or_local(cond_op) {
+                    out[out.len() - 4] = b2
+                    out[out.len() - 3] = a2
+                    out[out.len() - 2] = cond_op
+                    let _ = pop_p(mut out)
+                    changed = true
+                    continue
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 4. Boolean & comparison simplifications (`i32.eqz`)
+        // ------------------------------------------------------------------
+        if cur == Instr.I32Eqz && avail >= 1 {
+            let top = out[out.len() - 1]
+            // `i32.const 0; i32.ne; i32.eqz` -> `i32.eqz`
+            if avail >= 2 && top == Instr.I32Ne && out[out.len() - 2] == (Instr.I32Const { v: 0 }) {
+                let _ = pop_p(mut out)
+                let _ = pop_p(mut out)
+                changed = true
+                continue
+            }
+            // `i64.const 0; i64.ne; i32.eqz` -> `i64.eqz`
+            if avail >= 2 && top == Instr.I64Ne && out[out.len() - 2] == (Instr.I64Const { v: 0 }) {
+                let _ = pop_p(mut out)
+                out[out.len() - 1] = Instr.I64Eqz
+                return true
+            }
+            // Invert integer comparison before `i32.eqz` (NEVER float due to NaN!)
+            if invert_int_cmp(top) is .Some(inv) {
+                out[out.len() - 1] = inv
+                return true
+            }
+            // `bool_op; i32.eqz; i32.eqz` -> `bool_op`
+            if avail >= 2 && top == Instr.I32Eqz && instr_produces_bool(out[out.len() - 2]) {
+                let _ = pop_p(mut out)
+                return true
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 5. Redundant conversions, sign extensions, reinterprets, float unary
+        // ------------------------------------------------------------------
+        if avail >= 1 {
+            let top = out[out.len() - 1]
+            if cur == Instr.I32WrapI64 && (top == Instr.I64ExtendI32S || top == Instr.I64ExtendI32U) {
+                let _ = pop_p(mut out)
+                return true
+            }
+            if cur == Instr.I32Extend8S && top == Instr.I32Extend8S { return true }
+            if cur == Instr.I32Extend16S && (top == Instr.I32Extend16S || top == Instr.I32Extend8S) { return true }
+            if cur == Instr.I64Extend8S && top == Instr.I64Extend8S { return true }
+            if cur == Instr.I64Extend16S && (top == Instr.I64Extend16S || top == Instr.I64Extend8S) { return true }
+            if cur == Instr.I64Extend32S && (top == Instr.I64Extend32S || top == Instr.I64Extend16S || top == Instr.I64Extend8S) { return true }
+            if cur == Instr.I32ReinterpretF32 && top == Instr.F32ReinterpretI32 { let _ = pop_p(mut out); return true }
+            if cur == Instr.F32ReinterpretI32 && top == Instr.I32ReinterpretF32 { let _ = pop_p(mut out); return true }
+            if cur == Instr.I64ReinterpretF64 && top == Instr.F64ReinterpretI64 { let _ = pop_p(mut out); return true }
+            if cur == Instr.F64ReinterpretI64 && top == Instr.I64ReinterpretF64 { let _ = pop_p(mut out); return true }
+            if cur == Instr.F32Neg && top == Instr.F32Neg { let _ = pop_p(mut out); return true }
+            if cur == Instr.F64Neg && top == Instr.F64Neg { let _ = pop_p(mut out); return true }
+            if cur == Instr.F32Abs && top == Instr.F32Abs { return true }
+            if cur == Instr.F64Abs && top == Instr.F64Abs { return true }
+            if cur == Instr.F32Abs && top == Instr.F32Neg { out[out.len() - 1] = Instr.F32Abs; return true }
+            if cur == Instr.F64Abs && top == Instr.F64Neg { out[out.len() - 1] = Instr.F64Abs; return true }
+        }
+
+        // ------------------------------------------------------------------
+        // 6. i32 algebraic identities with RHS constant
+        // ------------------------------------------------------------------
+        if avail >= 1 && out[out.len() - 1] is Instr.I32Const { v: c } {
+            let uc = c.to_u32()
+            match cur {
+                Instr.I32Add => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    // Reassociate: `(x + c1) + c2` or `(x - c1) + c2`
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Add && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: wrap_i32_add(c1, c) }
+                        changed = true
+                        continue
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Sub && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: wrap_i32_sub(c, c1) }
+                        changed = true
+                        continue
+                    }
+                    // Smaller LEB128 sign flip: `x + c` -> `x - (-c)` if `sleb(-c) < sleb(c)`
+                    if c != std.i32.MIN {
+                        let nc = wrap_i32_neg(c)
+                        if leb_i32_size(nc) < leb_i32_size(c) {
+                            out[out.len() - 1] = Instr.I32Const { v: nc }
+                            cur = Instr.I32Sub
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                Instr.I32Sub => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Sub && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: wrap_i32_add(c1, c) }
+                        changed = true
+                        continue
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Add && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: wrap_i32_sub(c1, c) }
+                        cur = Instr.I32Add
+                        changed = true
+                        continue
+                    }
+                    if c != std.i32.MIN {
+                        let nc = wrap_i32_neg(c)
+                        if leb_i32_size(nc) < leb_i32_size(c) {
+                            out[out.len() - 1] = Instr.I32Const { v: nc }
+                            cur = Instr.I32Add
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                Instr.I32Mul => {
+                    if c == 1 { let _ = pop_p(mut out); return true }
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Mul && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: wrap_i32_mul(c1, c) }
+                        changed = true
+                        continue
+                    }
+                    // Strength reduction: `x * 2^k` -> `x << k` (always <= size, smaller for k>=6, faster!)
+                    if u32_pow2_shift(uc) is .Some(sh) {
+                        out[out.len() - 1] = Instr.I32Const { v: sh.to_i32() }
+                        cur = Instr.I32Shl
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32DivS => {
+                    if c == 1 { let _ = pop_p(mut out); return true }
+                }
+                Instr.I32DivU => {
+                    if c == 1 { let _ = pop_p(mut out); return true }
+                    if u32_pow2_shift(uc) is .Some(sh) {
+                        out[out.len() - 1] = Instr.I32Const { v: sh.to_i32() }
+                        cur = Instr.I32ShrU
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32RemS => {
+                    if c == 1 || c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                }
+                Instr.I32RemU => {
+                    if c == 1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                    if u32_pow2_shift(uc) is .Some(_) {
+                        let mask = (uc - 1).to_i32()
+                        if !size_mode || leb_i32_size(mask) <= leb_i32_size(c) {
+                            out[out.len() - 1] = Instr.I32Const { v: mask }
+                            cur = Instr.I32And
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                Instr.I32And => {
+                    if c == -1 { let _ = pop_p(mut out); return true }
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32And && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: (c1.to_u32() & uc).to_i32() }
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32Or => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: -1 })
+                        return true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Or && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: (c1.to_u32() | uc).to_i32() }
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32Xor => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Xor && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I32Const { v: (c1.to_u32() ^ uc).to_i32() }
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32Shl => {
+                    let s = uc & 31
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i32() {
+                        out[out.len() - 1] = Instr.I32Const { v: s.to_i32() }
+                        changed = true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32Shl && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let s1 = c1.to_u32() & 31
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        if s1 + s >= 32 {
+                            push_drop_fast(mut out)
+                            out.push(Instr.I32Const { v: 0 })
+                            return true
+                        }
+                        out.push(Instr.I32Const { v: (s1 + s).to_i32() })
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32ShrS => {
+                    let s = uc & 31
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i32() {
+                        out[out.len() - 1] = Instr.I32Const { v: s.to_i32() }
+                        changed = true
+                    }
+                }
+                Instr.I32ShrU => {
+                    let s = uc & 31
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i32() {
+                        out[out.len() - 1] = Instr.I32Const { v: s.to_i32() }
+                        changed = true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I32ShrU && out[out.len() - 3] is Instr.I32Const { v: c1 } {
+                        let s1 = c1.to_u32() & 31
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        if s1 + s >= 32 {
+                            push_drop_fast(mut out)
+                            out.push(Instr.I32Const { v: 0 })
+                            return true
+                        }
+                        out.push(Instr.I32Const { v: (s1 + s).to_i32() })
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32Rotl => {
+                    let s = uc & 31
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i32() {
+                        out[out.len() - 1] = Instr.I32Const { v: s.to_i32() }
+                        changed = true
+                    }
+                }
+                Instr.I32Rotr => {
+                    let s = uc & 31
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i32() {
+                        out[out.len() - 1] = Instr.I32Const { v: s.to_i32() }
+                        changed = true
+                    }
+                }
+                // i32 comparison simplifications with constant RHS
+                Instr.I32Eq => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        cur = Instr.I32Eqz
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32LeU => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        cur = Instr.I32Eqz
+                        changed = true
+                        continue
+                    }
+                    if c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 1 })
+                        return true
+                    }
+                }
+                Instr.I32LtU => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                    if c == 1 {
+                        let _ = pop_p(mut out)
+                        cur = Instr.I32Eqz
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I32GeU => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 1 })
+                        return true
+                    }
+                }
+                Instr.I32GtU => {
+                    if c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 7. i64 algebraic identities with RHS constant
+        // ------------------------------------------------------------------
+        if avail >= 1 && out[out.len() - 1] is Instr.I64Const { v: c } {
+            let uc = c.to_u64()
+            match cur {
+                Instr.I64Add => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Add && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: wrap_i64_add(c1, c) }
+                        changed = true
+                        continue
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Sub && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: wrap_i64_sub(c, c1) }
+                        changed = true
+                        continue
+                    }
+                    if c != std.i64.MIN {
+                        let nc = wrap_i64_neg(c)
+                        if leb_i64_size(nc) < leb_i64_size(c) {
+                            out[out.len() - 1] = Instr.I64Const { v: nc }
+                            cur = Instr.I64Sub
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                Instr.I64Sub => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Sub && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: wrap_i64_add(c1, c) }
+                        changed = true
+                        continue
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Add && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: wrap_i64_sub(c1, c) }
+                        cur = Instr.I64Add
+                        changed = true
+                        continue
+                    }
+                    if c != std.i64.MIN {
+                        let nc = wrap_i64_neg(c)
+                        if leb_i64_size(nc) < leb_i64_size(c) {
+                            out[out.len() - 1] = Instr.I64Const { v: nc }
+                            cur = Instr.I64Add
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                Instr.I64Mul => {
+                    if c == 1 { let _ = pop_p(mut out); return true }
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I64Const { v: 0 })
+                        return true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Mul && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: wrap_i64_mul(c1, c) }
+                        changed = true
+                        continue
+                    }
+                    if u64_pow2_shift(uc) is .Some(sh) {
+                        out[out.len() - 1] = Instr.I64Const { v: sh.to_i64() }
+                        cur = Instr.I64Shl
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64DivS => {
+                    if c == 1 { let _ = pop_p(mut out); return true }
+                }
+                Instr.I64DivU => {
+                    if c == 1 { let _ = pop_p(mut out); return true }
+                    if u64_pow2_shift(uc) is .Some(sh) {
+                        out[out.len() - 1] = Instr.I64Const { v: sh.to_i64() }
+                        cur = Instr.I64ShrU
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64RemS => {
+                    if c == 1 || c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I64Const { v: 0 })
+                        return true
+                    }
+                }
+                Instr.I64RemU => {
+                    if c == 1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I64Const { v: 0 })
+                        return true
+                    }
+                    if u64_pow2_shift(uc) is .Some(_) {
+                        let mask = (uc - 1).to_i64()
+                        if !size_mode || leb_i64_size(mask) <= leb_i64_size(c) {
+                            out[out.len() - 1] = Instr.I64Const { v: mask }
+                            cur = Instr.I64And
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+                Instr.I64And => {
+                    if c == -1 { let _ = pop_p(mut out); return true }
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I64Const { v: 0 })
+                        return true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64And && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: (c1.to_u64() & uc).to_i64() }
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64Or => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I64Const { v: -1 })
+                        return true
+                    }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Or && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: (c1.to_u64() | uc).to_i64() }
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64Xor => {
+                    if c == 0 { let _ = pop_p(mut out); return true }
+                    if avail >= 3 && out[out.len() - 2] == Instr.I64Xor && out[out.len() - 3] is Instr.I64Const { v: c1 } {
+                        let _ = pop_p(mut out)
+                        let _ = pop_p(mut out)
+                        out[out.len() - 1] = Instr.I64Const { v: (c1.to_u64() ^ uc).to_i64() }
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64Shl => {
+                    let s = uc & 63
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i64() {
+                        out[out.len() - 1] = Instr.I64Const { v: s.to_i64() }
+                        changed = true
+                    }
+                }
+                Instr.I64ShrS => {
+                    let s = uc & 63
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i64() {
+                        out[out.len() - 1] = Instr.I64Const { v: s.to_i64() }
+                        changed = true
+                    }
+                }
+                Instr.I64ShrU => {
+                    let s = uc & 63
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i64() {
+                        out[out.len() - 1] = Instr.I64Const { v: s.to_i64() }
+                        changed = true
+                    }
+                }
+                Instr.I64Rotl => {
+                    let s = uc & 63
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i64() {
+                        out[out.len() - 1] = Instr.I64Const { v: s.to_i64() }
+                        changed = true
+                    }
+                }
+                Instr.I64Rotr => {
+                    let s = uc & 63
+                    if s == 0 { let _ = pop_p(mut out); return true }
+                    if c != s.to_i64() {
+                        out[out.len() - 1] = Instr.I64Const { v: s.to_i64() }
+                        changed = true
+                    }
+                }
+                Instr.I64Eq => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        cur = Instr.I64Eqz
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64LeU => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        cur = Instr.I64Eqz
+                        changed = true
+                        continue
+                    }
+                    if c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 1 })
+                        return true
+                    }
+                }
+                Instr.I64LtU => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                    if c == 1 {
+                        let _ = pop_p(mut out)
+                        cur = Instr.I64Eqz
+                        changed = true
+                        continue
+                    }
+                }
+                Instr.I64GeU => {
+                    if c == 0 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 1 })
+                        return true
+                    }
+                }
+                Instr.I64GtU => {
+                    if c == -1 {
+                        let _ = pop_p(mut out)
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 8. Commutative LHS constant simplifications (const; pure_leaf; op)
+        // ------------------------------------------------------------------
+        if avail >= 2 && is_pure_leaf(out[out.len() - 1]) {
+            let rhs_leaf = out[out.len() - 1]
+            let lhs = out[out.len() - 2]
+            if lhs is Instr.I32Const { v: c } {
+                let commutative_i32 = match cur {
+                    Instr.I32Add => true
+                    Instr.I32Mul => true
+                    Instr.I32And => true
+                    Instr.I32Or => true
+                    Instr.I32Xor => true
+                    Instr.I32Eq => true
+                    Instr.I32Ne => true
+                    _ => false
+                }
+                if commutative_i32 && (c == 0 || c == 1 || c == -1) {
+                    out[out.len() - 2] = rhs_leaf
+                    out[out.len() - 1] = lhs
+                    changed = true
+                    continue
+                }
+                // `0; x; i32.lt_u` -> `x; 0; i32.gt_u`, etc., when c == 0 or c == -1
+                if c == 0 || c == 1 || c == -1 {
+                    if flip_int_cmp_operands(cur) is .Some(flipped) {
+                        if flipped != cur {
+                            out[out.len() - 2] = rhs_leaf
+                            out[out.len() - 1] = lhs
+                            cur = flipped
+                            changed = true
+                            continue
+                        }
+                    }
+                }
+            }
+            if lhs is Instr.I64Const { v: c } {
+                let commutative_i64 = match cur {
+                    Instr.I64Add => true
+                    Instr.I64Mul => true
+                    Instr.I64And => true
+                    Instr.I64Or => true
+                    Instr.I64Xor => true
+                    Instr.I64Eq => true
+                    Instr.I64Ne => true
+                    _ => false
+                }
+                if commutative_i64 && (c == 0 || c == 1 || c == -1) {
+                    out[out.len() - 2] = rhs_leaf
+                    out[out.len() - 1] = lhs
+                    changed = true
+                    continue
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 9. Self-cancelling pure duplicates (`local.get $a; local.get $a; op`)
+        // ------------------------------------------------------------------
+        if avail >= 2 && out[out.len() - 1] == out[out.len() - 2] {
+            let dup = out[out.len() - 1]
+            let is_dup_safe = (dup is Instr.LocalGet { .. }) || (dup is Instr.GlobalGet { .. })
+            if is_dup_safe {
+                match cur {
+                    Instr.I32Sub => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32Xor => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32And => { let _ = pop_p(mut out); return true }
+                    Instr.I32Or => { let _ = pop_p(mut out); return true }
+                    Instr.I32Eq => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I32Ne => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32LtS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32LtU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32GtS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32GtU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I32LeS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I32LeU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I32GeS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I32GeU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I64Sub => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I64Const { v: 0 }; return true }
+                    Instr.I64Xor => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I64Const { v: 0 }; return true }
+                    Instr.I64And => { let _ = pop_p(mut out); return true }
+                    Instr.I64Or => { let _ = pop_p(mut out); return true }
+                    Instr.I64Eq => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I64Ne => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I64LtS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I64LtU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I64GtS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I64GtU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 0 }; return true }
+                    Instr.I64LeS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I64LeU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I64GeS => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    Instr.I64GeU => { let _ = pop_p(mut out); out[out.len() - 1] = Instr.I32Const { v: 1 }; return true }
+                    _ => ()
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 10. Sound memory address constant folding
+        //     (ONLY constant base where u64(base) + u64(offset) <= u32::MAX,
+        //      OR provably non-wrapping `(x & mask) + k` where mask>=0, k>=0,
+        //      u64(mask)+u64(k)+u64(offset) <= u32::MAX!)
+        // ------------------------------------------------------------------
+        if avail >= 1 && out[out.len() - 1] is Instr.I32Const { v: base } {
+            if try_fold_load_const_addr(base, cur) is .Some(new_load) {
+                out[out.len() - 1] = Instr.I32Const { v: 0 }
+                out.push(new_load)
+                return true
+            }
+        }
+        if avail >= 2 && is_pure_leaf(out[out.len() - 1]) && out[out.len() - 2] is Instr.I32Const { v: base } {
+            if try_fold_store_const_addr(base, cur) is .Some(new_store) {
+                out[out.len() - 2] = Instr.I32Const { v: 0 }
+                out.push(new_store)
+                return true
+            }
+        }
+        // Provably non-wrapping `(x & mask) + k; load offset=o`
+        if avail >= 4
+            && out[out.len() - 1] == Instr.I32Add
+            && out[out.len() - 2] is Instr.I32Const { v: k }
+            && out[out.len() - 3] == Instr.I32And
+            && out[out.len() - 4] is Instr.I32Const { v: mask }
+            && mask >= 0 && k > 0
+        {
+            if try_fold_load_const_addr(k, cur) is .Some(new_load) {
+                // Verify mask + k + orig_offset <= u32::MAX (we already checked k + orig_offset <= u32::MAX;
+                // check mask + new_offset <= u32::MAX by reading new_offset? Simpler: mask + k <= 0x7FFF_FFFF and
+                // new_offset already incorporates k, so just require u64(mask) + u64(k) <= 0xFFFF_FFFF!)
+                // Wait: in Wasm, `(x & mask) + k` wraps mod 2^32 iff `(x & mask) + k >= 2^32`.
+                // Since `0 <= (x & mask) <= mask` and `mask <= 0x7FFF_FFFF` and `k <= 0x7FFF_FFFF`,
+                // `(x & mask) + k <= 0xFFFF_FFFE < 2^32` NEVER wraps mod 2^32!
+                // AND `try_fold_load_const_addr(k, cur)` ALREADY checked `k + orig_offset <= 0xFFFF_FFFF`!
+                // Therefore `((x & mask) + k) + orig_offset == (x & mask) + (k + orig_offset)` in 64-bit unsigned!
+                let _ = pop_p(mut out)
+                let _ = pop_p(mut out)
+                out.push(new_load)
+                return true
+            }
+        }
+
+        break
+    }
+
+    out.push(cur)
+    changed
+}
+
+priv fn is_bb_boundary(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } => true
+        Instr.Loop { .. } => true
+        Instr.If { .. } => true
+        Instr.Else => true
+        Instr.End => true
+        Instr.Br { .. } => true
+        Instr.BrIf { .. } => true
+        Instr.BrTable { .. } => true
+        Instr.Return => true
+        Instr.Unreachable => true
+        _ => false
+    }
+}
+
+priv fn peephole_func(mut func: FuncBody, size_mode: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n <= 1 {
+        return false
+    }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let bb_start: u64 = 0
+
+    for i in 0..n {
+        let op = code[i]
+        if op == Instr.Nop {
+            changed = true
+            continue
+        }
+        // Notice: `BrIf` and `If` consume condition from current BB BEFORE resetting bb_start!
+        if push_peephole(mut out, op, bb_start, size_mode) {
+            changed = true
+        }
+        if is_bb_boundary(op) {
+            bb_start = out.len()
+        }
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+pub fn run_precompute_and_peephole(mut m: Module, level: OptLevel) -> bool {
+    let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let any_changed = false
+    for f in mut m.funcs {
+        if peephole_func(mut f, size_mode) {
+            any_changed = true
+        }
+    }
+    any_changed
+}

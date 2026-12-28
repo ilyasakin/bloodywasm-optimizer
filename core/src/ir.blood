@@ -1,0 +1,1487 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Compact Flat-Arena WebAssembly IR (Pure Blood, Zero Recursion, Zero Unsafe)
+// Supports MVP + Sign-Ext + Bulk-Memory + Non-Trapping Float-to-Int +
+// Multi-Value + Reference-Types + Universal SIMD128 Pass-Through.
+// ============================================================================
+
+pub const NO_INDEX: u32 = 0xFFFF_FFFF
+pub const MAX_SPEC_PAGES: u32 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum ValType {
+    I32
+    I64
+    F32
+    F64
+    V128
+    FuncRef
+    ExternRef
+}
+
+@derive(Copy, Eq, Show)
+pub enum BlockType {
+    Empty
+    Value { vt: ValType }
+    TypeIdx { idx: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    min: u32
+    max: Option<u32>
+    shared: bool = false
+    memory64: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct TableType {
+    elem_type: ValType
+    limits: Limits
+}
+
+@derive(Copy, Eq, Show)
+pub struct GlobalType {
+    val_type: ValType
+    mutable: bool
+}
+
+pub struct FuncType {
+    params: Vec<ValType>
+    results: Vec<ValType>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportKind {
+    Func
+    Table
+    Memory
+    Global
+}
+
+@derive(Copy, Eq, Show)
+pub enum ImportDesc {
+    Func { type_idx: u32 }
+    Table { tt: TableType }
+    Memory { limits: Limits }
+    Global { gt: GlobalType }
+}
+
+pub struct ImportEntry {
+    module: str
+    name: str
+    desc: ImportDesc
+}
+
+pub struct ExportEntry {
+    name: str
+    kind: ExportKind
+    index: u32
+}
+
+pub struct GlobalDef {
+    val_type: ValType
+    mutable: bool
+    init: Vec<Instr>
+}
+
+@derive(Copy, Eq, Show)
+pub enum ElemMode {
+    Active
+    Passive
+    Declarative
+}
+
+pub struct ElemSegment {
+    mode: ElemMode
+    table_idx: u32
+    offset_expr: Vec<Instr>
+    elem_type: ValType
+    use_exprs: bool
+    func_idxs: Vec<u32>
+    init_exprs: Vec<Vec<Instr>>
+}
+
+pub struct DataSegment {
+    mem_idx: u32
+    offset_expr: Vec<Instr>
+    bytes: Vec<u8>
+    passive: bool
+}
+
+pub struct CustomSection {
+    name: str
+    data: Vec<u8>
+    after_section: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct V128Bits {
+    lo: u64
+    hi: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SimdMemArg {
+    align: u32
+    offset: u32
+    lane: u8
+}
+
+@derive(Copy, Eq, Show)
+pub enum Instr {
+    // Control (0x00..0x11)
+    Unreachable
+    Nop
+    Block { bt: BlockType }
+    Loop { bt: BlockType }
+    If { bt: BlockType }
+    Else
+    End
+    Br { depth: u32 }
+    BrIf { depth: u32 }
+    BrTable { table_idx: u32, default_depth: u32 }
+    Return
+    Call { func_idx: u32 }
+    CallIndirect { type_idx: u32, table_idx: u32 }
+
+    // Parametric (0x1A..0x1C)
+    Drop
+    Select
+    SelectTyped { idx: u32 }
+
+    // Variable (0x20..0x24)
+    LocalGet { idx: u32 }
+    LocalSet { idx: u32 }
+    LocalTee { idx: u32 }
+    GlobalGet { idx: u32 }
+    GlobalSet { idx: u32 }
+
+    // Table (0x25..0x26)
+    TableGet { table_idx: u32 }
+    TableSet { table_idx: u32 }
+
+    // Memory (0x28..0x40)
+    I32Load { align: u32, offset: u32 }
+    I64Load { align: u32, offset: u32 }
+    F32Load { align: u32, offset: u32 }
+    F64Load { align: u32, offset: u32 }
+    I32Load8S { align: u32, offset: u32 }
+    I32Load8U { align: u32, offset: u32 }
+    I32Load16S { align: u32, offset: u32 }
+    I32Load16U { align: u32, offset: u32 }
+    I64Load8S { align: u32, offset: u32 }
+    I64Load8U { align: u32, offset: u32 }
+    I64Load16S { align: u32, offset: u32 }
+    I64Load16U { align: u32, offset: u32 }
+    I64Load32S { align: u32, offset: u32 }
+    I64Load32U { align: u32, offset: u32 }
+    I32Store { align: u32, offset: u32 }
+    I64Store { align: u32, offset: u32 }
+    F32Store { align: u32, offset: u32 }
+    F64Store { align: u32, offset: u32 }
+    I32Store8 { align: u32, offset: u32 }
+    I32Store16 { align: u32, offset: u32 }
+    I64Store8 { align: u32, offset: u32 }
+    I64Store16 { align: u32, offset: u32 }
+    I64Store32 { align: u32, offset: u32 }
+    MemorySize { mem_idx: u32 }
+    MemoryGrow { mem_idx: u32 }
+
+    // Constants (0x41..0x44)
+    I32Const { v: i32 }
+    I64Const { v: i64 }
+    F32Const { bits: u32 }
+    F64Const { bits: u64 }
+
+    // Comparisons (0x45..0x66)
+    I32Eqz
+    I32Eq
+    I32Ne
+    I32LtS
+    I32LtU
+    I32GtS
+    I32GtU
+    I32LeS
+    I32LeU
+    I32GeS
+    I32GeU
+    I64Eqz
+    I64Eq
+    I64Ne
+    I64LtS
+    I64LtU
+    I64GtS
+    I64GtU
+    I64LeS
+    I64LeU
+    I64GeS
+    I64GeU
+    F32Eq
+    F32Ne
+    F32Lt
+    F32Gt
+    F32Le
+    F32Ge
+    F64Eq
+    F64Ne
+    F64Lt
+    F64Gt
+    F64Le
+    F64Ge
+
+    // i32 Numeric (0x67..0x78)
+    I32Clz
+    I32Ctz
+    I32Popcnt
+    I32Add
+    I32Sub
+    I32Mul
+    I32DivS
+    I32DivU
+    I32RemS
+    I32RemU
+    I32And
+    I32Or
+    I32Xor
+    I32Shl
+    I32ShrS
+    I32ShrU
+    I32Rotl
+    I32Rotr
+
+    // i64 Numeric (0x79..0x8A)
+    I64Clz
+    I64Ctz
+    I64Popcnt
+    I64Add
+    I64Sub
+    I64Mul
+    I64DivS
+    I64DivU
+    I64RemS
+    I64RemU
+    I64And
+    I64Or
+    I64Xor
+    I64Shl
+    I64ShrS
+    I64ShrU
+    I64Rotl
+    I64Rotr
+
+    // f32 Numeric (0x8B..0x98)
+    F32Abs
+    F32Neg
+    F32Ceil
+    F32Floor
+    F32Trunc
+    F32Nearest
+    F32Sqrt
+    F32Add
+    F32Sub
+    F32Mul
+    F32Div
+    F32Min
+    F32Max
+    F32Copysign
+
+    // f64 Numeric (0x99..0xA6)
+    F64Abs
+    F64Neg
+    F64Ceil
+    F64Floor
+    F64Trunc
+    F64Nearest
+    F64Sqrt
+    F64Add
+    F64Sub
+    F64Mul
+    F64Div
+    F64Min
+    F64Max
+    F64Copysign
+
+    // Conversions (0xA7..0xBF)
+    I32WrapI64
+    I32TruncF32S
+    I32TruncF32U
+    I32TruncF64S
+    I32TruncF64U
+    I64ExtendI32S
+    I64ExtendI32U
+    I64TruncF32S
+    I64TruncF32U
+    I64TruncF64S
+    I64TruncF64U
+    F32ConvertI32S
+    F32ConvertI32U
+    F32ConvertI64S
+    F32ConvertI64U
+    F32DemoteF64
+    F64ConvertI32S
+    F64ConvertI32U
+    F64ConvertI64S
+    F64ConvertI64U
+    F64PromoteF32
+    I32ReinterpretF32
+    I64ReinterpretF64
+    F32ReinterpretI32
+    F64ReinterpretI64
+
+    // Sign-extension (0xC0..0xC4)
+    I32Extend8S
+    I32Extend16S
+    I64Extend8S
+    I64Extend16S
+    I64Extend32S
+
+    // Reference types (0xD0..0xD2)
+    RefNull { rt: ValType }
+    RefIsNull
+    RefFunc { func_idx: u32 }
+
+    // 0xFC prefixed: saturating truncs + bulk memory + table ops
+    I32TruncSatF32S
+    I32TruncSatF32U
+    I32TruncSatF64S
+    I32TruncSatF64U
+    I64TruncSatF32S
+    I64TruncSatF32U
+    I64TruncSatF64S
+    I64TruncSatF64U
+    MemoryInit { data_idx: u32, mem_idx: u32 }
+    DataDrop { data_idx: u32 }
+    MemoryCopy { dst_mem: u32, src_mem: u32 }
+    MemoryFill { mem_idx: u32 }
+    TableInit { elem_idx: u32, table_idx: u32 }
+    ElemDrop { elem_idx: u32 }
+    TableCopy { dst_table: u32, src_table: u32 }
+    TableGrow { table_idx: u32 }
+    TableSize { table_idx: u32 }
+    TableFill { table_idx: u32 }
+
+    // 0xFD prefixed: Universal SIMD128 pass-through
+    SimdOp { sub: u32 }
+    SimdConst { sub: u32, idx: u32 }
+    SimdLane { sub: u32, lane: u8 }
+    SimdMem { sub: u32, aux_idx: u32 }
+    SimdMemLane { sub: u32, aux_idx: u32 }
+}
+
+pub struct FuncBody {
+    type_idx: u32
+    locals: Vec<ValType>
+    code: Vec<Instr>
+    br_tables: Vec<Vec<u32>>
+    v128_consts: Vec<V128Bits>
+    simd_mem: Vec<SimdMemArg>
+    select_types: Vec<Vec<ValType>>
+}
+
+pub struct Module {
+    types: Vec<FuncType>
+    imports: Vec<ImportEntry>
+    funcs: Vec<FuncBody>
+    tables: Vec<TableType>
+    memories: Vec<Limits>
+    globals: Vec<GlobalDef>
+    exports: Vec<ExportEntry>
+    start: Option<u32>
+    elems: Vec<ElemSegment>
+    data: Vec<DataSegment>
+    has_data_count: bool
+    custom_sections: Vec<CustomSection>
+}
+
+pub struct DecodeError {
+    message: str
+}
+
+// ============================================================================
+// Iterative Block Structure Map (Zero Recursion, O(N) Time)
+// ============================================================================
+
+pub struct BlockMap {
+    match_end: Vec<u32>
+    match_else: Vec<u32>
+    match_open: Vec<u32>
+}
+
+@derive(Copy)
+priv struct OpenFrame {
+    pc: u32
+    else_pc: u32
+    is_if: bool
+}
+
+pub fn compute_block_map(code: Vec<Instr>) -> BlockMap {
+    let n = code.len()
+    let match_end: Vec<u32> = Vec.with_capacity<u32>(n)
+    let match_else: Vec<u32> = Vec.with_capacity<u32>(n)
+    let match_open: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        match_end.push(NO_INDEX)
+        match_else.push(NO_INDEX)
+        match_open.push(NO_INDEX)
+    }
+
+    let stack: Vec<OpenFrame> = []
+    for i in 0..n {
+        let op = code[i]
+        let pc = i.to_u32()
+        match op {
+            Instr.Block { .. } => {
+                stack.push(OpenFrame { pc, else_pc: NO_INDEX, is_if: false })
+            }
+            Instr.Loop { .. } => {
+                stack.push(OpenFrame { pc, else_pc: NO_INDEX, is_if: false })
+            }
+            Instr.If { .. } => {
+                stack.push(OpenFrame { pc, else_pc: NO_INDEX, is_if: true })
+            }
+            Instr.Else => {
+                if !stack.is_empty() {
+                    let top_idx = stack.len() - 1
+                    let top = stack[top_idx]
+                    if top.is_if && top.else_pc == NO_INDEX {
+                        match_else[top.pc.to_u64()] = pc
+                        match_open[i] = top.pc
+                        stack[top_idx] = OpenFrame { pc: top.pc, else_pc: pc, is_if: true }
+                    }
+                }
+            }
+            Instr.End => {
+                if !stack.is_empty() {
+                    let top = stack.pop() catch { NotFound {} => OpenFrame { pc: NO_INDEX, else_pc: NO_INDEX, is_if: false } }
+                    if top.pc != NO_INDEX {
+                        match_end[top.pc.to_u64()] = pc
+                        match_open[i] = top.pc
+                        if top.else_pc != NO_INDEX {
+                            match_end[top.else_pc.to_u64()] = pc
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    BlockMap { match_end, match_else, match_open }
+}
+
+// ============================================================================
+// Module Query Helpers
+// ============================================================================
+
+pub fn Module.num_imported_funcs(m: Module) -> u32 {
+    let n: u32 = 0
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Func { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Module.num_imported_tables(m: Module) -> u32 {
+    let n: u32 = 0
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Table { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Module.num_imported_memories(m: Module) -> u32 {
+    let n: u32 = 0
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Memory { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Module.num_imported_globals(m: Module) -> u32 {
+    let n: u32 = 0
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Global { .. } {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn Module.total_funcs(m: Module) -> u32 {
+    m.num_imported_funcs() + m.funcs.len().to_u32()
+}
+
+pub fn Module.total_globals(m: Module) -> u32 {
+    m.num_imported_globals() + m.globals.len().to_u32()
+}
+
+pub fn Module.func_type_idx(m: Module, func_idx: u32) -> Option<u32> {
+    let imp_idx: u32 = 0
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Func { type_idx } {
+            if imp_idx == func_idx {
+                return .Some(type_idx)
+            }
+            imp_idx += 1
+        }
+    }
+    let def_idx = func_idx - imp_idx
+    if def_idx.to_u64() < m.funcs.len() {
+        .Some(m.funcs[def_idx.to_u64()].type_idx)
+    } else {
+        .None
+    }
+}
+
+pub fn Module.func_type(m: Module, func_idx: u32) -> Option<FuncType> {
+    if m.func_type_idx(func_idx) is .Some(tidx) {
+        if tidx.to_u64() < m.types.len() {
+            let ft = m.types[tidx.to_u64()]
+            return .Some(FuncType {
+                params: ft.params.clone()
+                results: ft.results.clone()
+            })
+        }
+    }
+    .None
+}
+
+pub fn Module.global_type(m: Module, global_idx: u32) -> Option<GlobalType> {
+    let imp_idx: u32 = 0
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Global { gt } {
+            if imp_idx == global_idx {
+                return .Some(gt)
+            }
+            imp_idx += 1
+        }
+    }
+    let def_idx = global_idx - imp_idx
+    if def_idx.to_u64() < m.globals.len() {
+        let g = m.globals[def_idx.to_u64()]
+        .Some(GlobalType { val_type: g.val_type, mutable: g.mutable })
+    } else {
+        .None
+    }
+}
+
+pub fn Module.block_arity(m: Module, bt: BlockType) -> (u32, u32) {
+    match bt {
+        BlockType.Empty => (0u32, 0u32)
+        BlockType.Value { .. } => (0u32, 1u32)
+        BlockType.TypeIdx { idx } => {
+            if idx.to_u64() < m.types.len() {
+                let ft = m.types[idx.to_u64()]
+                (ft.params.len().to_u32(), ft.results.len().to_u32())
+            } else {
+                (0u32, 0u32)
+            }
+        }
+    }
+}
+
+pub fn Module.func_param_count(m: Module, func_body_idx: u64) -> u32 {
+    if func_body_idx >= m.funcs.len() {
+        return 0
+    }
+    let tidx = m.funcs[func_body_idx].type_idx.to_u64()
+    if tidx < m.types.len() {
+        m.types[tidx].params.len().to_u32()
+    } else {
+        0
+    }
+}
+
+pub fn Module.local_type(m: Module, func_body_idx: u64, local_idx: u32) -> Option<ValType> {
+    if func_body_idx >= m.funcs.len() {
+        return .None
+    }
+    let f = m.funcs[func_body_idx]
+    let tidx = f.type_idx.to_u64()
+    if tidx >= m.types.len() {
+        return .None
+    }
+    let params = m.types[tidx].params
+    let n_params = params.len().to_u32()
+    if local_idx < n_params {
+        return .Some(params[local_idx.to_u64()])
+    }
+    let loc_i = (local_idx - n_params).to_u64()
+    if loc_i < f.locals.len() {
+        .Some(f.locals[loc_i])
+    } else {
+        .None
+    }
+}
+
+pub fn Module.is_func_exported(m: Module, func_idx: u32) -> bool {
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Func && e.index == func_idx {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Module.is_global_exported(m: Module, global_idx: u32) -> bool {
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Global && e.index == global_idx {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Module.is_memory_imported(m: Module, mem_idx: u32) -> bool {
+    mem_idx < m.num_imported_memories()
+}
+
+pub fn func_type_eq(a: FuncType, b: FuncType) -> bool {
+    if a.params.len() != b.params.len() || a.results.len() != b.results.len() {
+        return false
+    }
+    for i in 0..a.params.len() {
+        if a.params[i] != b.params[i] {
+            return false
+        }
+    }
+    for i in 0..a.results.len() {
+        if a.results[i] != b.results[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn val_type_byte(vt: ValType) -> u8 {
+    match vt {
+        ValType.I32 => 0x7F
+        ValType.I64 => 0x7E
+        ValType.F32 => 0x7D
+        ValType.F64 => 0x7C
+        ValType.V128 => 0x7B
+        ValType.FuncRef => 0x70
+        ValType.ExternRef => 0x6F
+    }
+}
+
+pub fn val_type_name(vt: ValType) -> str {
+    match vt {
+        ValType.I32 => "i32"
+        ValType.I64 => "i64"
+        ValType.F32 => "f32"
+        ValType.F64 => "f64"
+        ValType.V128 => "v128"
+        ValType.FuncRef => "funcref"
+        ValType.ExternRef => "externref"
+    }
+}
+
+// ============================================================================
+// LEB128 Exact Encoded Size Helpers
+// ============================================================================
+
+pub fn leb_u32_size(v: u32) -> u32 {
+    if v < 128 { return 1 }
+    if v < 16384 { return 2 }
+    if v < 2097152 { return 3 }
+    if v < 268435456 { return 4 }
+    5
+}
+
+pub fn leb_i32_size(v: i32) -> u32 {
+    let val = v.to_i64()
+    if val >= -64 && val < 64 { return 1 }
+    if val >= -8192 && val < 8192 { return 2 }
+    if val >= -1048576 && val < 1048576 { return 3 }
+    if val >= -134217728 && val < 134217728 { return 4 }
+    5
+}
+
+pub fn leb_s33_size(idx: u32) -> u32 {
+    let val = idx.to_i64()
+    if val < 64 { return 1 }
+    if val < 8192 { return 2 }
+    if val < 1048576 { return 3 }
+    if val < 134217728 { return 4 }
+    5
+}
+
+pub fn leb_i64_size(v: i64) -> u32 {
+    let rem = v
+    let n: u32 = 0
+    loop {
+        let byte = rem & 0x7F
+        rem = rem >> 7
+        n += 1
+        let sign_bit = (byte & 0x40) != 0
+        if (rem == 0 && !sign_bit) || (rem == -1 && sign_bit) {
+            break n
+        }
+    }
+}
+
+// ============================================================================
+// Instruction Classification & Stack Effect Helpers
+// ============================================================================
+
+pub fn instr_is_const(op: Instr) -> bool {
+    match op {
+        Instr.I32Const { .. } => true
+        Instr.I64Const { .. } => true
+        Instr.F32Const { .. } => true
+        Instr.F64Const { .. } => true
+        Instr.RefNull { .. } => true
+        Instr.RefFunc { .. } => true
+        Instr.SimdConst { sub, .. } => sub == 12
+        _ => false
+    }
+}
+
+pub fn instr_is_terminator(op: Instr) -> bool {
+    match op {
+        Instr.Unreachable => true
+        Instr.Br { .. } => true
+        Instr.BrTable { .. } => true
+        Instr.Return => true
+        _ => false
+    }
+}
+
+pub fn instr_reads_memory(op: Instr) -> bool {
+    match op {
+        Instr.I32Load { .. } => true
+        Instr.I64Load { .. } => true
+        Instr.F32Load { .. } => true
+        Instr.F64Load { .. } => true
+        Instr.I32Load8S { .. } => true
+        Instr.I32Load8U { .. } => true
+        Instr.I32Load16S { .. } => true
+        Instr.I32Load16U { .. } => true
+        Instr.I64Load8S { .. } => true
+        Instr.I64Load8U { .. } => true
+        Instr.I64Load16S { .. } => true
+        Instr.I64Load16U { .. } => true
+        Instr.I64Load32S { .. } => true
+        Instr.I64Load32U { .. } => true
+        Instr.MemorySize { .. } => true
+        Instr.MemoryCopy { .. } => true
+        Instr.SimdMem { sub, .. } => sub != 11
+        Instr.SimdMemLane { sub, .. } => sub >= 84 && sub <= 87
+        _ => false
+    }
+}
+
+pub fn instr_writes_memory(op: Instr) -> bool {
+    match op {
+        Instr.I32Store { .. } => true
+        Instr.I64Store { .. } => true
+        Instr.F32Store { .. } => true
+        Instr.F64Store { .. } => true
+        Instr.I32Store8 { .. } => true
+        Instr.I32Store16 { .. } => true
+        Instr.I64Store8 { .. } => true
+        Instr.I64Store16 { .. } => true
+        Instr.I64Store32 { .. } => true
+        Instr.MemoryGrow { .. } => true
+        Instr.MemoryInit { .. } => true
+        Instr.MemoryCopy { .. } => true
+        Instr.MemoryFill { .. } => true
+        Instr.SimdMem { sub, .. } => sub == 11
+        Instr.SimdMemLane { sub, .. } => sub >= 88 && sub <= 91
+        _ => false
+    }
+}
+
+pub fn instr_can_trap(op: Instr) -> bool {
+    match op {
+        Instr.Unreachable => true
+        Instr.Call { .. } => true
+        Instr.CallIndirect { .. } => true
+        Instr.TableGet { .. } => true
+        Instr.TableSet { .. } => true
+        Instr.I32Load { .. } => true
+        Instr.I64Load { .. } => true
+        Instr.F32Load { .. } => true
+        Instr.F64Load { .. } => true
+        Instr.I32Load8S { .. } => true
+        Instr.I32Load8U { .. } => true
+        Instr.I32Load16S { .. } => true
+        Instr.I32Load16U { .. } => true
+        Instr.I64Load8S { .. } => true
+        Instr.I64Load8U { .. } => true
+        Instr.I64Load16S { .. } => true
+        Instr.I64Load16U { .. } => true
+        Instr.I64Load32S { .. } => true
+        Instr.I64Load32U { .. } => true
+        Instr.I32Store { .. } => true
+        Instr.I64Store { .. } => true
+        Instr.F32Store { .. } => true
+        Instr.F64Store { .. } => true
+        Instr.I32Store8 { .. } => true
+        Instr.I32Store16 { .. } => true
+        Instr.I64Store8 { .. } => true
+        Instr.I64Store16 { .. } => true
+        Instr.I64Store32 { .. } => true
+        Instr.I32DivS => true
+        Instr.I32DivU => true
+        Instr.I32RemS => true
+        Instr.I32RemU => true
+        Instr.I64DivS => true
+        Instr.I64DivU => true
+        Instr.I64RemS => true
+        Instr.I64RemU => true
+        Instr.I32TruncF32S => true
+        Instr.I32TruncF32U => true
+        Instr.I32TruncF64S => true
+        Instr.I32TruncF64U => true
+        Instr.I64TruncF32S => true
+        Instr.I64TruncF32U => true
+        Instr.I64TruncF64S => true
+        Instr.I64TruncF64U => true
+        Instr.MemoryInit { .. } => true
+        Instr.MemoryCopy { .. } => true
+        Instr.MemoryFill { .. } => true
+        Instr.TableInit { .. } => true
+        Instr.TableCopy { .. } => true
+        Instr.TableFill { .. } => true
+        Instr.SimdMem { .. } => true
+        Instr.SimdMemLane { .. } => true
+        _ => false
+    }
+}
+
+// Pure = no control transfer, no state mutation, cannot trap.
+// Note: LocalGet / GlobalGet / MemorySize / TableSize are pure (read-only, non-trapping),
+// so dropping their result is always 100% sound!
+pub fn instr_is_pure(op: Instr) -> bool {
+    if instr_can_trap(op) {
+        return false
+    }
+    match op {
+        Instr.Block { .. } => false
+        Instr.Loop { .. } => false
+        Instr.If { .. } => false
+        Instr.Else => false
+        Instr.End => false
+        Instr.Br { .. } => false
+        Instr.BrIf { .. } => false
+        Instr.BrTable { .. } => false
+        Instr.Return => false
+        Instr.Drop => false
+        Instr.LocalSet { .. } => false
+        Instr.LocalTee { .. } => false
+        Instr.GlobalSet { .. } => false
+        Instr.MemoryGrow { .. } => false
+        Instr.DataDrop { .. } => false
+        Instr.ElemDrop { .. } => false
+        Instr.TableGrow { .. } => false
+        _ => true
+    }
+}
+
+// Returns Some((pops, pushes)) for straightforward non-control instructions.
+// Returns None for control instructions (Block/Loop/If/Else/End/Br/BrIf/BrTable/Return/Unreachable)
+// and SIMD ops whose arity varies by sub-opcode.
+pub fn instr_stack_delta(op: Instr, m: Module) -> Option<(u32, u32)> {
+    match op {
+        Instr.Nop => .Some((0u32, 0u32))
+        Instr.Drop => .Some((1u32, 0u32))
+        Instr.Select => .Some((3u32, 1u32))
+        Instr.SelectTyped { .. } => .Some((3u32, 1u32))
+        Instr.LocalGet { .. } => .Some((0u32, 1u32))
+        Instr.LocalSet { .. } => .Some((1u32, 0u32))
+        Instr.LocalTee { .. } => .Some((1u32, 1u32))
+        Instr.GlobalGet { .. } => .Some((0u32, 1u32))
+        Instr.GlobalSet { .. } => .Some((1u32, 0u32))
+        Instr.TableGet { .. } => .Some((1u32, 1u32))
+        Instr.TableSet { .. } => .Some((2u32, 0u32))
+        Instr.I32Load { .. } => .Some((1u32, 1u32))
+        Instr.I64Load { .. } => .Some((1u32, 1u32))
+        Instr.F32Load { .. } => .Some((1u32, 1u32))
+        Instr.F64Load { .. } => .Some((1u32, 1u32))
+        Instr.I32Load8S { .. } => .Some((1u32, 1u32))
+        Instr.I32Load8U { .. } => .Some((1u32, 1u32))
+        Instr.I32Load16S { .. } => .Some((1u32, 1u32))
+        Instr.I32Load16U { .. } => .Some((1u32, 1u32))
+        Instr.I64Load8S { .. } => .Some((1u32, 1u32))
+        Instr.I64Load8U { .. } => .Some((1u32, 1u32))
+        Instr.I64Load16S { .. } => .Some((1u32, 1u32))
+        Instr.I64Load16U { .. } => .Some((1u32, 1u32))
+        Instr.I64Load32S { .. } => .Some((1u32, 1u32))
+        Instr.I64Load32U { .. } => .Some((1u32, 1u32))
+        Instr.I32Store { .. } => .Some((2u32, 0u32))
+        Instr.I64Store { .. } => .Some((2u32, 0u32))
+        Instr.F32Store { .. } => .Some((2u32, 0u32))
+        Instr.F64Store { .. } => .Some((2u32, 0u32))
+        Instr.I32Store8 { .. } => .Some((2u32, 0u32))
+        Instr.I32Store16 { .. } => .Some((2u32, 0u32))
+        Instr.I64Store8 { .. } => .Some((2u32, 0u32))
+        Instr.I64Store16 { .. } => .Some((2u32, 0u32))
+        Instr.I64Store32 { .. } => .Some((2u32, 0u32))
+        Instr.MemorySize { .. } => .Some((0u32, 1u32))
+        Instr.MemoryGrow { .. } => .Some((1u32, 1u32))
+        Instr.I32Const { .. } => .Some((0u32, 1u32))
+        Instr.I64Const { .. } => .Some((0u32, 1u32))
+        Instr.F32Const { .. } => .Some((0u32, 1u32))
+        Instr.F64Const { .. } => .Some((0u32, 1u32))
+        Instr.RefNull { .. } => .Some((0u32, 1u32))
+        Instr.RefIsNull => .Some((1u32, 1u32))
+        Instr.RefFunc { .. } => .Some((0u32, 1u32))
+        Instr.Call { func_idx } => {
+            if m.func_type(func_idx) is .Some(ft) {
+                .Some((ft.params.len().to_u32(), ft.results.len().to_u32()))
+            } else {
+                .None
+            }
+        }
+        Instr.CallIndirect { type_idx, .. } => {
+            if type_idx.to_u64() < m.types.len() {
+                let ft = m.types[type_idx.to_u64()]
+                .Some((ft.params.len().to_u32() + 1, ft.results.len().to_u32()))
+            } else {
+                .None
+            }
+        }
+        Instr.MemoryInit { .. } => .Some((3u32, 0u32))
+        Instr.DataDrop { .. } => .Some((0u32, 0u32))
+        Instr.MemoryCopy { .. } => .Some((3u32, 0u32))
+        Instr.MemoryFill { .. } => .Some((3u32, 0u32))
+        Instr.TableInit { .. } => .Some((3u32, 0u32))
+        Instr.ElemDrop { .. } => .Some((0u32, 0u32))
+        Instr.TableCopy { .. } => .Some((3u32, 0u32))
+        Instr.TableGrow { .. } => .Some((2u32, 1u32))
+        Instr.TableSize { .. } => .Some((0u32, 1u32))
+        Instr.TableFill { .. } => .Some((3u32, 0u32))
+        // Unary ops (1 -> 1)
+        Instr.I32Eqz => .Some((1u32, 1u32))
+        Instr.I64Eqz => .Some((1u32, 1u32))
+        Instr.I32Clz => .Some((1u32, 1u32))
+        Instr.I32Ctz => .Some((1u32, 1u32))
+        Instr.I32Popcnt => .Some((1u32, 1u32))
+        Instr.I64Clz => .Some((1u32, 1u32))
+        Instr.I64Ctz => .Some((1u32, 1u32))
+        Instr.I64Popcnt => .Some((1u32, 1u32))
+        Instr.F32Abs => .Some((1u32, 1u32))
+        Instr.F32Neg => .Some((1u32, 1u32))
+        Instr.F32Ceil => .Some((1u32, 1u32))
+        Instr.F32Floor => .Some((1u32, 1u32))
+        Instr.F32Trunc => .Some((1u32, 1u32))
+        Instr.F32Nearest => .Some((1u32, 1u32))
+        Instr.F32Sqrt => .Some((1u32, 1u32))
+        Instr.F64Abs => .Some((1u32, 1u32))
+        Instr.F64Neg => .Some((1u32, 1u32))
+        Instr.F64Ceil => .Some((1u32, 1u32))
+        Instr.F64Floor => .Some((1u32, 1u32))
+        Instr.F64Trunc => .Some((1u32, 1u32))
+        Instr.F64Nearest => .Some((1u32, 1u32))
+        Instr.F64Sqrt => .Some((1u32, 1u32))
+        Instr.I32WrapI64 => .Some((1u32, 1u32))
+        Instr.I32TruncF32S => .Some((1u32, 1u32))
+        Instr.I32TruncF32U => .Some((1u32, 1u32))
+        Instr.I32TruncF64S => .Some((1u32, 1u32))
+        Instr.I32TruncF64U => .Some((1u32, 1u32))
+        Instr.I64ExtendI32S => .Some((1u32, 1u32))
+        Instr.I64ExtendI32U => .Some((1u32, 1u32))
+        Instr.I64TruncF32S => .Some((1u32, 1u32))
+        Instr.I64TruncF32U => .Some((1u32, 1u32))
+        Instr.I64TruncF64S => .Some((1u32, 1u32))
+        Instr.I64TruncF64U => .Some((1u32, 1u32))
+        Instr.F32ConvertI32S => .Some((1u32, 1u32))
+        Instr.F32ConvertI32U => .Some((1u32, 1u32))
+        Instr.F32ConvertI64S => .Some((1u32, 1u32))
+        Instr.F32ConvertI64U => .Some((1u32, 1u32))
+        Instr.F32DemoteF64 => .Some((1u32, 1u32))
+        Instr.F64ConvertI32S => .Some((1u32, 1u32))
+        Instr.F64ConvertI32U => .Some((1u32, 1u32))
+        Instr.F64ConvertI64S => .Some((1u32, 1u32))
+        Instr.F64ConvertI64U => .Some((1u32, 1u32))
+        Instr.F64PromoteF32 => .Some((1u32, 1u32))
+        Instr.I32ReinterpretF32 => .Some((1u32, 1u32))
+        Instr.I64ReinterpretF64 => .Some((1u32, 1u32))
+        Instr.F32ReinterpretI32 => .Some((1u32, 1u32))
+        Instr.F64ReinterpretI64 => .Some((1u32, 1u32))
+        Instr.I32Extend8S => .Some((1u32, 1u32))
+        Instr.I32Extend16S => .Some((1u32, 1u32))
+        Instr.I64Extend8S => .Some((1u32, 1u32))
+        Instr.I64Extend16S => .Some((1u32, 1u32))
+        Instr.I64Extend32S => .Some((1u32, 1u32))
+        Instr.I32TruncSatF32S => .Some((1u32, 1u32))
+        Instr.I32TruncSatF32U => .Some((1u32, 1u32))
+        Instr.I32TruncSatF64S => .Some((1u32, 1u32))
+        Instr.I32TruncSatF64U => .Some((1u32, 1u32))
+        Instr.I64TruncSatF32S => .Some((1u32, 1u32))
+        Instr.I64TruncSatF32U => .Some((1u32, 1u32))
+        Instr.I64TruncSatF64S => .Some((1u32, 1u32))
+        Instr.I64TruncSatF64U => .Some((1u32, 1u32))
+        // Binary ops (2 -> 1)
+        Instr.I32Eq => .Some((2u32, 1u32))
+        Instr.I32Ne => .Some((2u32, 1u32))
+        Instr.I32LtS => .Some((2u32, 1u32))
+        Instr.I32LtU => .Some((2u32, 1u32))
+        Instr.I32GtS => .Some((2u32, 1u32))
+        Instr.I32GtU => .Some((2u32, 1u32))
+        Instr.I32LeS => .Some((2u32, 1u32))
+        Instr.I32LeU => .Some((2u32, 1u32))
+        Instr.I32GeS => .Some((2u32, 1u32))
+        Instr.I32GeU => .Some((2u32, 1u32))
+        Instr.I64Eq => .Some((2u32, 1u32))
+        Instr.I64Ne => .Some((2u32, 1u32))
+        Instr.I64LtS => .Some((2u32, 1u32))
+        Instr.I64LtU => .Some((2u32, 1u32))
+        Instr.I64GtS => .Some((2u32, 1u32))
+        Instr.I64GtU => .Some((2u32, 1u32))
+        Instr.I64LeS => .Some((2u32, 1u32))
+        Instr.I64LeU => .Some((2u32, 1u32))
+        Instr.I64GeS => .Some((2u32, 1u32))
+        Instr.I64GeU => .Some((2u32, 1u32))
+        Instr.F32Eq => .Some((2u32, 1u32))
+        Instr.F32Ne => .Some((2u32, 1u32))
+        Instr.F32Lt => .Some((2u32, 1u32))
+        Instr.F32Gt => .Some((2u32, 1u32))
+        Instr.F32Le => .Some((2u32, 1u32))
+        Instr.F32Ge => .Some((2u32, 1u32))
+        Instr.F64Eq => .Some((2u32, 1u32))
+        Instr.F64Ne => .Some((2u32, 1u32))
+        Instr.F64Lt => .Some((2u32, 1u32))
+        Instr.F64Gt => .Some((2u32, 1u32))
+        Instr.F64Le => .Some((2u32, 1u32))
+        Instr.F64Ge => .Some((2u32, 1u32))
+        Instr.I32Add => .Some((2u32, 1u32))
+        Instr.I32Sub => .Some((2u32, 1u32))
+        Instr.I32Mul => .Some((2u32, 1u32))
+        Instr.I32DivS => .Some((2u32, 1u32))
+        Instr.I32DivU => .Some((2u32, 1u32))
+        Instr.I32RemS => .Some((2u32, 1u32))
+        Instr.I32RemU => .Some((2u32, 1u32))
+        Instr.I32And => .Some((2u32, 1u32))
+        Instr.I32Or => .Some((2u32, 1u32))
+        Instr.I32Xor => .Some((2u32, 1u32))
+        Instr.I32Shl => .Some((2u32, 1u32))
+        Instr.I32ShrS => .Some((2u32, 1u32))
+        Instr.I32ShrU => .Some((2u32, 1u32))
+        Instr.I32Rotl => .Some((2u32, 1u32))
+        Instr.I32Rotr => .Some((2u32, 1u32))
+        Instr.I64Add => .Some((2u32, 1u32))
+        Instr.I64Sub => .Some((2u32, 1u32))
+        Instr.I64Mul => .Some((2u32, 1u32))
+        Instr.I64DivS => .Some((2u32, 1u32))
+        Instr.I64DivU => .Some((2u32, 1u32))
+        Instr.I64RemS => .Some((2u32, 1u32))
+        Instr.I64RemU => .Some((2u32, 1u32))
+        Instr.I64And => .Some((2u32, 1u32))
+        Instr.I64Or => .Some((2u32, 1u32))
+        Instr.I64Xor => .Some((2u32, 1u32))
+        Instr.I64Shl => .Some((2u32, 1u32))
+        Instr.I64ShrS => .Some((2u32, 1u32))
+        Instr.I64ShrU => .Some((2u32, 1u32))
+        Instr.I64Rotl => .Some((2u32, 1u32))
+        Instr.I64Rotr => .Some((2u32, 1u32))
+        Instr.F32Add => .Some((2u32, 1u32))
+        Instr.F32Sub => .Some((2u32, 1u32))
+        Instr.F32Mul => .Some((2u32, 1u32))
+        Instr.F32Div => .Some((2u32, 1u32))
+        Instr.F32Min => .Some((2u32, 1u32))
+        Instr.F32Max => .Some((2u32, 1u32))
+        Instr.F32Copysign => .Some((2u32, 1u32))
+        Instr.F64Add => .Some((2u32, 1u32))
+        Instr.F64Sub => .Some((2u32, 1u32))
+        Instr.F64Mul => .Some((2u32, 1u32))
+        Instr.F64Div => .Some((2u32, 1u32))
+        Instr.F64Min => .Some((2u32, 1u32))
+        Instr.F64Max => .Some((2u32, 1u32))
+        Instr.F64Copysign => .Some((2u32, 1u32))
+        _ => .None
+    }
+}
+
+// ============================================================================
+// Index Remapping Helpers (Deterministic, Linear, In-Place)
+// ============================================================================
+
+priv fn remap_instrs_func(mut code: Vec<Instr>, func_map: Vec<u32>) {
+    let map_len = func_map.len()
+    for i in 0..code.len() {
+        match code[i] {
+            Instr.Call { func_idx } => {
+                if func_idx.to_u64() < map_len {
+                    let nf = func_map[func_idx.to_u64()]
+                    if nf != NO_INDEX {
+                        code[i] = Instr.Call { func_idx: nf }
+                    }
+                }
+            }
+            Instr.RefFunc { func_idx } => {
+                if func_idx.to_u64() < map_len {
+                    let nf = func_map[func_idx.to_u64()]
+                    if nf != NO_INDEX {
+                        code[i] = Instr.RefFunc { func_idx: nf }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn remap_func_indices(mut m: Module, func_map: Vec<u32>) {
+    let map_len = func_map.len()
+    for f in mut m.funcs {
+        remap_instrs_func(mut f.code, func_map)
+    }
+    for g in mut m.globals {
+        remap_instrs_func(mut g.init, func_map)
+    }
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Func && e.index.to_u64() < map_len {
+            let nf = func_map[e.index.to_u64()]
+            if nf != NO_INDEX {
+                m.exports[i].index = nf
+            }
+        }
+    }
+    if m.start is .Some(s) {
+        if s.to_u64() < map_len {
+            let ns = func_map[s.to_u64()]
+            if ns != NO_INDEX {
+                m.start = .Some(ns)
+            }
+        }
+    }
+    for el in mut m.elems {
+        remap_instrs_func(mut el.offset_expr, func_map)
+        for j in 0..el.func_idxs.len() {
+            let old = el.func_idxs[j]
+            if old.to_u64() < map_len {
+                let nf = func_map[old.to_u64()]
+                if nf != NO_INDEX {
+                    el.func_idxs[j] = nf
+                }
+            }
+        }
+        for expr in mut el.init_exprs {
+            remap_instrs_func(mut expr, func_map)
+        }
+    }
+    for d in mut m.data {
+        remap_instrs_func(mut d.offset_expr, func_map)
+    }
+}
+
+priv fn remap_blocktype(bt: BlockType, type_map: Vec<u32>) -> BlockType {
+    if bt is BlockType.TypeIdx { idx } {
+        if idx.to_u64() < type_map.len() {
+            let nt = type_map[idx.to_u64()]
+            if nt != NO_INDEX {
+                return BlockType.TypeIdx { idx: nt }
+            }
+        }
+    }
+    bt
+}
+
+pub fn remap_type_indices(mut m: Module, type_map: Vec<u32>) {
+    let map_len = type_map.len()
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Func { type_idx } {
+            if type_idx.to_u64() < map_len {
+                let nt = type_map[type_idx.to_u64()]
+                if nt != NO_INDEX {
+                    m.imports[i].desc = ImportDesc.Func { type_idx: nt }
+                }
+            }
+        }
+    }
+    for i in 0..m.funcs.len() {
+        let old_t = m.funcs[i].type_idx
+        if old_t.to_u64() < map_len {
+            let nt = type_map[old_t.to_u64()]
+            if nt != NO_INDEX {
+                m.funcs[i].type_idx = nt
+            }
+        }
+        for j in 0..m.funcs[i].code.len() {
+            match m.funcs[i].code[j] {
+                Instr.Block { bt } => {
+                    m.funcs[i].code[j] = Instr.Block { bt: remap_blocktype(bt, type_map) }
+                }
+                Instr.Loop { bt } => {
+                    m.funcs[i].code[j] = Instr.Loop { bt: remap_blocktype(bt, type_map) }
+                }
+                Instr.If { bt } => {
+                    m.funcs[i].code[j] = Instr.If { bt: remap_blocktype(bt, type_map) }
+                }
+                Instr.CallIndirect { type_idx, table_idx } => {
+                    if type_idx.to_u64() < map_len {
+                        let nt = type_map[type_idx.to_u64()]
+                        if nt != NO_INDEX {
+                            m.funcs[i].code[j] = Instr.CallIndirect { type_idx: nt, table_idx }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn remap_instrs_global(mut code: Vec<Instr>, global_map: Vec<u32>) {
+    let map_len = global_map.len()
+    for i in 0..code.len() {
+        match code[i] {
+            Instr.GlobalGet { idx } => {
+                if idx.to_u64() < map_len {
+                    let ng = global_map[idx.to_u64()]
+                    if ng != NO_INDEX {
+                        code[i] = Instr.GlobalGet { idx: ng }
+                    }
+                }
+            }
+            Instr.GlobalSet { idx } => {
+                if idx.to_u64() < map_len {
+                    let ng = global_map[idx.to_u64()]
+                    if ng != NO_INDEX {
+                        code[i] = Instr.GlobalSet { idx: ng }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+pub fn remap_global_indices(mut m: Module, global_map: Vec<u32>) {
+    let map_len = global_map.len()
+    for f in mut m.funcs {
+        remap_instrs_global(mut f.code, global_map)
+    }
+    for g in mut m.globals {
+        remap_instrs_global(mut g.init, global_map)
+    }
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Global && e.index.to_u64() < map_len {
+            let ng = global_map[e.index.to_u64()]
+            if ng != NO_INDEX {
+                m.exports[i].index = ng
+            }
+        }
+    }
+    for el in mut m.elems {
+        remap_instrs_global(mut el.offset_expr, global_map)
+        for expr in mut el.init_exprs {
+            remap_instrs_global(mut expr, global_map)
+        }
+    }
+    for d in mut m.data {
+        remap_instrs_global(mut d.offset_expr, global_map)
+    }
+}
+
+pub fn remap_table_indices(mut m: Module, table_map: Vec<u32>) {
+    let map_len = table_map.len()
+    for i in 0..m.funcs.len() {
+        for j in 0..m.funcs[i].code.len() {
+            match m.funcs[i].code[j] {
+                Instr.CallIndirect { type_idx, table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.CallIndirect { type_idx, table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.TableGet { table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableGet { table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.TableSet { table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableSet { table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.TableInit { elem_idx, table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableInit { elem_idx, table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.TableCopy { dst_table, src_table } => {
+                    let nd = if dst_table.to_u64() < map_len && table_map[dst_table.to_u64()] != NO_INDEX {
+                        table_map[dst_table.to_u64()]
+                    } else {
+                        dst_table
+                    }
+                    let ns = if src_table.to_u64() < map_len && table_map[src_table.to_u64()] != NO_INDEX {
+                        table_map[src_table.to_u64()]
+                    } else {
+                        src_table
+                    }
+                    m.funcs[i].code[j] = Instr.TableCopy { dst_table: nd, src_table: ns }
+                }
+                Instr.TableGrow { table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableGrow { table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.TableSize { table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableSize { table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.TableFill { table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableFill { table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Table && e.index.to_u64() < map_len && table_map[e.index.to_u64()] != NO_INDEX {
+            m.exports[i].index = table_map[e.index.to_u64()]
+        }
+    }
+    for i in 0..m.elems.len() {
+        if m.elems[i].mode == ElemMode.Active {
+            let ti = m.elems[i].table_idx
+            if ti.to_u64() < map_len && table_map[ti.to_u64()] != NO_INDEX {
+                m.elems[i].table_idx = table_map[ti.to_u64()]
+            }
+        }
+    }
+}
+
+pub fn remap_memory_indices(mut m: Module, mem_map: Vec<u32>) {
+    let map_len = mem_map.len()
+    for i in 0..m.funcs.len() {
+        for j in 0..m.funcs[i].code.len() {
+            match m.funcs[i].code[j] {
+                Instr.MemorySize { mem_idx } => {
+                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.MemorySize { mem_idx: mem_map[mem_idx.to_u64()] }
+                    }
+                }
+                Instr.MemoryGrow { mem_idx } => {
+                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.MemoryGrow { mem_idx: mem_map[mem_idx.to_u64()] }
+                    }
+                }
+                Instr.MemoryInit { data_idx, mem_idx } => {
+                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.MemoryInit { data_idx, mem_idx: mem_map[mem_idx.to_u64()] }
+                    }
+                }
+                Instr.MemoryCopy { dst_mem, src_mem } => {
+                    let nd = if dst_mem.to_u64() < map_len && mem_map[dst_mem.to_u64()] != NO_INDEX {
+                        mem_map[dst_mem.to_u64()]
+                    } else {
+                        dst_mem
+                    }
+                    let ns = if src_mem.to_u64() < map_len && mem_map[src_mem.to_u64()] != NO_INDEX {
+                        mem_map[src_mem.to_u64()]
+                    } else {
+                        src_mem
+                    }
+                    m.funcs[i].code[j] = Instr.MemoryCopy { dst_mem: nd, src_mem: ns }
+                }
+                Instr.MemoryFill { mem_idx } => {
+                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.MemoryFill { mem_idx: mem_map[mem_idx.to_u64()] }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for i in 0..m.exports.len() {
+        let e = m.exports[i]
+        if e.kind == ExportKind.Memory && e.index.to_u64() < map_len && mem_map[e.index.to_u64()] != NO_INDEX {
+            m.exports[i].index = mem_map[e.index.to_u64()]
+        }
+    }
+    for i in 0..m.data.len() {
+        if !m.data[i].passive {
+            let mi = m.data[i].mem_idx
+            if mi.to_u64() < map_len && mem_map[mi.to_u64()] != NO_INDEX {
+                m.data[i].mem_idx = mem_map[mi.to_u64()]
+            }
+        }
+    }
+}
+
+pub fn remap_data_indices(mut m: Module, data_map: Vec<u32>) {
+    let map_len = data_map.len()
+    for i in 0..m.funcs.len() {
+        for j in 0..m.funcs[i].code.len() {
+            match m.funcs[i].code[j] {
+                Instr.MemoryInit { data_idx, mem_idx } => {
+                    if data_idx.to_u64() < map_len && data_map[data_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.MemoryInit { data_idx: data_map[data_idx.to_u64()], mem_idx }
+                    }
+                }
+                Instr.DataDrop { data_idx } => {
+                    if data_idx.to_u64() < map_len && data_map[data_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.DataDrop { data_idx: data_map[data_idx.to_u64()] }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+pub fn remap_elem_indices(mut m: Module, elem_map: Vec<u32>) {
+    let map_len = elem_map.len()
+    for i in 0..m.funcs.len() {
+        for j in 0..m.funcs[i].code.len() {
+            match m.funcs[i].code[j] {
+                Instr.TableInit { elem_idx, table_idx } => {
+                    if elem_idx.to_u64() < map_len && elem_map[elem_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.TableInit { elem_idx: elem_map[elem_idx.to_u64()], table_idx }
+                    }
+                }
+                Instr.ElemDrop { elem_idx } => {
+                    if elem_idx.to_u64() < map_len && elem_map[elem_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.ElemDrop { elem_idx: elem_map[elem_idx.to_u64()] }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+pub fn remap_local_indices(mut func: FuncBody, local_map: Vec<u32>) {
+    let map_len = local_map.len()
+    for i in 0..func.code.len() {
+        match func.code[i] {
+            Instr.LocalGet { idx } => {
+                if idx.to_u64() < map_len && local_map[idx.to_u64()] != NO_INDEX {
+                    func.code[i] = Instr.LocalGet { idx: local_map[idx.to_u64()] }
+                }
+            }
+            Instr.LocalSet { idx } => {
+                if idx.to_u64() < map_len && local_map[idx.to_u64()] != NO_INDEX {
+                    func.code[i] = Instr.LocalSet { idx: local_map[idx.to_u64()] }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                if idx.to_u64() < map_len && local_map[idx.to_u64()] != NO_INDEX {
+                    func.code[i] = Instr.LocalTee { idx: local_map[idx.to_u64()] }
+                }
+            }
+            _ => ()
+        }
+    }
+}

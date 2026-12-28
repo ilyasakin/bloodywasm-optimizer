@@ -1,0 +1,37 @@
+{
+  "name": "bloodywasm-optimizer",
+  "version": "1.0.0",
+  "description": "Zero-dependency ESM + TypeScript SDK for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "default": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts"
+  ],
+  "scripts": {
+    "test": "node ./test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "webassembly",
+    "wasm",
+    "wasm-opt",
+    "optimizer",
+    "compiler",
+    "minifier",
+    "blood",
+    "zero-dependency",
+    "zero-import"
+  ],
+  "license": "MIT"
+}

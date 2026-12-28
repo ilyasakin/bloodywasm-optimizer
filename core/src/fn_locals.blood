@@ -1,0 +1,1363 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Local Variable Optimization (`simplify-locals` + `coalesce-locals` +
+// `reorder-locals`)
+// Iterative O(N) algorithms — zero recursion, loop-aware liveness, 100% sound.
+// ============================================================================
+
+priv fn pop_l(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+priv fn pop_u32_l(mut v: Vec<u32>) -> u32 {
+    v.pop() catch { NotFound {} => 0 }
+}
+
+priv fn is_zero_const(op: Instr) -> bool {
+    match op {
+        Instr.I32Const { v } => v == 0
+        Instr.I64Const { v } => v == 0
+        Instr.F32Const { bits } => bits == 0
+        Instr.F64Const { bits } => bits == 0
+        _ => false
+    }
+}
+
+priv fn is_small_const(op: Instr) -> bool {
+    match op {
+        Instr.I32Const { v } => v >= -64 && v < 64
+        Instr.I64Const { v } => v >= -64 && v < 64
+        _ => false
+    }
+}
+
+priv fn is_control_op(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } => true
+        Instr.Loop { .. } => true
+        Instr.If { .. } => true
+        Instr.Else => true
+        Instr.End => true
+        Instr.Br { .. } => true
+        Instr.BrIf { .. } => true
+        Instr.BrTable { .. } => true
+        Instr.Return => true
+        Instr.Unreachable => true
+        _ => false
+    }
+}
+
+priv fn is_commutative_int_binop(op: Instr) -> bool {
+    match op {
+        Instr.I32Add => true
+        Instr.I32Mul => true
+        Instr.I32And => true
+        Instr.I32Or => true
+        Instr.I32Xor => true
+        Instr.I32Eq => true
+        Instr.I32Ne => true
+        Instr.I64Add => true
+        Instr.I64Mul => true
+        Instr.I64And => true
+        Instr.I64Or => true
+        Instr.I64Xor => true
+        Instr.I64Eq => true
+        Instr.I64Ne => true
+        _ => false
+    }
+}
+
+// ============================================================================
+// Part 1: simplify-locals
+//   1. Entry zero-init elimination (non-param locals start at 0!)
+//   2. Basic-block copy & small-const propagation + self-assign elimination
+//   3. Teeing (`local.set $x; local.get $x` -> `local.tee $x`, `local.tee; drop` -> `local.set`)
+//   4. Dead `local.set`/`local.tee` elimination (whole-function + basic-block overwrite)
+//   5. Single-use local sinking / stackification
+// ============================================================================
+
+priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let total_locals = num_params + func.locals.len().to_u32()
+    if total_locals == 0 || func.code.len() <= 1 {
+        return false
+    }
+    let changed = false
+
+    // ----------------------------------------------------------------------
+    // Step 1: Remove redundant zero-init of non-param locals in entry prefix
+    // ----------------------------------------------------------------------
+    {
+        let code = func.code
+        let n = code.len()
+        let written: Vec<bool> = Vec.with_capacity<bool>(total_locals.to_u64())
+        for _ in 0..total_locals {
+            written.push(false)
+        }
+        let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+        let in_entry = true
+        let step1_changed = false
+
+        for i in 0..n {
+            let op = code[i]
+            if in_entry {
+                if is_control_op(op) {
+                    in_entry = false
+                    out.push(op)
+                    continue
+                }
+                if op is Instr.LocalSet { idx } {
+                    if idx >= num_params && idx < total_locals && !written[idx.to_u64()]
+                        && !out.is_empty() && is_zero_const(out[out.len() - 1])
+                    {
+                        let _ = pop_l(mut out)
+                        step1_changed = true
+                        continue
+                    }
+                    if idx < total_locals { written[idx.to_u64()] = true }
+                    out.push(op)
+                    continue
+                }
+                if op is Instr.LocalTee { idx } {
+                    if idx >= num_params && idx < total_locals && !written[idx.to_u64()]
+                        && !out.is_empty() && is_zero_const(out[out.len() - 1])
+                    {
+                        // Keep the zero const on stack, drop the redundant tee!
+                        step1_changed = true
+                        continue
+                    }
+                    if idx < total_locals { written[idx.to_u64()] = true }
+                    out.push(op)
+                    continue
+                }
+            }
+            out.push(op)
+        }
+        if step1_changed {
+            func.code = move out
+            changed = true
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Step 2: Basic-block copy & small-const propagation + teeing + self-assign
+    // Uses generation counters for O(1) BB state clearing!
+    // ----------------------------------------------------------------------
+    {
+        let code = func.code
+        let n = code.len()
+        let tl = total_locals.to_u64()
+        let state_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let state_kind: Vec<u8> = Vec.with_capacity<u8>(tl) // 0=none, 1=copy(src), 2=const(instr)
+        let state_copy: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let state_const: Vec<Instr> = Vec.with_capacity<Instr>(tl)
+        for _ in 0..tl {
+            state_gen.push(0)
+            state_kind.push(0)
+            state_copy.push(NO_INDEX)
+            state_const.push(Instr.Nop)
+        }
+        let active_copies: Vec<u32> = [] // indices currently holding a Copy alias
+        let cur_gen: u32 = 1
+
+        let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+        let step2_changed = false
+
+        for i in 0..n {
+            let op = code[i]
+            // Entering `Block` or `If` only arrives from the immediately preceding instruction,
+            // so forward copy/const state remains 100% valid inside them!
+            // Clear on `Loop`, `Else`, `End`, `Br`, `BrIf`, `BrTable`, `Return`, `Unreachable`.
+            if is_control_op(op) {
+                let is_forward_open = (op is Instr.Block { .. }) || (op is Instr.If { .. })
+                if !is_forward_open {
+                    cur_gen += 1
+                    active_copies.clear()
+                }
+                out.push(op)
+                continue
+            }
+
+            if op is Instr.LocalGet { idx } {
+                // Teeing: `local.set $x; local.get $x` -> `local.tee $x`
+                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalSet { idx }) {
+                    out[out.len() - 1] = Instr.LocalTee { idx }
+                    step2_changed = true
+                    continue
+                }
+                if idx < total_locals && state_gen[idx.to_u64()] == cur_gen {
+                    let k = state_kind[idx.to_u64()]
+                    if k == 1 {
+                        let src = state_copy[idx.to_u64()]
+                        if src != idx && src < total_locals {
+                            out.push(Instr.LocalGet { idx: src })
+                            step2_changed = true
+                            continue
+                        }
+                    } else if k == 2 {
+                        out.push(state_const[idx.to_u64()])
+                        step2_changed = true
+                        continue
+                    }
+                }
+                out.push(op)
+                continue
+            }
+
+            if op == Instr.Drop {
+                if !out.is_empty() && out[out.len() - 1] is Instr.LocalTee { idx } {
+                    out[out.len() - 1] = Instr.LocalSet { idx }
+                    step2_changed = true
+                    continue
+                }
+                out.push(op)
+                continue
+            }
+
+            if op is Instr.LocalSet { idx } {
+                // Self-assign: `local.get $x; local.set $x` -> delete both!
+                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalGet { idx }) {
+                    let _ = pop_l(mut out)
+                    step2_changed = true
+                    continue
+                }
+                // Record new state before emitting (first invalidate anyone copying `idx`!)
+                let new_kind: u8 = 0
+                let new_copy: u32 = NO_INDEX
+                let new_const: Instr = Instr.Nop
+                if !out.is_empty() {
+                    let prev = out[out.len() - 1]
+                    if prev is Instr.LocalGet { idx: src } && src != idx && src < total_locals {
+                        new_kind = 1
+                        new_copy = src
+                    } else if is_small_const(prev) {
+                        new_kind = 2
+                        new_const = prev
+                    }
+                }
+                // Invalidate any local that was a Copy of `idx`
+                let a = 0u64
+                while a < active_copies.len() {
+                    let dst = active_copies[a].to_u64()
+                    if state_gen[dst] == cur_gen && state_kind[dst] == 1 && state_copy[dst] == idx {
+                        state_kind[dst] = 0
+                    }
+                    a += 1
+                }
+                if idx < total_locals {
+                    state_gen[idx.to_u64()] = cur_gen
+                    state_kind[idx.to_u64()] = new_kind
+                    state_copy[idx.to_u64()] = new_copy
+                    state_const[idx.to_u64()] = new_const
+                    if new_kind == 1 {
+                        active_copies.push(idx)
+                    }
+                }
+                out.push(op)
+                continue
+            }
+
+            if op is Instr.LocalTee { idx } {
+                // Self-tee: `local.get $x; local.tee $x` -> `local.get $x`
+                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalGet { idx }) {
+                    step2_changed = true
+                    continue
+                }
+                let new_kind: u8 = 0
+                let new_copy: u32 = NO_INDEX
+                let new_const: Instr = Instr.Nop
+                if !out.is_empty() {
+                    let prev = out[out.len() - 1]
+                    if prev is Instr.LocalGet { idx: src } && src != idx && src < total_locals {
+                        new_kind = 1
+                        new_copy = src
+                    } else if is_small_const(prev) {
+                        new_kind = 2
+                        new_const = prev
+                    }
+                }
+                let a = 0u64
+                while a < active_copies.len() {
+                    let dst = active_copies[a].to_u64()
+                    if state_gen[dst] == cur_gen && state_kind[dst] == 1 && state_copy[dst] == idx {
+                        state_kind[dst] = 0
+                    }
+                    a += 1
+                }
+                if idx < total_locals {
+                    state_gen[idx.to_u64()] = cur_gen
+                    state_kind[idx.to_u64()] = new_kind
+                    state_copy[idx.to_u64()] = new_copy
+                    state_const[idx.to_u64()] = new_const
+                    if new_kind == 1 {
+                        active_copies.push(idx)
+                    }
+                }
+                out.push(op)
+                continue
+            }
+
+            out.push(op)
+        }
+        if step2_changed {
+            func.code = move out
+            changed = true
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Step 2b: Whole-function dominating single-def constant & read-only-param
+    // propagation (works across Block / If / Else / Loop boundaries in O(N)!):
+    //   - If local `x >= num_params` has `write_cnt[x] == 1` at `set_pc`,
+    //     `code[set_pc]` is `LocalSet { idx: x }` (not `LocalTee`),
+    //     `first_read[x] > set_pc && last_read[x] < set_reg_end[x]` (strict dominance!),
+    //     and `code[set_pc - 1]` is:
+    //       (a) `LocalGet { idx: y }` with `write_cnt[y] == 0` (read-only param), OR
+    //       (b) `is_small_const(c)` (1-byte LEB const, any number of reads), OR
+    //       (c) `instr_is_const(c)` with `read_cnt[x] == 1` (single-use const of any size)
+    //     -> replace every `LocalGet { idx: x }` with that leaf and delete `leaf; LocalSet { idx: x }`!
+    // ----------------------------------------------------------------------
+    {
+        let code = func.code
+        let n = code.len()
+        let tl = total_locals.to_u64()
+        let r_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let w_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let first_r: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let last_r: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let def_pc: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let def_reg_end: Vec<u32> = Vec.with_capacity<u32>(tl)
+        for _ in 0..tl {
+            r_cnt.push(0)
+            w_cnt.push(0)
+            first_r.push(NO_INDEX)
+            last_r.push(0)
+            def_pc.push(NO_INDEX)
+            def_reg_end.push(0)
+        }
+
+        let bmap = compute_block_map(code)
+        let reg_end_stack: Vec<u32> = [(n - 1).to_u32()]
+
+        for i in 0..n {
+            let op = code[i]
+            let pc = i.to_u32()
+            match op {
+                Instr.Block { .. } => {
+                    let ep = bmap.match_end[i]
+                    reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+                }
+                Instr.Loop { .. } => {
+                    let ep = bmap.match_end[i]
+                    reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+                }
+                Instr.If { .. } => {
+                    let elp = bmap.match_else[i]
+                    let ep = bmap.match_end[i]
+                    let te = if elp != NO_INDEX { elp } else if ep != NO_INDEX { ep } else { (n - 1).to_u32() }
+                    reg_end_stack.push(te)
+                }
+                Instr.Else => {
+                    if reg_end_stack.len() > 1 { let _ = pop_u32_l(mut reg_end_stack) }
+                    let ep = bmap.match_end[i]
+                    reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+                }
+                Instr.End => {
+                    if reg_end_stack.len() > 1 { let _ = pop_u32_l(mut reg_end_stack) }
+                }
+                Instr.LocalGet { idx } => {
+                    let u = idx.to_u64()
+                    if u < tl {
+                        r_cnt[u] += 1
+                        if first_r[u] == NO_INDEX { first_r[u] = pc }
+                        last_r[u] = pc
+                    }
+                }
+                Instr.LocalSet { idx } => {
+                    let u = idx.to_u64()
+                    if u < tl {
+                        w_cnt[u] += 1
+                        def_pc[u] = pc
+                        def_reg_end[u] = reg_end_stack[reg_end_stack.len() - 1]
+                    }
+                }
+                Instr.LocalTee { idx } => {
+                    let u = idx.to_u64()
+                    if u < tl {
+                        w_cnt[u] += 1
+                        def_pc[u] = NO_INDEX
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        let prop_active: Vec<bool> = Vec.with_capacity<bool>(tl)
+        let prop_val: Vec<Instr> = Vec.with_capacity<Instr>(tl)
+        for _ in 0..tl {
+            prop_active.push(false)
+            prop_val.push(Instr.Nop)
+        }
+        let any_prop = false
+        let u = num_params.to_u64()
+        while u < tl {
+            if w_cnt[u] == 1 && r_cnt[u] >= 1 && def_pc[u] != NO_INDEX && def_pc[u] >= 1 {
+                let sp = def_pc[u]
+                if first_r[u] != NO_INDEX && first_r[u] > sp && last_r[u] < def_reg_end[u] {
+                    let prev = code[sp.to_u64() - 1]
+                    let can_prop = false
+                    if prev is Instr.LocalGet { idx: src } && src.to_u64() < tl && src.to_u64() != u {
+                        if w_cnt[src.to_u64()] == 0 {
+                            can_prop = true
+                        }
+                    } else if is_small_const(prev) {
+                        can_prop = true
+                    } else if r_cnt[u] == 1 && instr_is_const(prev) {
+                        can_prop = true
+                    }
+                    if can_prop {
+                        prop_active[u] = true
+                        prop_val[u] = prev
+                        any_prop = true
+                    }
+                }
+            }
+            u += 1
+        }
+
+        if any_prop {
+            let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+            for _ in 0..n { del_pc.push(false) }
+            let u2 = num_params.to_u64()
+            while u2 < tl {
+                if prop_active[u2] {
+                    let sp = def_pc[u2].to_u64()
+                    del_pc[sp - 1] = true
+                    del_pc[sp] = true
+                }
+                u2 += 1
+            }
+            let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+            for i in 0..n {
+                if del_pc[i] { continue }
+                let op = code[i]
+                if op is Instr.LocalGet { idx } && idx.to_u64() < tl && prop_active[idx.to_u64()] {
+                    out.push(prop_val[idx.to_u64()])
+                } else {
+                    out.push(op)
+                }
+            }
+            func.code = move out
+            changed = true
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Step 3: Dead `local.set`/`local.tee` (whole-function 0 reads AND
+    // straight-line basic-block overwritten stores) + single-use stackification
+    // ----------------------------------------------------------------------
+    {
+        let code = func.code
+        let n = code.len()
+        let tl = total_locals.to_u64()
+        let read_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let write_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+        for _ in 0..tl {
+            read_cnt.push(0)
+            write_cnt.push(0)
+        }
+
+        for i in 0..n {
+            match code[i] {
+                Instr.LocalGet { idx } => {
+                    if idx.to_u64() < tl { read_cnt[idx.to_u64()] += 1 }
+                }
+                Instr.LocalSet { idx } => {
+                    if idx.to_u64() < tl { write_cnt[idx.to_u64()] += 1 }
+                }
+                Instr.LocalTee { idx } => {
+                    if idx.to_u64() < tl { write_cnt[idx.to_u64()] += 1 }
+                }
+                _ => ()
+            }
+        }
+
+        // Detect BB-local dead overwrites (write to $x followed by write to $x
+        // in the same basic block with no intervening read of $x)
+        let dead_at: Vec<bool> = Vec.with_capacity<bool>(n)
+        for _ in 0..n { dead_at.push(false) }
+
+        let last_wr_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+        let last_wr_pc: Vec<u32> = Vec.with_capacity<u32>(tl)
+        for _ in 0..tl {
+            last_wr_gen.push(0)
+            last_wr_pc.push(NO_INDEX)
+        }
+        let bb_writes: Vec<u32> = []
+        let gen: u32 = 1
+        let any_dead = false
+
+        for i in 0..n {
+            let op = code[i]
+            if is_control_op(op) {
+                // Any unread local write in this BB immediately before `Return` or `Unreachable`
+                // (or right before the final function `End`) is 100% DEAD!
+                if op == Instr.Return || op == Instr.Unreachable || (op == Instr.End && i == n - 1) {
+                    for w in 0..bb_writes.len() {
+                        let u = bb_writes[w].to_u64()
+                        if last_wr_gen[u] == gen {
+                            dead_at[last_wr_pc[u].to_u64()] = true
+                            last_wr_gen[u] = 0
+                            any_dead = true
+                        }
+                    }
+                }
+                bb_writes.clear()
+                gen += 1
+                continue
+            }
+            match op {
+                Instr.LocalGet { idx } => {
+                    if idx.to_u64() < tl {
+                        last_wr_gen[idx.to_u64()] = 0
+                    }
+                }
+                Instr.LocalSet { idx } => {
+                    if idx.to_u64() < tl {
+                        let u = idx.to_u64()
+                        if read_cnt[u] == 0 {
+                            dead_at[i] = true
+                            any_dead = true
+                        } else {
+                            if last_wr_gen[u] == gen {
+                                dead_at[last_wr_pc[u].to_u64()] = true
+                                any_dead = true
+                            } else {
+                                bb_writes.push(idx)
+                            }
+                            last_wr_gen[u] = gen
+                            last_wr_pc[u] = i.to_u32()
+                        }
+                    }
+                }
+                Instr.LocalTee { idx } => {
+                    if idx.to_u64() < tl {
+                        let u = idx.to_u64()
+                        if read_cnt[u] == 0 {
+                            dead_at[i] = true
+                            any_dead = true
+                        } else {
+                            if last_wr_gen[u] == gen {
+                                dead_at[last_wr_pc[u].to_u64()] = true
+                                any_dead = true
+                            } else {
+                                bb_writes.push(idx)
+                            }
+                            last_wr_gen[u] = gen
+                            last_wr_pc[u] = i.to_u32()
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        // Single-use local sinking / commutative stackification:
+        // Pattern 1: `LocalSet $x; <pure_leaf>; LocalGet $x; <comm_or_flip_op>`
+        //            where `read_cnt[x] == 1 && write_cnt[x] == 1` -> `<pure_leaf>; <op'>`!
+        // Pattern 2: `<pure_const>; LocalSet $x; <short_no_ctrl>; LocalGet $x`
+        //            where `read_cnt[x] == 1 && write_cnt[x] == 1 && x >= num_params` -> sink const!
+        let step3_changed = any_dead
+        let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+        let bb_out_start: u64 = 0
+        let i: u64 = 0
+        while i < n {
+            let op = code[i]
+            if is_control_op(op) {
+                out.push(op)
+                bb_out_start = out.len()
+                i += 1
+                continue
+            }
+            if dead_at[i] {
+                if op is Instr.LocalSet { .. } {
+                    // Replace dead `local.set` with `Drop` (peeling pure leaf right away!)
+                    if !out.is_empty() && is_pure_leaf(out[out.len() - 1]) {
+                        let _ = pop_l(mut out)
+                    } else if !out.is_empty() && out[out.len() - 1] is Instr.LocalTee { idx: tidx } {
+                        out[out.len() - 1] = Instr.LocalSet { idx: tidx }
+                    } else {
+                        out.push(Instr.Drop)
+                    }
+                }
+                // Dead `local.tee`: omit completely!
+                i += 1
+                continue
+            }
+
+            // Pattern 1: `LocalSet $x; <pure_leaf y != $x>; LocalGet $x; <comm_or_flip_op>`
+            if op is Instr.LocalSet { idx: x }
+                && x.to_u64() < tl
+                && read_cnt[x.to_u64()] == 1
+                && write_cnt[x.to_u64()] == 1
+                && i + 3 < n
+                && code[i + 2] == (Instr.LocalGet { idx: x })
+            {
+                let mid = code[i + 1]
+                let bin = code[i + 3]
+                let mid_ok = is_pure_leaf(mid) && mid != (Instr.LocalGet { idx: x })
+                if mid_ok {
+                    if is_commutative_int_binop(bin) {
+                        out.push(mid)
+                        out.push(bin)
+                        step3_changed = true
+                        i += 4
+                        continue
+                    }
+                    if flip_int_cmp_operands(bin) is .Some(flipped) {
+                        out.push(mid)
+                        out.push(flipped)
+                        step3_changed = true
+                        i += 4
+                        continue
+                    }
+                }
+            }
+
+            // Pattern 2: Stack-preserving local elimination / teeing across a self-contained
+            // non-control sequence `<S>` (min relative height >= 0, never modifies `$x`):
+            //   - Case A (`h == 0`, followed by `LocalGet $x`):
+            //     `LocalSet $x; <S (h=0)>; LocalGet $x` -> `[LocalTee $x;] <S>` (-2 to -4 B!)
+            //   - Case B (`h == 1`, followed by `LocalGet $x; <comm_or_flip_op>`):
+            //     `LocalSet $x; <S (h=1)>; LocalGet $x; op` -> `[LocalTee $x;] <S>; op'` (-2 to -4 B!)
+            if op is Instr.LocalSet { idx: x } && x.to_u64() < tl {
+                let single_use = read_cnt[x.to_u64()] == 1 && write_cnt[x.to_u64()] == 1
+                let h: i32 = 0
+                let found_k: u64 = 0
+                let found_case_b = false
+                let flipped_op = Instr.Nop
+                let limit = if i + 18 < n { i + 18 } else { n }
+                let k = i + 1
+                while k < limit {
+                    let ck = code[k]
+                    if ck == (Instr.LocalGet { idx: x }) {
+                        if h == 0 {
+                            found_k = k
+                        } else if h == 1 && k + 1 < n {
+                            let bin = code[k + 1]
+                            if is_commutative_int_binop(bin) {
+                                found_k = k
+                                found_case_b = true
+                                flipped_op = bin
+                            } else if flip_int_cmp_operands(bin) is .Some(fl) {
+                                found_k = k
+                                found_case_b = true
+                                flipped_op = fl
+                            }
+                        }
+                        break
+                    }
+                    if is_control_op(ck) {
+                        break
+                    }
+                    if ck == (Instr.LocalSet { idx: x }) || ck == (Instr.LocalTee { idx: x }) {
+                        break
+                    }
+                    if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                        let pi = pops.to_i32()
+                        let pu = pushes.to_i32()
+                        if h < pi {
+                            break
+                        }
+                        h = h - pi + pu
+                    } else {
+                        break
+                    }
+                    k += 1
+                }
+                if found_k > 0 {
+                    if !single_use {
+                        out.push(Instr.LocalTee { idx: x })
+                    }
+                    let p = i + 1
+                    while p < found_k {
+                        out.push(code[p])
+                        p += 1
+                    }
+                    if found_case_b {
+                        out.push(flipped_op)
+                        i = found_k + 2
+                    } else {
+                        i = found_k + 1
+                    }
+                    step3_changed = true
+                    continue
+                }
+            }
+
+            // Pattern 3: Pure expression sinking (`<pure_expr (1..4 ops)>; LocalSet $x; <no-conflict gap>; LocalGet $x`
+            // -> `<gap>; <pure_expr>`) when `read_cnt[x] == 1 && write_cnt[x] == 1`!
+            // Eliminates `local.set $x` + `local.get $x` (-4 B + frees local!) even when `<gap>`
+            // pushes an outer store address or computes unrelated values before `local.get $x`!
+            if op is Instr.LocalSet { idx: x }
+                && x >= num_params
+                && x.to_u64() < tl
+                && read_cnt[x.to_u64()] == 1
+                && write_cnt[x.to_u64()] == 1
+                && out.len() > bb_out_start
+            {
+                // Find smallest self-contained pure non-memory-reading expr suffix on `out[bb_out_start..]`
+                let need: i32 = 1
+                let expr_start = out.len()
+                let expr_ok = false
+                let steps: u32 = 0
+                let reads_global = false
+                let read_locals: Vec<u32> = []
+                while expr_start > bb_out_start && steps < 4 {
+                    let prev_idx = expr_start - 1
+                    let eop = out[prev_idx]
+                    if !instr_is_pure(eop) || instr_reads_memory(eop) {
+                        break
+                    }
+                    if fast_stack_delta(eop, at) is .Some((pops, pushes)) {
+                        if pushes != 1 { break }
+                        if eop is Instr.LocalGet { idx: ridx } {
+                            read_locals.push(ridx)
+                        } else if eop is Instr.GlobalGet { .. } {
+                            reads_global = true
+                        }
+                        need = need - 1 + pops.to_i32()
+                        expr_start = prev_idx
+                        steps += 1
+                        if need == 0 {
+                            expr_ok = true
+                            break
+                        }
+                    } else {
+                        break
+                    }
+                }
+                if expr_ok {
+                    let limit = if i + 16 < n { i + 16 } else { n }
+                    let found: u64 = 0
+                    let k = i + 1
+                    while k < limit {
+                        let ck = code[k]
+                        if ck == (Instr.LocalGet { idx: x }) {
+                            found = k
+                            break
+                        }
+                        if is_control_op(ck) { break }
+                        // Check no conflict with locals/globals read by `expr`
+                        let conflict = false
+                        if ck is Instr.LocalSet { idx: widx } {
+                            for rl in 0..read_locals.len() {
+                                if read_locals[rl] == widx { conflict = true; break }
+                            }
+                        } else if ck is Instr.LocalTee { idx: widx } {
+                            for rl in 0..read_locals.len() {
+                                if read_locals[rl] == widx { conflict = true; break }
+                            }
+                        } else if reads_global {
+                            if (ck is Instr.GlobalSet { .. }) || (ck is Instr.Call { .. }) || (ck is Instr.CallIndirect { .. }) {
+                                conflict = true
+                            }
+                        }
+                        if conflict { break }
+                        k += 1
+                    }
+                    if found > 0 {
+                        let elen = out.len() - expr_start
+                        let ebuf: Vec<Instr> = Vec.with_capacity<Instr>(elen)
+                        let e = expr_start
+                        while e < out.len() {
+                            ebuf.push(out[e])
+                            e += 1
+                        }
+                        for _ in 0..elen { let _ = pop_l(mut out) }
+                        let p = i + 1
+                        while p < found {
+                            out.push(code[p])
+                            p += 1
+                        }
+                        for e2 in 0..ebuf.len() {
+                            out.push(ebuf[e2])
+                        }
+                        step3_changed = true
+                        i = found + 1
+                        continue
+                    }
+                }
+            }
+
+            out.push(op)
+            i += 1
+        }
+
+        if step3_changed {
+            func.code = move out
+            changed = true
+        }
+    }
+
+    changed
+}
+
+pub fn run_simplify_locals(mut m: Module) -> bool {
+    let at = build_arity_tables(m)
+    let any_changed = false
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let num_params = param_counts[idx]
+        if simplify_locals_func(mut f, num_params, at) {
+            any_changed = true
+            // Second quick pass catches newly exposed tees/dead sets after copy prop!
+            let _ = simplify_locals_func(mut f, num_params, at)
+        }
+        idx += 1
+    }
+    any_changed
+}
+
+// ============================================================================
+// Part 2: coalesce-locals + dead-local-removal + frequency/ValType reordering
+// Exact structured-Wasm dominance + loop-backedge liveness in O(N) time!
+// ============================================================================
+
+priv fn val_type_rank(vt: ValType) -> u32 {
+    match vt {
+        ValType.I32 => 0
+        ValType.I64 => 1
+        ValType.F32 => 2
+        ValType.F64 => 3
+        ValType.V128 => 4
+        ValType.FuncRef => 5
+        ValType.ExternRef => 6
+    }
+}
+
+@derive(Copy)
+priv struct LocalInterval {
+    orig_local: u32   // index in 0..num_non_params
+    vt_rank: u32
+    start: u32
+    end: u32
+}
+
+@derive(Copy)
+priv struct SlotInfo {
+    slot_id: u32
+    vt: ValType
+    vt_rank: u32
+    refs: u32
+}
+
+priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
+    let n_non_params = func.locals.len()
+    if n_non_params == 0 {
+        return false
+    }
+    let code = func.code
+    let n = code.len()
+    let np = num_params.to_u64()
+
+    // Step 1: Compute BlockMap and per-local use range, ref counts, and region dominance
+    let bmap = compute_block_map(code)
+
+    let first_use: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    let last_use: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    let first_is_def: Vec<bool> = Vec.with_capacity<bool>(n_non_params)
+    let first_reg_end: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    let ref_count: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+
+    for _ in 0..n_non_params {
+        first_use.push(NO_INDEX)
+        last_use.push(0)
+        first_is_def.push(false)
+        first_reg_end.push(0)
+        ref_count.push(0)
+    }
+
+    // Track current immediate structured region's exclusive end PC.
+    // Function body region ends at `n - 1` (the final function End).
+    let reg_end_stack: Vec<u32> = [(n - 1).to_u32()]
+
+    for i in 0..n {
+        let op = code[i]
+        let pc = i.to_u32()
+        match op {
+            Instr.Block { .. } => {
+                let ep = bmap.match_end[i]
+                reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.Loop { .. } => {
+                let ep = bmap.match_end[i]
+                reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.If { .. } => {
+                let elp = bmap.match_else[i]
+                let ep = bmap.match_end[i]
+                let then_end = if elp != NO_INDEX { elp } else if ep != NO_INDEX { ep } else { (n - 1).to_u32() }
+                reg_end_stack.push(then_end)
+            }
+            Instr.Else => {
+                if reg_end_stack.len() > 1 {
+                    let _ = pop_u32_l(mut reg_end_stack)
+                }
+                let ep = bmap.match_end[i]
+                reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.End => {
+                if reg_end_stack.len() > 1 {
+                    let _ = pop_u32_l(mut reg_end_stack)
+                }
+            }
+            Instr.LocalGet { idx } => {
+                if idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        ref_count[li] += 1
+                        if first_use[li] == NO_INDEX {
+                            first_use[li] = pc
+                            first_is_def[li] = false
+                            first_reg_end[li] = reg_end_stack[reg_end_stack.len() - 1]
+                        }
+                        last_use[li] = pc
+                    }
+                }
+            }
+            Instr.LocalSet { idx } => {
+                if idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        ref_count[li] += 1
+                        if first_use[li] == NO_INDEX {
+                            first_use[li] = pc
+                            first_is_def[li] = true
+                            first_reg_end[li] = reg_end_stack[reg_end_stack.len() - 1]
+                        }
+                        last_use[li] = pc
+                    }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                if idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        ref_count[li] += 1
+                        if first_use[li] == NO_INDEX {
+                            first_use[li] = pc
+                            first_is_def[li] = true
+                            first_reg_end[li] = reg_end_stack[reg_end_stack.len() - 1]
+                        }
+                        last_use[li] = pc
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Step 2: Compute exact sound live intervals `[live_start, live_end]`
+    let live_start: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    let live_end: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    for li in 0..n_non_params {
+        if ref_count[li] == 0 {
+            live_start.push(NO_INDEX)
+            live_end.push(0)
+        } else if first_is_def[li] && last_use[li] < first_reg_end[li] {
+            // Theorem: `first_use[li]` strictly dominates EVERY use of `li`!
+            live_start.push(first_use[li])
+            live_end.push(last_use[li])
+        } else {
+            // May rely on implicit zero-init or cross-branch def -> live from entry 0!
+            live_start.push(0)
+            live_end.push(last_use[li])
+        }
+    }
+
+    // Step 3: Loop back-edge liveness extension in O(N * loop_depth)!
+    // For any use of local `li` inside an open `Loop [ls, le)`:
+    // if `live_start[li] < ls`, `li` is carried into the loop and stays live
+    // across every back-edge until `le`!
+    let loop_starts: Vec<u32> = []
+    let loop_ends: Vec<u32> = []
+    let block_is_loop: Vec<bool> = []
+    for i in 0..n {
+        match code[i] {
+            Instr.Loop { .. } => {
+                let ep = bmap.match_end[i]
+                let le = if ep != NO_INDEX { ep } else { (n - 1).to_u32() }
+                loop_starts.push(i.to_u32())
+                loop_ends.push(le)
+                block_is_loop.push(true)
+            }
+            Instr.Block { .. } => { block_is_loop.push(false) }
+            Instr.If { .. } => { block_is_loop.push(false) }
+            Instr.End => {
+                if !block_is_loop.is_empty() {
+                    let was_loop = block_is_loop.pop() catch { NotFound {} => false }
+                    if was_loop && !loop_starts.is_empty() {
+                        let _ = pop_u32_l(mut loop_starts)
+                        let _ = pop_u32_l(mut loop_ends)
+                    }
+                }
+            }
+            Instr.LocalGet { idx } => {
+                if !loop_starts.is_empty() && idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        let ls_val = live_start[li]
+                        for d in 0..loop_starts.len() {
+                            if ls_val < loop_starts[d] {
+                                if loop_ends[d] > live_end[li] {
+                                    live_end[li] = loop_ends[d]
+                                }
+                                break // outermost qualifying loop has the largest `loop_ends[d]`!
+                            }
+                        }
+                    }
+                }
+            }
+            Instr.LocalSet { idx } => {
+                if !loop_starts.is_empty() && idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        let ls_val = live_start[li]
+                        for d in 0..loop_starts.len() {
+                            if ls_val < loop_starts[d] {
+                                if loop_ends[d] > live_end[li] {
+                                    live_end[li] = loop_ends[d]
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                if !loop_starts.is_empty() && idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        let ls_val = live_start[li]
+                        for d in 0..loop_starts.len() {
+                            if ls_val < loop_starts[d] {
+                                if loop_ends[d] > live_end[li] {
+                                    live_end[li] = loop_ends[d]
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Step 4: Collect used intervals and sort deterministically by (vt_rank, start, end, orig_local)
+    let intervals: Vec<LocalInterval> = []
+    for li in 0..n_non_params {
+        if ref_count[li] > 0 {
+            intervals.push(LocalInterval {
+                orig_local: li.to_u32()
+                vt_rank: val_type_rank(func.locals[li])
+                start: live_start[li]
+                end: live_end[li]
+            })
+        }
+    }
+
+    // Deterministic O(K log K) heapsort (zero recursion, never O(K^2)!)
+    sort_intervals(mut intervals)
+
+    // Step 5: Greedy linear-scan coalescing per ValType
+    let orig_to_slot: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    for _ in 0..n_non_params { orig_to_slot.push(NO_INDEX) }
+
+    let slots: Vec<SlotInfo> = []
+    let slot_ends: Vec<u32> = []
+    let cur_vt_start_slot: u64 = 0
+    let cur_vt_rank: u32 = 99
+
+    for idx_i in 0..intervals.len() {
+        let iv = intervals[idx_i]
+        if iv.vt_rank != cur_vt_rank {
+            cur_vt_rank = iv.vt_rank
+            cur_vt_start_slot = slots.len()
+        }
+        // Find first existing slot of the same ValType with `slot_end < iv.start`
+        let chosen: u32 = NO_INDEX
+        let s = cur_vt_start_slot
+        while s < slots.len() {
+            if slot_ends[s] < iv.start {
+                chosen = s.to_u32()
+                break
+            }
+            s += 1
+        }
+        if chosen != NO_INDEX {
+            slot_ends[chosen.to_u64()] = iv.end
+            slots[chosen.to_u64()].refs += ref_count[iv.orig_local.to_u64()]
+            orig_to_slot[iv.orig_local.to_u64()] = chosen
+        } else {
+            let sid = slots.len().to_u32()
+            slots.push(SlotInfo {
+                slot_id: sid
+                vt: func.locals[iv.orig_local.to_u64()]
+                vt_rank: iv.vt_rank
+                refs: ref_count[iv.orig_local.to_u64()]
+            })
+            slot_ends.push(iv.end)
+            orig_to_slot[iv.orig_local.to_u64()] = sid
+        }
+    }
+
+    // Step 6: Order surviving slots to minimize total encoded bytes:
+    // - If `num_params + slots.len() <= 128`: every local fits in 1-byte LEB128!
+    //   Sort purely by `(vt_rank asc, refs desc, slot_id asc)` -> minimal local-decl header groups!
+    // - If `num_params + slots.len() > 128`: put hottest `(128 - num_params)` slots first
+    //   (sorted by ValType within the hot <128 bucket and ValType within the cold >=128 bucket!).
+    let n_slots = slots.len()
+    let order: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(n_slots)
+    for s in 0..n_slots {
+        order.push(slots[s])
+    }
+
+    if np + n_slots <= 128 {
+        sort_slots_by_type_then_refs(mut order)
+    } else {
+        // First sort by refs descending to split hot (<128) vs cold (>=128)
+        sort_slots_by_refs_desc(mut order)
+        let hot_cap: u64 = if np < 128 { 128 - np } else { 0 }
+        let hot_n = if hot_cap < n_slots { hot_cap } else { n_slots }
+        // Group hot bucket by ValType, and cold bucket by ValType!
+        if hot_n > 1 {
+            let hot_slice: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(hot_n)
+            for s in 0..hot_n { hot_slice.push(order[s]) }
+            sort_slots_by_type_then_refs(mut hot_slice)
+            for s in 0..hot_n { order[s] = hot_slice[s] }
+        }
+        if n_slots > hot_n + 1 {
+            let cold_n = n_slots - hot_n
+            let cold_slice: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(cold_n)
+            for s in 0..cold_n { cold_slice.push(order[hot_n + s]) }
+            sort_slots_by_type_then_refs(mut cold_slice)
+            for s in 0..cold_n { order[hot_n + s] = cold_slice[s] }
+        }
+    }
+
+    // Build `slot_to_new_idx` and `local_map`
+    let slot_to_new: Vec<u32> = Vec.with_capacity<u32>(n_slots)
+    for _ in 0..n_slots { slot_to_new.push(0) }
+    let new_locals: Vec<ValType> = Vec.with_capacity<ValType>(n_slots)
+    for pos in 0..n_slots {
+        slot_to_new[order[pos].slot_id.to_u64()] = num_params + pos.to_u32()
+        new_locals.push(order[pos].vt)
+    }
+
+    // Check if anything actually changed (count or any index mapping or local type order)
+    let is_identity = n_slots == n_non_params
+    let local_map: Vec<u32> = Vec.with_capacity<u32>(np + n_non_params)
+    for p in 0..num_params {
+        local_map.push(p)
+    }
+    for li in 0..n_non_params {
+        let sid = orig_to_slot[li]
+        if sid == NO_INDEX {
+            local_map.push(NO_INDEX)
+            is_identity = false
+        } else {
+            let ni = slot_to_new[sid.to_u64()]
+            local_map.push(ni)
+            if ni != num_params + li.to_u32() {
+                is_identity = false
+            }
+        }
+    }
+    if is_identity {
+        for li in 0..n_slots {
+            if new_locals[li] != func.locals[li] {
+                is_identity = false
+                break
+            }
+        }
+    }
+    if is_identity {
+        return false
+    }
+
+    remap_local_indices(mut func, local_map)
+    func.locals = move new_locals
+    true
+}
+
+// ============================================================================
+// Iterative Heapsorts (Deterministic, O(K log K), Zero Recursion)
+// ============================================================================
+
+priv fn iv_less(a: LocalInterval, b: LocalInterval) -> bool {
+    if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
+    if a.start != b.start { return a.start < b.start }
+    if a.end != b.end { return a.end < b.end }
+    a.orig_local < b.orig_local
+}
+
+priv fn sort_intervals(mut arr: Vec<LocalInterval>) {
+    let n = arr.len()
+    if n <= 1 { return () }
+    // Build max-heap
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let swap_i = root
+            if iv_less(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1 < n && iv_less(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = arr[end]
+        arr[end] = arr[0]
+        arr[0] = tmp
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let swap_i = root
+            if iv_less(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1 < end && iv_less(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp2 = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn slot_less_type_refs(a: SlotInfo, b: SlotInfo) -> bool {
+    if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
+    if a.refs != b.refs { return a.refs > b.refs }
+    a.slot_id < b.slot_id
+}
+
+priv fn slot_less_refs_desc(a: SlotInfo, b: SlotInfo) -> bool {
+    if a.refs != b.refs { return a.refs > b.refs }
+    if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
+    a.slot_id < b.slot_id
+}
+
+priv fn sort_slots_by_type_then_refs(mut arr: Vec<SlotInfo>) {
+    let n = arr.len()
+    if n <= 1 { return () }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let swap_i = root
+            if slot_less_type_refs(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1 < n && slot_less_type_refs(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = arr[end]
+        arr[end] = arr[0]
+        arr[0] = tmp
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let swap_i = root
+            if slot_less_type_refs(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1 < end && slot_less_type_refs(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp2 = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+priv fn sort_slots_by_refs_desc(mut arr: Vec<SlotInfo>) {
+    let n = arr.len()
+    if n <= 1 { return () }
+    let start = n / 2
+    while start > 0 {
+        start -= 1
+        let root = start
+        loop {
+            let child = root * 2 + 1
+            if child >= n { break }
+            let swap_i = root
+            if slot_less_refs_desc(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1 < n && slot_less_refs_desc(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp
+            root = swap_i
+        }
+    }
+    let end = n - 1
+    while end > 0 {
+        let tmp = arr[end]
+        arr[end] = arr[0]
+        arr[0] = tmp
+        let root: u64 = 0
+        loop {
+            let child = root * 2 + 1
+            if child >= end { break }
+            let swap_i = root
+            if slot_less_refs_desc(arr[swap_i], arr[child]) { swap_i = child }
+            if child + 1 < end && slot_less_refs_desc(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if swap_i == root { break }
+            let tmp2 = arr[root]
+            arr[root] = arr[swap_i]
+            arr[swap_i] = tmp2
+            root = swap_i
+        }
+        end -= 1
+    }
+}
+
+pub fn run_coalesce_and_reorder_locals(mut m: Module) -> bool {
+    let any_changed = false
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        if coalesce_and_reorder_func(mut f, param_counts[idx]) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

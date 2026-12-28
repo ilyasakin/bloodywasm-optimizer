@@ -1,0 +1,435 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Dead Code & Unreachable Pruning (`vacuum` / `dce`)
+// Iterative O(N) passes — zero recursion, 100% sound on MVP + Multi-Value +
+// Bulk-Memory + Ref-Types + SIMD128.
+// ============================================================================
+
+priv fn pop_instr(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+// Pure-op stack delta (never called on Call/CallIndirect/Control/SIMD).
+pub fn pure_stack_delta(op: Instr) -> Option<(u32, u32)> {
+    match op {
+        Instr.Nop => .Some((0u32, 0u32))
+        Instr.Select => .Some((3u32, 1u32))
+        Instr.SelectTyped { .. } => .Some((3u32, 1u32))
+        Instr.LocalGet { .. } => .Some((0u32, 1u32))
+        Instr.GlobalGet { .. } => .Some((0u32, 1u32))
+        Instr.MemorySize { .. } => .Some((0u32, 1u32))
+        Instr.TableSize { .. } => .Some((0u32, 1u32))
+        Instr.I32Const { .. } => .Some((0u32, 1u32))
+        Instr.I64Const { .. } => .Some((0u32, 1u32))
+        Instr.F32Const { .. } => .Some((0u32, 1u32))
+        Instr.F64Const { .. } => .Some((0u32, 1u32))
+        Instr.RefNull { .. } => .Some((0u32, 1u32))
+        Instr.RefFunc { .. } => .Some((0u32, 1u32))
+        Instr.RefIsNull => .Some((1u32, 1u32))
+        Instr.I32Eqz => .Some((1u32, 1u32))
+        Instr.I64Eqz => .Some((1u32, 1u32))
+        Instr.I32Clz => .Some((1u32, 1u32))
+        Instr.I32Ctz => .Some((1u32, 1u32))
+        Instr.I32Popcnt => .Some((1u32, 1u32))
+        Instr.I64Clz => .Some((1u32, 1u32))
+        Instr.I64Ctz => .Some((1u32, 1u32))
+        Instr.I64Popcnt => .Some((1u32, 1u32))
+        Instr.F32Abs => .Some((1u32, 1u32))
+        Instr.F32Neg => .Some((1u32, 1u32))
+        Instr.F32Ceil => .Some((1u32, 1u32))
+        Instr.F32Floor => .Some((1u32, 1u32))
+        Instr.F32Trunc => .Some((1u32, 1u32))
+        Instr.F32Nearest => .Some((1u32, 1u32))
+        Instr.F32Sqrt => .Some((1u32, 1u32))
+        Instr.F64Abs => .Some((1u32, 1u32))
+        Instr.F64Neg => .Some((1u32, 1u32))
+        Instr.F64Ceil => .Some((1u32, 1u32))
+        Instr.F64Floor => .Some((1u32, 1u32))
+        Instr.F64Trunc => .Some((1u32, 1u32))
+        Instr.F64Nearest => .Some((1u32, 1u32))
+        Instr.F64Sqrt => .Some((1u32, 1u32))
+        Instr.I32WrapI64 => .Some((1u32, 1u32))
+        Instr.I64ExtendI32S => .Some((1u32, 1u32))
+        Instr.I64ExtendI32U => .Some((1u32, 1u32))
+        Instr.F32ConvertI32S => .Some((1u32, 1u32))
+        Instr.F32ConvertI32U => .Some((1u32, 1u32))
+        Instr.F32ConvertI64S => .Some((1u32, 1u32))
+        Instr.F32ConvertI64U => .Some((1u32, 1u32))
+        Instr.F32DemoteF64 => .Some((1u32, 1u32))
+        Instr.F64ConvertI32S => .Some((1u32, 1u32))
+        Instr.F64ConvertI32U => .Some((1u32, 1u32))
+        Instr.F64ConvertI64S => .Some((1u32, 1u32))
+        Instr.F64ConvertI64U => .Some((1u32, 1u32))
+        Instr.F64PromoteF32 => .Some((1u32, 1u32))
+        Instr.I32ReinterpretF32 => .Some((1u32, 1u32))
+        Instr.I64ReinterpretF64 => .Some((1u32, 1u32))
+        Instr.F32ReinterpretI32 => .Some((1u32, 1u32))
+        Instr.F64ReinterpretI64 => .Some((1u32, 1u32))
+        Instr.I32Extend8S => .Some((1u32, 1u32))
+        Instr.I32Extend16S => .Some((1u32, 1u32))
+        Instr.I64Extend8S => .Some((1u32, 1u32))
+        Instr.I64Extend16S => .Some((1u32, 1u32))
+        Instr.I64Extend32S => .Some((1u32, 1u32))
+        Instr.I32TruncSatF32S => .Some((1u32, 1u32))
+        Instr.I32TruncSatF32U => .Some((1u32, 1u32))
+        Instr.I32TruncSatF64S => .Some((1u32, 1u32))
+        Instr.I32TruncSatF64U => .Some((1u32, 1u32))
+        Instr.I64TruncSatF32S => .Some((1u32, 1u32))
+        Instr.I64TruncSatF32U => .Some((1u32, 1u32))
+        Instr.I64TruncSatF64S => .Some((1u32, 1u32))
+        Instr.I64TruncSatF64U => .Some((1u32, 1u32))
+        Instr.I32Eq => .Some((2u32, 1u32))
+        Instr.I32Ne => .Some((2u32, 1u32))
+        Instr.I32LtS => .Some((2u32, 1u32))
+        Instr.I32LtU => .Some((2u32, 1u32))
+        Instr.I32GtS => .Some((2u32, 1u32))
+        Instr.I32GtU => .Some((2u32, 1u32))
+        Instr.I32LeS => .Some((2u32, 1u32))
+        Instr.I32LeU => .Some((2u32, 1u32))
+        Instr.I32GeS => .Some((2u32, 1u32))
+        Instr.I32GeU => .Some((2u32, 1u32))
+        Instr.I64Eq => .Some((2u32, 1u32))
+        Instr.I64Ne => .Some((2u32, 1u32))
+        Instr.I64LtS => .Some((2u32, 1u32))
+        Instr.I64LtU => .Some((2u32, 1u32))
+        Instr.I64GtS => .Some((2u32, 1u32))
+        Instr.I64GtU => .Some((2u32, 1u32))
+        Instr.I64LeS => .Some((2u32, 1u32))
+        Instr.I64LeU => .Some((2u32, 1u32))
+        Instr.I64GeS => .Some((2u32, 1u32))
+        Instr.I64GeU => .Some((2u32, 1u32))
+        Instr.F32Eq => .Some((2u32, 1u32))
+        Instr.F32Ne => .Some((2u32, 1u32))
+        Instr.F32Lt => .Some((2u32, 1u32))
+        Instr.F32Gt => .Some((2u32, 1u32))
+        Instr.F32Le => .Some((2u32, 1u32))
+        Instr.F32Ge => .Some((2u32, 1u32))
+        Instr.F64Eq => .Some((2u32, 1u32))
+        Instr.F64Ne => .Some((2u32, 1u32))
+        Instr.F64Lt => .Some((2u32, 1u32))
+        Instr.F64Gt => .Some((2u32, 1u32))
+        Instr.F64Le => .Some((2u32, 1u32))
+        Instr.F64Ge => .Some((2u32, 1u32))
+        Instr.I32Add => .Some((2u32, 1u32))
+        Instr.I32Sub => .Some((2u32, 1u32))
+        Instr.I32Mul => .Some((2u32, 1u32))
+        Instr.I32And => .Some((2u32, 1u32))
+        Instr.I32Or => .Some((2u32, 1u32))
+        Instr.I32Xor => .Some((2u32, 1u32))
+        Instr.I32Shl => .Some((2u32, 1u32))
+        Instr.I32ShrS => .Some((2u32, 1u32))
+        Instr.I32ShrU => .Some((2u32, 1u32))
+        Instr.I32Rotl => .Some((2u32, 1u32))
+        Instr.I32Rotr => .Some((2u32, 1u32))
+        Instr.I64Add => .Some((2u32, 1u32))
+        Instr.I64Sub => .Some((2u32, 1u32))
+        Instr.I64Mul => .Some((2u32, 1u32))
+        Instr.I64And => .Some((2u32, 1u32))
+        Instr.I64Or => .Some((2u32, 1u32))
+        Instr.I64Xor => .Some((2u32, 1u32))
+        Instr.I64Shl => .Some((2u32, 1u32))
+        Instr.I64ShrS => .Some((2u32, 1u32))
+        Instr.I64ShrU => .Some((2u32, 1u32))
+        Instr.I64Rotl => .Some((2u32, 1u32))
+        Instr.I64Rotr => .Some((2u32, 1u32))
+        Instr.F32Add => .Some((2u32, 1u32))
+        Instr.F32Sub => .Some((2u32, 1u32))
+        Instr.F32Mul => .Some((2u32, 1u32))
+        Instr.F32Div => .Some((2u32, 1u32))
+        Instr.F32Min => .Some((2u32, 1u32))
+        Instr.F32Max => .Some((2u32, 1u32))
+        Instr.F32Copysign => .Some((2u32, 1u32))
+        Instr.F64Add => .Some((2u32, 1u32))
+        Instr.F64Sub => .Some((2u32, 1u32))
+        Instr.F64Mul => .Some((2u32, 1u32))
+        Instr.F64Div => .Some((2u32, 1u32))
+        Instr.F64Min => .Some((2u32, 1u32))
+        Instr.F64Max => .Some((2u32, 1u32))
+        Instr.F64Copysign => .Some((2u32, 1u32))
+        _ => .None
+    }
+}
+
+// Emit a `Drop` onto `out`, peeling away pure value-producing instructions
+// strictly when it reduces instruction count / byte size.
+priv fn emit_drop_peeled(mut out: Vec<Instr>) -> bool {
+    let changed = false
+    let pending: u32 = 1
+    while pending > 0 {
+        if out.is_empty() {
+            out.push(Instr.Drop)
+            pending -= 1
+            continue
+        }
+        let top = out[out.len() - 1]
+        // local.tee $x; drop -> local.set $x (saves 1 byte!)
+        if top is Instr.LocalTee { idx } {
+            out[out.len() - 1] = Instr.LocalSet { idx }
+            pending -= 1
+            changed = true
+            continue
+        }
+        if is_pure_leaf(top) {
+            let _ = pop_instr(mut out)
+            pending -= 1
+            changed = true
+            continue
+        }
+        if instr_is_pure(top) {
+            if pure_stack_delta(top) is .Some((pops, pushes)) {
+                if pops == 1 && pushes == 1 {
+                    let _ = pop_instr(mut out)
+                    changed = true
+                    continue
+                }
+                // Only peel a 2->1 pure op if its top operand is a pure leaf
+                // (so popping both eliminates at least 2 ops and never bloats drops!)
+                if pops == 2 && pushes == 1 && out.len() >= 2 && is_pure_leaf(out[out.len() - 2]) {
+                    let _ = pop_instr(mut out)
+                    let _ = pop_instr(mut out)
+                    changed = true
+                    continue
+                }
+                // Peel pure Select if both value arms or cond is pure leaf
+                if pops == 3 && pushes == 1 && out.len() >= 4
+                    && is_pure_leaf(out[out.len() - 2])
+                    && is_pure_leaf(out[out.len() - 3])
+                    && is_pure_leaf(out[out.len() - 4])
+                {
+                    let _ = pop_instr(mut out)
+                    let _ = pop_instr(mut out)
+                    let _ = pop_instr(mut out)
+                    let _ = pop_instr(mut out)
+                    pending -= 1
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push(Instr.Drop)
+        pending -= 1
+    }
+    changed
+}
+
+// Pass 1: Prune unreachable instructions after unconditional control transfer
+// (`unreachable`, `br`, `br_table`, `return`), strip `nop`, fold constant `if`,
+// and peel pure `drop`.
+pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n <= 1 {
+        return false
+    }
+
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+
+    // unreachable_skip_depth > 0 means we are skipping dead code inside a
+    // block/arm; `skip_nest` counts nested blocks inside the skipped region.
+    let skipping = false
+    let skip_nest: u32 = 0
+
+    let i: u64 = 0
+    while i < n {
+        let op = code[i]
+        if skipping {
+            match op {
+                Instr.Block { .. } => { skip_nest += 1; changed = true }
+                Instr.Loop { .. } => { skip_nest += 1; changed = true }
+                Instr.If { .. } => { skip_nest += 1; changed = true }
+                Instr.Else => {
+                    if skip_nest == 0 {
+                        skipping = false
+                        out.push(Instr.Else)
+                    } else {
+                        changed = true
+                    }
+                }
+                Instr.End => {
+                    if skip_nest == 0 {
+                        skipping = false
+                        out.push(Instr.End)
+                    } else {
+                        skip_nest -= 1
+                        changed = true
+                    }
+                }
+                _ => { changed = true }
+            }
+            i += 1
+            continue
+        }
+
+        // Remove Nop
+        if op == Instr.Nop {
+            changed = true
+            i += 1
+            continue
+        }
+
+        // Constant `if`: `i32.const k; if bt <then> [else <else>] end`
+        if op is Instr.If { bt } && !out.is_empty() && out[out.len() - 1] is Instr.I32Const { v } {
+            let end_pc = bmap.match_end[i]
+            if end_pc != NO_INDEX {
+                let else_pc = bmap.match_else[i]
+                let _ = pop_instr(mut out)
+                if v != 0 {
+                    // Take then-arm wrapped in Block { bt } to preserve branch depths!
+                    out.push(Instr.Block { bt })
+                    let stop = if else_pc != NO_INDEX { else_pc.to_u64() } else { end_pc.to_u64() }
+                    let k = i + 1
+                    while k < stop {
+                        out.push(code[k])
+                        k += 1
+                    }
+                    out.push(Instr.End)
+                    i = end_pc.to_u64() + 1
+                    changed = true
+                    continue
+                } else {
+                    if else_pc != NO_INDEX {
+                        out.push(Instr.Block { bt })
+                        let k = else_pc.to_u64() + 1
+                        while k < end_pc.to_u64() {
+                            out.push(code[k])
+                            k += 1
+                        }
+                        out.push(Instr.End)
+                        i = end_pc.to_u64() + 1
+                        changed = true
+                        continue
+                    } else if bt == BlockType.Empty {
+                        // Dead empty-else void if -> delete entirely!
+                        i = end_pc.to_u64() + 1
+                        changed = true
+                        continue
+                    } else {
+                        // Restore const if non-empty block type without else (shouldn't happen in valid Wasm)
+                        out.push(Instr.I32Const { v })
+                    }
+                }
+            }
+        }
+
+        // Pure drop peeling & local.tee; drop -> local.set
+        if op == Instr.Drop {
+            if emit_drop_peeled(mut out) {
+                changed = true
+            }
+            i += 1
+            continue
+        }
+
+        // Check empty structured blocks upon hitting End
+        if op == Instr.End && !out.is_empty() {
+            let prev = out[out.len() - 1]
+            // Empty void Block or Loop: `block (empty) end` / `loop (empty) end`
+            if prev == (Instr.Block { bt: BlockType.Empty }) || prev == (Instr.Loop { bt: BlockType.Empty }) {
+                let _ = pop_instr(mut out)
+                changed = true
+                i += 1
+                continue
+            }
+            // Empty void If (no else): `if (empty) end` -> drop condition
+            if prev == (Instr.If { bt: BlockType.Empty }) {
+                let _ = pop_instr(mut out)
+                let _ = emit_drop_peeled(mut out)
+                changed = true
+                i += 1
+                continue
+            }
+            // Empty Else arm: `... else end`
+            if prev == Instr.Else {
+                // Check if then-arm was ALSO empty: `if (empty) else end` -> drop condition
+                if out.len() >= 2 && out[out.len() - 2] == (Instr.If { bt: BlockType.Empty }) {
+                    let _ = pop_instr(mut out)
+                    let _ = pop_instr(mut out)
+                    let _ = emit_drop_peeled(mut out)
+                    changed = true
+                    i += 1
+                    continue
+                }
+                // Non-empty then-arm with empty else-arm: drop `else` (only valid when void!)
+                // Check matching `if` blocktype by scanning back? Wait: in valid Wasm,
+                // an empty `else` arm can ONLY exist if the `if` has 0 results and 0 params
+                // (or params == results, in which case `else` is identity — wait: if params > 0
+                // and params == results, `if (param i32) (result i32) ... else end` NEEDS `else`
+                // because Wasm forbids omitting `else` when `params != results` or even when
+                // `results > 0`!). Actually Wasm spec forbids omitting `else` unless `params == results`
+                // AND wait: in Wasm 1.0/multi-value, an `if` without `else` MUST have `params == results`
+                // (in fact `empty` type `[] -> []` in MVP, `[t*] -> [t*]` in multi-value).
+                // Checking `open_pc` via `bmap` guarantees we only strip empty `else` on `BlockType.Empty`!
+                let open_pc = bmap.match_open[i]
+                if open_pc != NO_INDEX && code[open_pc.to_u64()] == (Instr.If { bt: BlockType.Empty }) {
+                    let _ = pop_instr(mut out)
+                    out.push(Instr.End)
+                    changed = true
+                    i += 1
+                    continue
+                }
+            }
+        }
+
+        out.push(op)
+        if instr_is_terminator(op) {
+            skipping = true
+            skip_nest = 0
+        }
+        i += 1
+    }
+
+    // Second quick linear scan: collapse `if (empty) else <non-empty> end` -> `i32.eqz; if (empty) <non-empty> end`
+    let mlen = out.len()
+    let has_empty_then = for j in 0..mlen {
+        if out[j] == (Instr.If { bt: BlockType.Empty }) && j + 1 < mlen && out[j + 1] == Instr.Else {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_empty_then {
+        let out2: Vec<Instr> = Vec.with_capacity<Instr>(mlen)
+        let j: u64 = 0
+        while j < mlen {
+            if out[j] == (Instr.If { bt: BlockType.Empty }) && j + 1 < mlen && out[j + 1] == Instr.Else {
+                // Negate condition on top of out2 cleanly
+                if !out2.is_empty() && out2[out2.len() - 1] == Instr.I32Eqz {
+                    let _ = pop_instr(mut out2)
+                } else if !out2.is_empty() && invert_int_cmp(out2[out2.len() - 1]) is .Some(inv) {
+                    out2[out2.len() - 1] = inv
+                } else {
+                    out2.push(Instr.I32Eqz)
+                }
+                out2.push(Instr.If { bt: BlockType.Empty })
+                changed = true
+                j += 2
+                continue
+            }
+            out2.push(out[j])
+            j += 1
+        }
+        func.code = move out2
+        return changed
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+pub fn run_vacuum_dce(mut m: Module) -> bool {
+    let any_changed = false
+    for f in mut m.funcs {
+        // Up to 2 passes per function so folding a constant `if` or emptying a block
+        // immediately cleans up any newly exposed dead code or drops.
+        if vacuum_pass_once(mut f) {
+            any_changed = true
+            let _ = vacuum_pass_once(mut f)
+        }
+    }
+    any_changed
+}

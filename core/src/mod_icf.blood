@@ -1,0 +1,837 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Pass 4: Fixed-Point Identical Code Folding (Duplicate Function Elimination)
+// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+//
+// Features:
+//   - Fast 64-bit FNV-1a structural hashing with @overflow(wrap)
+//   - Deterministic sort-based bucketing (O(N log N), zero HashMap nondeterminism)
+//   - Exact structural verification including all auxiliary payload tables
+//     (br_tables, v128_consts, simd_mem, select_types) and canonical FuncType
+//   - Self-recursive isomorphism: merges identical self-recursive functions!
+//   - Fixed-point iteration: merging leaf duplicates exposes caller duplicates!
+// ============================================================================
+
+priv const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325
+priv const FNV_PRIME: u64 = 0x0000_0100_0000_01B3
+priv const SELF_FUNC_SENTINEL: u32 = 0xFFFF_FFFE
+
+@overflow(wrap)
+priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn hash_blocktype(h0: u64, bt: BlockType, types: Vec<FuncType>) -> u64 {
+    match bt {
+        BlockType.Empty => fnv_mix_u64(h0, 1)
+        BlockType.Value { vt } => fnv_mix_u64(fnv_mix_u64(h0, 2), val_type_byte(vt).to_u64())
+        BlockType.TypeIdx { idx } => {
+            let h = fnv_mix_u64(h0, 3)
+            if idx.to_u64() < types.len() {
+                let ft = types[idx.to_u64()]
+                h = fnv_mix_u64(h, ft.params.len())
+                for i in 0..ft.params.len() { h = fnv_mix_u64(h, val_type_byte(ft.params[i]).to_u64()) }
+                h = fnv_mix_u64(h, ft.results.len())
+                for i in 0..ft.results.len() { h = fnv_mix_u64(h, val_type_byte(ft.results[i]).to_u64()) }
+                h
+            } else {
+                fnv_mix_u64(h, idx.to_u64())
+            }
+        }
+    }
+}
+
+priv fn blocktype_structurally_eq(a: BlockType, b: BlockType, types: Vec<FuncType>) -> bool {
+    if a == b {
+        return true
+    }
+    if a is BlockType.TypeIdx { idx: ia } {
+        if b is BlockType.TypeIdx { idx: ib } {
+            if ia.to_u64() < types.len() && ib.to_u64() < types.len() {
+                return func_type_eq(types[ia.to_u64()], types[ib.to_u64()])
+            }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<FuncType>) -> u64 {
+    match op {
+        Instr.Unreachable => fnv_mix_u64(h0, 0x00)
+        Instr.Nop => fnv_mix_u64(h0, 0x01)
+        Instr.Block { bt } => hash_blocktype(fnv_mix_u64(h0, 0x02), bt, types)
+        Instr.Loop { bt } => hash_blocktype(fnv_mix_u64(h0, 0x03), bt, types)
+        Instr.If { bt } => hash_blocktype(fnv_mix_u64(h0, 0x04), bt, types)
+        Instr.Else => fnv_mix_u64(h0, 0x05)
+        Instr.End => fnv_mix_u64(h0, 0x0B)
+        Instr.Br { depth } => fnv_mix_u64(fnv_mix_u64(h0, 0x0C), depth.to_u64())
+        Instr.BrIf { depth } => fnv_mix_u64(fnv_mix_u64(h0, 0x0D), depth.to_u64())
+        Instr.BrTable { table_idx, default_depth } => {
+            let h = fnv_mix_u64(fnv_mix_u64(h0, 0x0E), default_depth.to_u64())
+            let targets = f.br_tables[table_idx.to_u64()]
+            h = fnv_mix_u64(h, targets.len())
+            for i in 0..targets.len() { h = fnv_mix_u64(h, targets[i].to_u64()) }
+            h
+        }
+        Instr.Return => fnv_mix_u64(h0, 0x0F)
+        Instr.Call { func_idx } => {
+            let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
+            fnv_mix_u64(fnv_mix_u64(h0, 0x10), norm.to_u64())
+        }
+        Instr.CallIndirect { type_idx, table_idx } => {
+            let h = hash_blocktype(fnv_mix_u64(h0, 0x11), BlockType.TypeIdx { idx: type_idx }, types)
+            fnv_mix_u64(h, table_idx.to_u64())
+        }
+        Instr.Drop => fnv_mix_u64(h0, 0x1A)
+        Instr.Select => fnv_mix_u64(h0, 0x1B)
+        Instr.SelectTyped { idx } => {
+            let h = fnv_mix_u64(h0, 0x1C)
+            let vts = f.select_types[idx.to_u64()]
+            h = fnv_mix_u64(h, vts.len())
+            for i in 0..vts.len() { h = fnv_mix_u64(h, val_type_byte(vts[i]).to_u64()) }
+            h
+        }
+        Instr.LocalGet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x20), idx.to_u64())
+        Instr.LocalSet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x21), idx.to_u64())
+        Instr.LocalTee { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x22), idx.to_u64())
+        Instr.GlobalGet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x23), idx.to_u64())
+        Instr.GlobalSet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x24), idx.to_u64())
+        Instr.TableGet { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x25), table_idx.to_u64())
+        Instr.TableSet { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x26), table_idx.to_u64())
+        Instr.I32Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x28), align.to_u64()), offset.to_u64())
+        Instr.I64Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x29), align.to_u64()), offset.to_u64())
+        Instr.F32Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2A), align.to_u64()), offset.to_u64())
+        Instr.F64Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2B), align.to_u64()), offset.to_u64())
+        Instr.I32Load8S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2C), align.to_u64()), offset.to_u64())
+        Instr.I32Load8U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2D), align.to_u64()), offset.to_u64())
+        Instr.I32Load16S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2E), align.to_u64()), offset.to_u64())
+        Instr.I32Load16U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2F), align.to_u64()), offset.to_u64())
+        Instr.I64Load8S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x30), align.to_u64()), offset.to_u64())
+        Instr.I64Load8U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x31), align.to_u64()), offset.to_u64())
+        Instr.I64Load16S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x32), align.to_u64()), offset.to_u64())
+        Instr.I64Load16U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x33), align.to_u64()), offset.to_u64())
+        Instr.I64Load32S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x34), align.to_u64()), offset.to_u64())
+        Instr.I64Load32U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x35), align.to_u64()), offset.to_u64())
+        Instr.I32Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x36), align.to_u64()), offset.to_u64())
+        Instr.I64Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x37), align.to_u64()), offset.to_u64())
+        Instr.F32Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x38), align.to_u64()), offset.to_u64())
+        Instr.F64Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x39), align.to_u64()), offset.to_u64())
+        Instr.I32Store8 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3A), align.to_u64()), offset.to_u64())
+        Instr.I32Store16 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3B), align.to_u64()), offset.to_u64())
+        Instr.I64Store8 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3C), align.to_u64()), offset.to_u64())
+        Instr.I64Store16 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3D), align.to_u64()), offset.to_u64())
+        Instr.I64Store32 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3E), align.to_u64()), offset.to_u64())
+        Instr.MemorySize { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x3F), mem_idx.to_u64())
+        Instr.MemoryGrow { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x40), mem_idx.to_u64())
+        Instr.I32Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 0x41), v.to_u32().to_u64())
+        Instr.I64Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 0x42), v.to_u64())
+        Instr.F32Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x43), bits.to_u64())
+        Instr.F64Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x44), bits)
+        Instr.RefNull { rt } => fnv_mix_u64(fnv_mix_u64(h0, 0xD0), val_type_byte(rt).to_u64())
+        Instr.RefIsNull => fnv_mix_u64(h0, 0xD1)
+        Instr.RefFunc { func_idx } => {
+            let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
+            fnv_mix_u64(fnv_mix_u64(h0, 0xD2), norm.to_u64())
+        }
+        Instr.MemoryInit { data_idx, mem_idx } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC08), data_idx.to_u64()), mem_idx.to_u64())
+        Instr.DataDrop { data_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC09), data_idx.to_u64())
+        Instr.MemoryCopy { dst_mem, src_mem } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0A), dst_mem.to_u64()), src_mem.to_u64())
+        Instr.MemoryFill { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC0B), mem_idx.to_u64())
+        Instr.TableInit { elem_idx, table_idx } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0C), elem_idx.to_u64()), table_idx.to_u64())
+        Instr.ElemDrop { elem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC0D), elem_idx.to_u64())
+        Instr.TableCopy { dst_table, src_table } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0E), dst_table.to_u64()), src_table.to_u64())
+        Instr.TableGrow { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC0F), table_idx.to_u64())
+        Instr.TableSize { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC10), table_idx.to_u64())
+        Instr.TableFill { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC11), table_idx.to_u64())
+        Instr.SimdOp { sub } => fnv_mix_u64(fnv_mix_u64(h0, 0xFD01), sub.to_u64())
+        Instr.SimdConst { sub, idx } => {
+            let c = f.v128_consts[idx.to_u64()]
+            fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFD02), sub.to_u64()), c.lo), c.hi)
+        }
+        Instr.SimdLane { sub, lane } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFD03), sub.to_u64()), lane.to_u64())
+        Instr.SimdMem { sub, aux_idx } => {
+            let ma = f.simd_mem[aux_idx.to_u64()]
+            fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFD04), sub.to_u64()), ma.align.to_u64()), ma.offset.to_u64())
+        }
+        Instr.SimdMemLane { sub, aux_idx } => {
+            let ma = f.simd_mem[aux_idx.to_u64()]
+            fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFD05), sub.to_u64()), ma.align.to_u64()), ma.offset.to_u64()), ma.lane.to_u64())
+        }
+        // Remaining 0-immediate numeric/comparison/conversion ops:
+        _ => fnv_mix_u64(h0, zero_imm_op_tag(op))
+    }
+}
+
+priv fn zero_imm_op_tag(op: Instr) -> u64 {
+    match op {
+        Instr.I32Eqz => 0x45
+        Instr.I32Eq => 0x46
+        Instr.I32Ne => 0x47
+        Instr.I32LtS => 0x48
+        Instr.I32LtU => 0x49
+        Instr.I32GtS => 0x4A
+        Instr.I32GtU => 0x4B
+        Instr.I32LeS => 0x4C
+        Instr.I32LeU => 0x4D
+        Instr.I32GeS => 0x4E
+        Instr.I32GeU => 0x4F
+        Instr.I64Eqz => 0x50
+        Instr.I64Eq => 0x51
+        Instr.I64Ne => 0x52
+        Instr.I64LtS => 0x53
+        Instr.I64LtU => 0x54
+        Instr.I64GtS => 0x55
+        Instr.I64GtU => 0x56
+        Instr.I64LeS => 0x57
+        Instr.I64LeU => 0x58
+        Instr.I64GeS => 0x59
+        Instr.I64GeU => 0x5A
+        Instr.F32Eq => 0x5B
+        Instr.F32Ne => 0x5C
+        Instr.F32Lt => 0x5D
+        Instr.F32Gt => 0x5E
+        Instr.F32Le => 0x5F
+        Instr.F32Ge => 0x60
+        Instr.F64Eq => 0x61
+        Instr.F64Ne => 0x62
+        Instr.F64Lt => 0x63
+        Instr.F64Gt => 0x64
+        Instr.F64Le => 0x65
+        Instr.F64Ge => 0x66
+        Instr.I32Clz => 0x67
+        Instr.I32Ctz => 0x68
+        Instr.I32Popcnt => 0x69
+        Instr.I32Add => 0x6A
+        Instr.I32Sub => 0x6B
+        Instr.I32Mul => 0x6C
+        Instr.I32DivS => 0x6D
+        Instr.I32DivU => 0x6E
+        Instr.I32RemS => 0x6F
+        Instr.I32RemU => 0x70
+        Instr.I32And => 0x71
+        Instr.I32Or => 0x72
+        Instr.I32Xor => 0x73
+        Instr.I32Shl => 0x74
+        Instr.I32ShrS => 0x75
+        Instr.I32ShrU => 0x76
+        Instr.I32Rotl => 0x77
+        Instr.I32Rotr => 0x78
+        Instr.I64Clz => 0x79
+        Instr.I64Ctz => 0x7A
+        Instr.I64Popcnt => 0x7B
+        Instr.I64Add => 0x7C
+        Instr.I64Sub => 0x7D
+        Instr.I64Mul => 0x7E
+        Instr.I64DivS => 0x7F
+        Instr.I64DivU => 0x80
+        Instr.I64RemS => 0x81
+        Instr.I64RemU => 0x82
+        Instr.I64And => 0x83
+        Instr.I64Or => 0x84
+        Instr.I64Xor => 0x85
+        Instr.I64Shl => 0x86
+        Instr.I64ShrS => 0x87
+        Instr.I64ShrU => 0x88
+        Instr.I64Rotl => 0x89
+        Instr.I64Rotr => 0x8A
+        Instr.F32Abs => 0x8B
+        Instr.F32Neg => 0x8C
+        Instr.F32Ceil => 0x8D
+        Instr.F32Floor => 0x8E
+        Instr.F32Trunc => 0x8F
+        Instr.F32Nearest => 0x90
+        Instr.F32Sqrt => 0x91
+        Instr.F32Add => 0x92
+        Instr.F32Sub => 0x93
+        Instr.F32Mul => 0x94
+        Instr.F32Div => 0x95
+        Instr.F32Min => 0x96
+        Instr.F32Max => 0x97
+        Instr.F32Copysign => 0x98
+        Instr.F64Abs => 0x99
+        Instr.F64Neg => 0x9A
+        Instr.F64Ceil => 0x9B
+        Instr.F64Floor => 0x9C
+        Instr.F64Trunc => 0x9D
+        Instr.F64Nearest => 0x9E
+        Instr.F64Sqrt => 0x9F
+        Instr.F64Add => 0xA0
+        Instr.F64Sub => 0xA1
+        Instr.F64Mul => 0xA2
+        Instr.F64Div => 0xA3
+        Instr.F64Min => 0xA4
+        Instr.F64Max => 0xA5
+        Instr.F64Copysign => 0xA6
+        Instr.I32WrapI64 => 0xA7
+        Instr.I32TruncF32S => 0xA8
+        Instr.I32TruncF32U => 0xA9
+        Instr.I32TruncF64S => 0xAA
+        Instr.I32TruncF64U => 0xAB
+        Instr.I64ExtendI32S => 0xAC
+        Instr.I64ExtendI32U => 0xAD
+        Instr.I64TruncF32S => 0xAE
+        Instr.I64TruncF32U => 0xAF
+        Instr.I64TruncF64S => 0xB0
+        Instr.I64TruncF64U => 0xB1
+        Instr.F32ConvertI32S => 0xB2
+        Instr.F32ConvertI32U => 0xB3
+        Instr.F32ConvertI64S => 0xB4
+        Instr.F32ConvertI64U => 0xB5
+        Instr.F32DemoteF64 => 0xB6
+        Instr.F64ConvertI32S => 0xB7
+        Instr.F64ConvertI32U => 0xB8
+        Instr.F64ConvertI64S => 0xB9
+        Instr.F64ConvertI64U => 0xBA
+        Instr.F64PromoteF32 => 0xBB
+        Instr.I32ReinterpretF32 => 0xBC
+        Instr.I64ReinterpretF64 => 0xBD
+        Instr.F32ReinterpretI32 => 0xBE
+        Instr.F64ReinterpretI64 => 0xBF
+        Instr.I32Extend8S => 0xC0
+        Instr.I32Extend16S => 0xC1
+        Instr.I64Extend8S => 0xC2
+        Instr.I64Extend16S => 0xC3
+        Instr.I64Extend32S => 0xC4
+        Instr.I32TruncSatF32S => 0xFC00
+        Instr.I32TruncSatF32U => 0xFC01
+        Instr.I32TruncSatF64S => 0xFC02
+        Instr.I32TruncSatF64U => 0xFC03
+        Instr.I64TruncSatF32S => 0xFC04
+        Instr.I64TruncSatF32U => 0xFC05
+        Instr.I64TruncSatF64S => 0xFC06
+        Instr.I64TruncSatF64U => 0xFC07
+        _ => 0xDEAD
+    }
+}
+
+@overflow(wrap)
+priv fn hash_func_body(m: Module, def_i: u64, num_imp: u32) -> u64 {
+    let f = m.funcs[def_i]
+    let self_idx = num_imp + def_i.to_u32()
+    let h = FNV_OFFSET
+    h = hash_blocktype(h, BlockType.TypeIdx { idx: f.type_idx }, m.types)
+    h = fnv_mix_u64(h, f.locals.len())
+    for i in 0..f.locals.len() {
+        h = fnv_mix_u64(h, val_type_byte(f.locals[i]).to_u64())
+    }
+    h = fnv_mix_u64(h, f.code.len())
+    for i in 0..f.code.len() {
+        h = hash_instr(h, f.code[i], self_idx, f, m.types)
+    }
+    h
+}
+
+priv fn instr_structurally_eq(
+    op_a: Instr,
+    op_b: Instr,
+    idx_a: u32,
+    idx_b: u32,
+    fa: FuncBody,
+    fb: FuncBody,
+    types: Vec<FuncType>,
+) -> bool {
+    match op_a {
+        Instr.Call { func_idx: ca } => {
+            if op_b is Instr.Call { func_idx: cb } {
+                let na = if ca == idx_a { SELF_FUNC_SENTINEL } else { ca }
+                let nb = if cb == idx_b { SELF_FUNC_SENTINEL } else { cb }
+                return na == nb
+            }
+            return false
+        }
+        Instr.RefFunc { func_idx: ra } => {
+            if op_b is Instr.RefFunc { func_idx: rb } {
+                let na = if ra == idx_a { SELF_FUNC_SENTINEL } else { ra }
+                let nb = if rb == idx_b { SELF_FUNC_SENTINEL } else { rb }
+                return na == nb
+            }
+            return false
+        }
+        Instr.Block { bt: ba } => {
+            if op_b is Instr.Block { bt: bb } {
+                return blocktype_structurally_eq(ba, bb, types)
+            }
+            return false
+        }
+        Instr.Loop { bt: ba } => {
+            if op_b is Instr.Loop { bt: bb } {
+                return blocktype_structurally_eq(ba, bb, types)
+            }
+            return false
+        }
+        Instr.If { bt: ba } => {
+            if op_b is Instr.If { bt: bb } {
+                return blocktype_structurally_eq(ba, bb, types)
+            }
+            return false
+        }
+        Instr.CallIndirect { type_idx: ta, table_idx: tbl_a } => {
+            if op_b is Instr.CallIndirect { type_idx: tb, table_idx: tbl_b } {
+                return tbl_a == tbl_b && blocktype_structurally_eq(
+                    BlockType.TypeIdx { idx: ta },
+                    BlockType.TypeIdx { idx: tb },
+                    types,
+                )
+            }
+            return false
+        }
+        Instr.BrTable { table_idx: ta, default_depth: da } => {
+            if op_b is Instr.BrTable { table_idx: tb, default_depth: db } {
+                if da != db { return false }
+                let la = fa.br_tables[ta.to_u64()]
+                let lb = fb.br_tables[tb.to_u64()]
+                if la.len() != lb.len() { return false }
+                for k in 0..la.len() {
+                    if la[k] != lb[k] { return false }
+                }
+                return true
+            }
+            return false
+        }
+        Instr.SelectTyped { idx: ia } => {
+            if op_b is Instr.SelectTyped { idx: ib } {
+                let la = fa.select_types[ia.to_u64()]
+                let lb = fb.select_types[ib.to_u64()]
+                if la.len() != lb.len() { return false }
+                for k in 0..la.len() {
+                    if la[k] != lb[k] { return false }
+                }
+                return true
+            }
+            return false
+        }
+        Instr.SimdConst { sub: sa, idx: ia } => {
+            if op_b is Instr.SimdConst { sub: sb, idx: ib } {
+                if sa != sb { return false }
+                return fa.v128_consts[ia.to_u64()] == fb.v128_consts[ib.to_u64()]
+            }
+            return false
+        }
+        Instr.SimdMem { sub: sa, aux_idx: ia } => {
+            if op_b is Instr.SimdMem { sub: sb, aux_idx: ib } {
+                if sa != sb { return false }
+                return fa.simd_mem[ia.to_u64()] == fb.simd_mem[ib.to_u64()]
+            }
+            return false
+        }
+        Instr.SimdMemLane { sub: sa, aux_idx: ia } => {
+            if op_b is Instr.SimdMemLane { sub: sb, aux_idx: ib } {
+                if sa != sb { return false }
+                return fa.simd_mem[ia.to_u64()] == fb.simd_mem[ib.to_u64()]
+            }
+            return false
+        }
+        _ => op_a == op_b
+    }
+}
+
+priv fn func_bodies_identical(m: Module, def_a: u64, def_b: u64, num_imp: u32) -> bool {
+    let fa = m.funcs[def_a]
+    let fb = m.funcs[def_b]
+    if fa.code.len() != fb.code.len() || fa.locals.len() != fb.locals.len() {
+        return false
+    }
+    if fa.type_idx != fb.type_idx {
+        if fa.type_idx.to_u64() >= m.types.len() || fb.type_idx.to_u64() >= m.types.len() {
+            return false
+        }
+        if !func_type_eq(m.types[fa.type_idx.to_u64()], m.types[fb.type_idx.to_u64()]) {
+            return false
+        }
+    }
+    for i in 0..fa.locals.len() {
+        if fa.locals[i] != fb.locals[i] {
+            return false
+        }
+    }
+    let idx_a = num_imp + def_a.to_u32()
+    let idx_b = num_imp + def_b.to_u32()
+    for i in 0..fa.code.len() {
+        if !instr_structurally_eq(fa.code[i], fb.code[i], idx_a, idx_b, fa, fb, m.types) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pass_icf(mut m: Module) -> bool {
+    let any_changed = false
+    let num_imp = m.num_imported_funcs()
+
+    for _ in 0..6 {
+        let n_funcs = m.funcs.len()
+        if n_funcs <= 1 {
+            break
+        }
+
+        let hashes: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+        for i in 0..n_funcs {
+            hashes.push(hash_func_body(m, i, num_imp))
+        }
+
+        let order = sort_indices_asc_u64(hashes)
+        let canon_def: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+        for i in 0..n_funcs { canon_def.push(i.to_u32()) }
+
+        let merged_any = false
+        let start: u64 = 0
+        while start < n_funcs {
+            let h = hashes[order[start].to_u64()]
+            let end = start + 1
+            while end < n_funcs && hashes[order[end].to_u64()] == h {
+                end += 1
+            }
+            if end - start > 1 {
+                // Compare each member against earlier unique representatives in this hash bucket
+                let reps: Vec<u32> = []
+                for p in start..end {
+                    let cand = order[p]
+                    let matched = NO_INDEX
+                    for r in 0..reps.len() {
+                        let rep = reps[r]
+                        if func_bodies_identical(m, rep.to_u64(), cand.to_u64(), num_imp) {
+                            matched = rep
+                            break
+                        }
+                    }
+                    if matched != NO_INDEX {
+                        canon_def[cand.to_u64()] = matched
+                        merged_any = true
+                    } else {
+                        reps.push(cand)
+                    }
+                }
+            }
+            start = end
+        }
+
+        if !merged_any {
+            break
+        }
+
+        any_changed = true
+        // Compact surviving canonical functions and build full remap table
+        let total_f = num_imp.to_u64() + n_funcs
+        let surviving_new_idx: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+        for _ in 0..n_funcs { surviving_new_idx.push(NO_INDEX) }
+
+        let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs)
+        let next_idx = num_imp
+        for i in 0..n_funcs {
+            if canon_def[i] == i.to_u32() {
+                surviving_new_idx[i] = next_idx
+                next_idx += 1
+                new_funcs.push(clone_func_body(m.funcs[i]))
+            }
+        }
+
+        let func_map: Vec<u32> = Vec.with_capacity<u32>(total_f)
+        for i in 0..num_imp { func_map.push(i) }
+        for i in 0..n_funcs {
+            let rep = canon_def[i].to_u64()
+            func_map.push(surviving_new_idx[rep])
+        }
+
+        m.funcs = move new_funcs
+        remap_func_indices(mut m, func_map)
+    }
+
+    // Phase 2: Near-Identical Function Merging (Parameterized ICF)
+    // Merges skeleton-identical functions differing only at 1..6 constant immediates!
+    if merge_similar_funcs(mut m) {
+        any_changed = true
+    }
+
+    any_changed
+}
+
+// ============================================================================
+// Phase 2: Near-Identical Function Merging (Parameterized Constant-Diff ICF)
+// ============================================================================
+
+priv fn const_valtype_of(op: Instr) -> Option<ValType> {
+    match op {
+        Instr.I32Const { .. } => .Some(ValType.I32)
+        Instr.I64Const { .. } => .Some(ValType.I64)
+        Instr.F32Const { .. } => .Some(ValType.F32)
+        Instr.F64Const { .. } => .Some(ValType.F64)
+        _ => .None
+    }
+}
+
+@overflow(wrap)
+priv fn hash_func_skeleton(m: Module, def_i: u64) -> u64 {
+    let f = m.funcs[def_i]
+    let h = FNV_OFFSET
+    h = hash_blocktype(h, BlockType.TypeIdx { idx: f.type_idx }, m.types)
+    h = fnv_mix_u64(h, f.locals.len())
+    for i in 0..f.locals.len() {
+        h = fnv_mix_u64(h, val_type_byte(f.locals[i]).to_u64())
+    }
+    h = fnv_mix_u64(h, f.code.len())
+    for i in 0..f.code.len() {
+        let op = f.code[i]
+        match op {
+            Instr.I32Const { .. } => h = fnv_mix_u64(h, 0x4100_0001)
+            Instr.I64Const { .. } => h = fnv_mix_u64(h, 0x4200_0002)
+            Instr.F32Const { .. } => h = fnv_mix_u64(h, 0x4300_0003)
+            Instr.F64Const { .. } => h = fnv_mix_u64(h, 0x4400_0004)
+            _ => h = hash_instr(h, op, NO_INDEX, f, m.types)
+        }
+    }
+    h
+}
+
+priv fn instr_skeleton_eq(op_a: Instr, op_b: Instr, fa: FuncBody, fb: FuncBody, types: Vec<FuncType>) -> bool {
+    match op_a {
+        Instr.I32Const { .. } => op_b is Instr.I32Const { .. }
+        Instr.I64Const { .. } => op_b is Instr.I64Const { .. }
+        Instr.F32Const { .. } => op_b is Instr.F32Const { .. }
+        Instr.F64Const { .. } => op_b is Instr.F64Const { .. }
+        _ => instr_structurally_eq(op_a, op_b, NO_INDEX, NO_INDEX, fa, fb, types)
+    }
+}
+
+priv fn func_bodies_skeleton_eq(m: Module, def_a: u64, def_b: u64) -> bool {
+    let fa = m.funcs[def_a]
+    let fb = m.funcs[def_b]
+    if fa.code.len() != fb.code.len() || fa.locals.len() != fb.locals.len() {
+        return false
+    }
+    if fa.type_idx != fb.type_idx {
+        if fa.type_idx.to_u64() >= m.types.len() || fb.type_idx.to_u64() >= m.types.len() {
+            return false
+        }
+        if !func_type_eq(m.types[fa.type_idx.to_u64()], m.types[fb.type_idx.to_u64()]) {
+            return false
+        }
+    }
+    for i in 0..fa.locals.len() {
+        if fa.locals[i] != fb.locals[i] {
+            return false
+        }
+    }
+    for i in 0..fa.code.len() {
+        if !instr_skeleton_eq(fa.code[i], fb.code[i], fa, fb, m.types) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn func_code_encoded_bytes(f: FuncBody) -> u64 {
+    let sz: u64 = 0
+    for i in 0..f.code.len() {
+        sz += instr_encoded_size(f.code[i], f.br_tables, f.simd_mem, f.select_types)
+    }
+    sz
+}
+
+priv fn merge_similar_funcs(mut m: Module) -> bool {
+    let n_orig = m.funcs.len()
+    if n_orig <= 1 {
+        return false
+    }
+    let num_imp = m.num_imported_funcs()
+
+    let skel_hashes: Vec<u64> = Vec.with_capacity<u64>(n_orig)
+    for i in 0..n_orig {
+        skel_hashes.push(hash_func_skeleton(m, i))
+    }
+
+    let order = sort_indices_asc_u64(skel_hashes)
+    let visited: Vec<bool> = Vec.with_capacity<bool>(n_orig)
+    for _ in 0..n_orig { visited.push(false) }
+
+    let changed = false
+    let start: u64 = 0
+    while start < n_orig {
+        let h = skel_hashes[order[start].to_u64()]
+        let end = start + 1
+        while end < n_orig && skel_hashes[order[end].to_u64()] == h {
+            end += 1
+        }
+        if end - start >= 2 {
+            for p in start..end {
+                let rep = order[p].to_u64()
+                if visited[rep] { continue }
+                visited[rep] = true
+                // Skip very tiny functions (exact byte-savings guard below also verifies)
+                if m.funcs[rep].code.len() < 8 { continue }
+
+                let members: Vec<u64> = [rep]
+                for q in (p + 1)..end {
+                    let cand = order[q].to_u64()
+                    if !visited[cand] && func_bodies_skeleton_eq(m, rep, cand) {
+                        visited[cand] = true
+                        members.push(cand)
+                    }
+                }
+                if members.len() < 2 { continue }
+
+                let rep_f = m.funcs[rep]
+                let clen = rep_f.code.len()
+                let ft_idx = rep_f.type_idx.to_u64()
+                if ft_idx >= m.types.len() { continue }
+                let orig_params = m.types[ft_idx].params.clone()
+                let orig_results = m.types[ft_idx].results.clone()
+                let n_params = orig_params.len().to_u32()
+
+                // Find all instruction positions where members differ in constant values
+                let diff_pcs: Vec<u64> = []
+                for pc in 0..clen {
+                    let base_op = rep_f.code[pc]
+                    let differs = for mi in 1..members.len() {
+                        if m.funcs[members[mi]].code[pc] != base_op { break true }
+                    } else {
+                        false
+                    }
+                    if differs {
+                        diff_pcs.push(pc)
+                    }
+                }
+                if diff_pcs.is_empty() { continue }
+
+                // Deduplicate correlated constant columns (same value pattern across all members -> 1 param!)
+                let col_param: Vec<u32> = Vec.with_capacity<u32>(diff_pcs.len())
+                let unique_cols: Vec<u64> = []
+                let extra_vts: Vec<ValType> = []
+                let ok_types = for d_i in 0..diff_pcs.len() {
+                    let pc = diff_pcs[d_i]
+                    if const_valtype_of(rep_f.code[pc]) is .Some(vt) {
+                        let matched_col = NO_INDEX
+                        for u_i in 0..unique_cols.len() {
+                            let upc = unique_cols[u_i]
+                            let all_eq = for mi in 0..members.len() {
+                                let fmi = m.funcs[members[mi]]
+                                if fmi.code[pc] != fmi.code[upc] { break false }
+                            } else {
+                                true
+                            }
+                            if all_eq {
+                                matched_col = u_i.to_u32()
+                                break
+                            }
+                        }
+                        if matched_col != NO_INDEX {
+                            col_param.push(matched_col)
+                        } else {
+                            let cid = unique_cols.len().to_u32()
+                            unique_cols.push(pc)
+                            extra_vts.push(vt)
+                            col_param.push(cid)
+                        }
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                let max_extra: u64 = if clen >= 30 { 10 } else { 6 }
+                if !ok_types || unique_cols.is_empty() || unique_cols.len() > max_extra {
+                    continue
+                }
+                let n_extra = unique_cols.len().to_u32()
+                if n_params.to_u64() + n_extra.to_u64() + rep_f.locals.len() > 120 {
+                    continue
+                }
+
+                // Exact net-byte savings check before committing!
+                let k = members.len()
+                let helper_idx = num_imp + m.funcs.len().to_u32()
+                let call_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
+                let old_total: u64 = 0
+                let new_trampolines: u64 = 0
+                for mi in 0..k {
+                    let fmi = m.funcs[members[mi]]
+                    old_total += func_code_encoded_bytes(fmi) + 4
+                    let t_sz = n_params.to_u64() * 2 + call_sz + 1 + 3
+                    for ui in 0..unique_cols.len() {
+                        t_sz += dae_const_size(fmi.code[unique_cols[ui]])
+                    }
+                    new_trampolines += t_sz
+                }
+                let helper_sz = func_code_encoded_bytes(rep_f) + 5 + n_extra.to_u64()
+                if helper_sz + new_trampolines + 4 >= old_total {
+                    continue
+                }
+
+                // Build shared helper function H(orig_params..., extra_vts...) -> orig_results
+                let helper_params = orig_params.clone()
+                for ui in 0..extra_vts.len() {
+                    helper_params.push(extra_vts[ui])
+                }
+                let helper_type_idx = find_or_add_func_type(mut m, move helper_params, move orig_results)
+
+                let helper_body = clone_func_body(m.funcs[rep])
+                helper_body.type_idx = helper_type_idx
+                // Shift original non-param local indices (>= n_params) up by +n_extra
+                for pc in 0..helper_body.code.len() {
+                    match helper_body.code[pc] {
+                        Instr.LocalGet { idx } => {
+                            if idx >= n_params { helper_body.code[pc] = Instr.LocalGet { idx: idx + n_extra } }
+                        }
+                        Instr.LocalSet { idx } => {
+                            if idx >= n_params { helper_body.code[pc] = Instr.LocalSet { idx: idx + n_extra } }
+                        }
+                        Instr.LocalTee { idx } => {
+                            if idx >= n_params { helper_body.code[pc] = Instr.LocalTee { idx: idx + n_extra } }
+                        }
+                        _ => ()
+                    }
+                }
+                // Replace each differing constant pc with LocalGet(n_params + col_param)
+                for d_i in 0..diff_pcs.len() {
+                    let pc = diff_pcs[d_i]
+                    helper_body.code[pc] = Instr.LocalGet { idx: n_params + col_param[d_i] }
+                }
+
+                // Snapshot each member's unique constant values BEFORE replacing bodies
+                let member_consts: Vec<Vec<Instr>> = Vec.with_capacity<Vec<Instr>>(k)
+                for mi in 0..k {
+                    let fmi = m.funcs[members[mi]]
+                    let row: Vec<Instr> = Vec.with_capacity<Instr>(unique_cols.len())
+                    for ui in 0..unique_cols.len() {
+                        row.push(fmi.code[unique_cols[ui]])
+                    }
+                    member_consts.push(move row)
+                }
+
+                // Append helper and rewrite each member into a tiny trampoline
+                let actual_helper_idx = num_imp + m.funcs.len().to_u32()
+                m.funcs.push(move helper_body)
+
+                for mi in 0..k {
+                    let mdi = members[mi]
+                    let old_tidx = m.funcs[mdi].type_idx
+                    let t_code: Vec<Instr> = Vec.with_capacity<Instr>(n_params.to_u64() + unique_cols.len() + 2)
+                    for p_i in 0..n_params {
+                        t_code.push(Instr.LocalGet { idx: p_i })
+                    }
+                    for ui in 0..unique_cols.len() {
+                        t_code.push(member_consts[mi][ui])
+                    }
+                    t_code.push(Instr.Call { func_idx: actual_helper_idx })
+                    t_code.push(Instr.End)
+                    m.funcs[mdi] = FuncBody {
+                        type_idx: old_tidx
+                        locals: []
+                        code: move t_code
+                        br_tables: []
+                        v128_consts: []
+                        simd_mem: []
+                        select_types: []
+                    }
+                }
+
+                changed = true
+            }
+        }
+        start = end
+    }
+
+    changed
+}

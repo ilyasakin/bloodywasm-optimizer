@@ -1,0 +1,33 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Function-Body & Instruction-Level Optimization Passes — Owned by @passes-func
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N) algorithms).
+//
+// Submodules:
+//   - fn_eval.blood     : Exact W3C Wasm 1.0 / IEEE-754 constant evaluation
+//   - fn_peephole.blood : Constant folding, algebraic & peephole simplifications
+//   - fn_vacuum.blood   : Unreachable pruning, nop/drop/empty-block/const-if DCE
+//   - fn_cfg.blood      : Branch/block/br_table/br_if->if/if->select CFG passes
+//   - fn_locals.blood   : Local simplify, copy/const prop, sinking, coalescing & reorder
+// ============================================================================
+
+pub fn pass_precompute_and_peephole(mut m: Module, level: OptLevel) -> bool {
+    run_precompute_and_peephole(mut m, level)
+}
+
+pub fn pass_vacuum_dce(mut m: Module) -> bool {
+    run_vacuum_dce(mut m)
+}
+
+pub fn pass_simplify_control_flow(mut m: Module, level: OptLevel) -> bool {
+    run_simplify_control_flow(mut m, level)
+}
+
+pub fn pass_simplify_locals(mut m: Module) -> bool {
+    run_simplify_locals(mut m)
+}
+
+pub fn pass_coalesce_and_reorder_locals(mut m: Module) -> bool {
+    run_coalesce_and_reorder_locals(mut m)
+}

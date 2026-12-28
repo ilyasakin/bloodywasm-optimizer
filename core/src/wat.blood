@@ -1,0 +1,568 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Iterative WebAssembly Text (WAT) Disassembler (Pure Blood, Zero Recursion)
+// ============================================================================
+
+priv fn push_indent(mut b: std.bytes.Bytes, level: u32) {
+    let n = if level > 32 { 32 } else { level }
+    for _ in 0..n {
+        b.push_str("  ")
+    }
+}
+
+priv fn push_i64_dec(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0 {
+        b.push_byte(45u8) // '-'
+        // Two's complement magnitude via bitwise NOT + 1 avoids unsigned underflow & i64::MIN overflow
+        let mag = (~v.to_u64()) + 1u64
+        b.push_u64(mag)
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_hex_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_str("0x")
+    let hex = "0123456789abcdef"
+    let i: u32 = 8
+    while i > 0 {
+        i -= 1
+        let nib = ((v >> (i * 4)) & 0xF).to_u64()
+        b.push_byte(hex.byte(nib))
+    }
+}
+
+priv fn push_hex_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_str("0x")
+    let hex = "0123456789abcdef"
+    let i: u32 = 16
+    while i > 0 {
+        i -= 1
+        let nib = ((v >> (i * 4).to_u64()) & 0xF)
+        b.push_byte(hex.byte(nib))
+    }
+}
+
+priv fn push_memarg_wat(mut b: std.bytes.Bytes, align: u32, offset: u32) {
+    if offset != 0 {
+        b.push_str(" offset=")
+        b.push_u64(offset.to_u64())
+    }
+    if align != 0 {
+        b.push_str(" align=")
+        let a: u64 = 1u64 << (if align > 16 { 16 } else { align }).to_u64()
+        b.push_u64(a)
+    }
+}
+
+priv fn push_blocktype_wat(mut b: std.bytes.Bytes, bt: BlockType) {
+    match bt {
+        BlockType.Empty => ()
+        BlockType.Value { vt } => {
+            b.push_str(" (result ")
+            b.push_str(val_type_name(vt))
+            b.push_str(")")
+        }
+        BlockType.TypeIdx { idx } => {
+            b.push_str(" (type ")
+            b.push_u64(idx.to_u64())
+            b.push_str(")")
+        }
+    }
+}
+
+priv fn push_instr_wat(
+    mut b: std.bytes.Bytes,
+    op: Instr,
+    br_tables: Vec<Vec<u32>>,
+    v128_consts: Vec<V128Bits>,
+    simd_mem: Vec<SimdMemArg>,
+    select_types: Vec<Vec<ValType>>,
+) {
+    match op {
+        Instr.Unreachable => b.push_str("unreachable")
+        Instr.Nop => b.push_str("nop")
+        Instr.Block { bt } => { b.push_str("block"); push_blocktype_wat(mut b, bt) }
+        Instr.Loop { bt } => { b.push_str("loop"); push_blocktype_wat(mut b, bt) }
+        Instr.If { bt } => { b.push_str("if"); push_blocktype_wat(mut b, bt) }
+        Instr.Else => b.push_str("else")
+        Instr.End => b.push_str("end")
+        Instr.Br { depth } => { b.push_str("br "); b.push_u64(depth.to_u64()) }
+        Instr.BrIf { depth } => { b.push_str("br_if "); b.push_u64(depth.to_u64()) }
+        Instr.BrTable { table_idx, default_depth } => {
+            b.push_str("br_table")
+            if table_idx.to_u64() < br_tables.len() {
+                let ts = br_tables[table_idx.to_u64()]
+                for i in 0..ts.len() {
+                    b.push_byte(32u8)
+                    b.push_u64(ts[i].to_u64())
+                }
+            }
+            b.push_byte(32u8)
+            b.push_u64(default_depth.to_u64())
+        }
+        Instr.Return => b.push_str("return")
+        Instr.Call { func_idx } => { b.push_str("call "); b.push_u64(func_idx.to_u64()) }
+        Instr.CallIndirect { type_idx, table_idx } => {
+            b.push_str("call_indirect (type ")
+            b.push_u64(type_idx.to_u64())
+            b.push_str(")")
+            if table_idx != 0 {
+                b.push_byte(32u8)
+                b.push_u64(table_idx.to_u64())
+            }
+        }
+        Instr.Drop => b.push_str("drop")
+        Instr.Select => b.push_str("select")
+        Instr.SelectTyped { idx } => {
+            b.push_str("select")
+            if idx.to_u64() < select_types.len() {
+                let vts = select_types[idx.to_u64()]
+                for i in 0..vts.len() {
+                    b.push_str(" (result ")
+                    b.push_str(val_type_name(vts[i]))
+                    b.push_str(")")
+                }
+            }
+        }
+        Instr.LocalGet { idx } => { b.push_str("local.get "); b.push_u64(idx.to_u64()) }
+        Instr.LocalSet { idx } => { b.push_str("local.set "); b.push_u64(idx.to_u64()) }
+        Instr.LocalTee { idx } => { b.push_str("local.tee "); b.push_u64(idx.to_u64()) }
+        Instr.GlobalGet { idx } => { b.push_str("global.get "); b.push_u64(idx.to_u64()) }
+        Instr.GlobalSet { idx } => { b.push_str("global.set "); b.push_u64(idx.to_u64()) }
+        Instr.TableGet { table_idx } => { b.push_str("table.get "); b.push_u64(table_idx.to_u64()) }
+        Instr.TableSet { table_idx } => { b.push_str("table.set "); b.push_u64(table_idx.to_u64()) }
+        Instr.I32Load { align, offset } => { b.push_str("i32.load"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load { align, offset } => { b.push_str("i64.load"); push_memarg_wat(mut b, align, offset) }
+        Instr.F32Load { align, offset } => { b.push_str("f32.load"); push_memarg_wat(mut b, align, offset) }
+        Instr.F64Load { align, offset } => { b.push_str("f64.load"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Load8S { align, offset } => { b.push_str("i32.load8_s"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Load8U { align, offset } => { b.push_str("i32.load8_u"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Load16S { align, offset } => { b.push_str("i32.load16_s"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Load16U { align, offset } => { b.push_str("i32.load16_u"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load8S { align, offset } => { b.push_str("i64.load8_s"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load8U { align, offset } => { b.push_str("i64.load8_u"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load16S { align, offset } => { b.push_str("i64.load16_s"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load16U { align, offset } => { b.push_str("i64.load16_u"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load32S { align, offset } => { b.push_str("i64.load32_s"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Load32U { align, offset } => { b.push_str("i64.load32_u"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Store { align, offset } => { b.push_str("i32.store"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Store { align, offset } => { b.push_str("i64.store"); push_memarg_wat(mut b, align, offset) }
+        Instr.F32Store { align, offset } => { b.push_str("f32.store"); push_memarg_wat(mut b, align, offset) }
+        Instr.F64Store { align, offset } => { b.push_str("f64.store"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Store8 { align, offset } => { b.push_str("i32.store8"); push_memarg_wat(mut b, align, offset) }
+        Instr.I32Store16 { align, offset } => { b.push_str("i32.store16"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Store8 { align, offset } => { b.push_str("i64.store8"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Store16 { align, offset } => { b.push_str("i64.store16"); push_memarg_wat(mut b, align, offset) }
+        Instr.I64Store32 { align, offset } => { b.push_str("i64.store32"); push_memarg_wat(mut b, align, offset) }
+        Instr.MemorySize { .. } => b.push_str("memory.size")
+        Instr.MemoryGrow { .. } => b.push_str("memory.grow")
+        Instr.I32Const { v } => { b.push_str("i32.const "); push_i64_dec(mut b, v.to_i64()) }
+        Instr.I64Const { v } => { b.push_str("i64.const "); push_i64_dec(mut b, v) }
+        Instr.F32Const { bits } => { b.push_str("f32.const (;bits="); push_hex_u32(mut b, bits); b.push_str(";)") }
+        Instr.F64Const { bits } => { b.push_str("f64.const (;bits="); push_hex_u64(mut b, bits); b.push_str(";)") }
+        Instr.I32Eqz => b.push_str("i32.eqz")
+        Instr.I32Eq => b.push_str("i32.eq")
+        Instr.I32Ne => b.push_str("i32.ne")
+        Instr.I32LtS => b.push_str("i32.lt_s")
+        Instr.I32LtU => b.push_str("i32.lt_u")
+        Instr.I32GtS => b.push_str("i32.gt_s")
+        Instr.I32GtU => b.push_str("i32.gt_u")
+        Instr.I32LeS => b.push_str("i32.le_s")
+        Instr.I32LeU => b.push_str("i32.le_u")
+        Instr.I32GeS => b.push_str("i32.ge_s")
+        Instr.I32GeU => b.push_str("i32.ge_u")
+        Instr.I64Eqz => b.push_str("i64.eqz")
+        Instr.I64Eq => b.push_str("i64.eq")
+        Instr.I64Ne => b.push_str("i64.ne")
+        Instr.I64LtS => b.push_str("i64.lt_s")
+        Instr.I64LtU => b.push_str("i64.lt_u")
+        Instr.I64GtS => b.push_str("i64.gt_s")
+        Instr.I64GtU => b.push_str("i64.gt_u")
+        Instr.I64LeS => b.push_str("i64.le_s")
+        Instr.I64LeU => b.push_str("i64.le_u")
+        Instr.I64GeS => b.push_str("i64.ge_s")
+        Instr.I64GeU => b.push_str("i64.ge_u")
+        Instr.F32Eq => b.push_str("f32.eq")
+        Instr.F32Ne => b.push_str("f32.ne")
+        Instr.F32Lt => b.push_str("f32.lt")
+        Instr.F32Gt => b.push_str("f32.gt")
+        Instr.F32Le => b.push_str("f32.le")
+        Instr.F32Ge => b.push_str("f32.ge")
+        Instr.F64Eq => b.push_str("f64.eq")
+        Instr.F64Ne => b.push_str("f64.ne")
+        Instr.F64Lt => b.push_str("f64.lt")
+        Instr.F64Gt => b.push_str("f64.gt")
+        Instr.F64Le => b.push_str("f64.le")
+        Instr.F64Ge => b.push_str("f64.ge")
+        Instr.I32Clz => b.push_str("i32.clz")
+        Instr.I32Ctz => b.push_str("i32.ctz")
+        Instr.I32Popcnt => b.push_str("i32.popcnt")
+        Instr.I32Add => b.push_str("i32.add")
+        Instr.I32Sub => b.push_str("i32.sub")
+        Instr.I32Mul => b.push_str("i32.mul")
+        Instr.I32DivS => b.push_str("i32.div_s")
+        Instr.I32DivU => b.push_str("i32.div_u")
+        Instr.I32RemS => b.push_str("i32.rem_s")
+        Instr.I32RemU => b.push_str("i32.rem_u")
+        Instr.I32And => b.push_str("i32.and")
+        Instr.I32Or => b.push_str("i32.or")
+        Instr.I32Xor => b.push_str("i32.xor")
+        Instr.I32Shl => b.push_str("i32.shl")
+        Instr.I32ShrS => b.push_str("i32.shr_s")
+        Instr.I32ShrU => b.push_str("i32.shr_u")
+        Instr.I32Rotl => b.push_str("i32.rotl")
+        Instr.I32Rotr => b.push_str("i32.rotr")
+        Instr.I64Clz => b.push_str("i64.clz")
+        Instr.I64Ctz => b.push_str("i64.ctz")
+        Instr.I64Popcnt => b.push_str("i64.popcnt")
+        Instr.I64Add => b.push_str("i64.add")
+        Instr.I64Sub => b.push_str("i64.sub")
+        Instr.I64Mul => b.push_str("i64.mul")
+        Instr.I64DivS => b.push_str("i64.div_s")
+        Instr.I64DivU => b.push_str("i64.div_u")
+        Instr.I64RemS => b.push_str("i64.rem_s")
+        Instr.I64RemU => b.push_str("i64.rem_u")
+        Instr.I64And => b.push_str("i64.and")
+        Instr.I64Or => b.push_str("i64.or")
+        Instr.I64Xor => b.push_str("i64.xor")
+        Instr.I64Shl => b.push_str("i64.shl")
+        Instr.I64ShrS => b.push_str("i64.shr_s")
+        Instr.I64ShrU => b.push_str("i64.shr_u")
+        Instr.I64Rotl => b.push_str("i64.rotl")
+        Instr.I64Rotr => b.push_str("i64.rotr")
+        Instr.F32Abs => b.push_str("f32.abs")
+        Instr.F32Neg => b.push_str("f32.neg")
+        Instr.F32Ceil => b.push_str("f32.ceil")
+        Instr.F32Floor => b.push_str("f32.floor")
+        Instr.F32Trunc => b.push_str("f32.trunc")
+        Instr.F32Nearest => b.push_str("f32.nearest")
+        Instr.F32Sqrt => b.push_str("f32.sqrt")
+        Instr.F32Add => b.push_str("f32.add")
+        Instr.F32Sub => b.push_str("f32.sub")
+        Instr.F32Mul => b.push_str("f32.mul")
+        Instr.F32Div => b.push_str("f32.div")
+        Instr.F32Min => b.push_str("f32.min")
+        Instr.F32Max => b.push_str("f32.max")
+        Instr.F32Copysign => b.push_str("f32.copysign")
+        Instr.F64Abs => b.push_str("f64.abs")
+        Instr.F64Neg => b.push_str("f64.neg")
+        Instr.F64Ceil => b.push_str("f64.ceil")
+        Instr.F64Floor => b.push_str("f64.floor")
+        Instr.F64Trunc => b.push_str("f64.trunc")
+        Instr.F64Nearest => b.push_str("f64.nearest")
+        Instr.F64Sqrt => b.push_str("f64.sqrt")
+        Instr.F64Add => b.push_str("f64.add")
+        Instr.F64Sub => b.push_str("f64.sub")
+        Instr.F64Mul => b.push_str("f64.mul")
+        Instr.F64Div => b.push_str("f64.div")
+        Instr.F64Min => b.push_str("f64.min")
+        Instr.F64Max => b.push_str("f64.max")
+        Instr.F64Copysign => b.push_str("f64.copysign")
+        Instr.I32WrapI64 => b.push_str("i32.wrap_i64")
+        Instr.I32TruncF32S => b.push_str("i32.trunc_f32_s")
+        Instr.I32TruncF32U => b.push_str("i32.trunc_f32_u")
+        Instr.I32TruncF64S => b.push_str("i32.trunc_f64_s")
+        Instr.I32TruncF64U => b.push_str("i32.trunc_f64_u")
+        Instr.I64ExtendI32S => b.push_str("i64.extend_i32_s")
+        Instr.I64ExtendI32U => b.push_str("i64.extend_i32_u")
+        Instr.I64TruncF32S => b.push_str("i64.trunc_f32_s")
+        Instr.I64TruncF32U => b.push_str("i64.trunc_f32_u")
+        Instr.I64TruncF64S => b.push_str("i64.trunc_f64_s")
+        Instr.I64TruncF64U => b.push_str("i64.trunc_f64_u")
+        Instr.F32ConvertI32S => b.push_str("f32.convert_i32_s")
+        Instr.F32ConvertI32U => b.push_str("f32.convert_i32_u")
+        Instr.F32ConvertI64S => b.push_str("f32.convert_i64_s")
+        Instr.F32ConvertI64U => b.push_str("f32.convert_i64_u")
+        Instr.F32DemoteF64 => b.push_str("f32.demote_f64")
+        Instr.F64ConvertI32S => b.push_str("f64.convert_i32_s")
+        Instr.F64ConvertI32U => b.push_str("f64.convert_i32_u")
+        Instr.F64ConvertI64S => b.push_str("f64.convert_i64_s")
+        Instr.F64ConvertI64U => b.push_str("f64.convert_i64_u")
+        Instr.F64PromoteF32 => b.push_str("f64.promote_f32")
+        Instr.I32ReinterpretF32 => b.push_str("i32.reinterpret_f32")
+        Instr.I64ReinterpretF64 => b.push_str("i64.reinterpret_f64")
+        Instr.F32ReinterpretI32 => b.push_str("f32.reinterpret_i32")
+        Instr.F64ReinterpretI64 => b.push_str("f64.reinterpret_i64")
+        Instr.I32Extend8S => b.push_str("i32.extend8_s")
+        Instr.I32Extend16S => b.push_str("i32.extend16_s")
+        Instr.I64Extend8S => b.push_str("i64.extend8_s")
+        Instr.I64Extend16S => b.push_str("i64.extend16_s")
+        Instr.I64Extend32S => b.push_str("i64.extend32_s")
+        Instr.RefNull { rt } => { b.push_str("ref.null "); b.push_str(val_type_name(rt)) }
+        Instr.RefIsNull => b.push_str("ref.is_null")
+        Instr.RefFunc { func_idx } => { b.push_str("ref.func "); b.push_u64(func_idx.to_u64()) }
+        Instr.I32TruncSatF32S => b.push_str("i32.trunc_sat_f32_s")
+        Instr.I32TruncSatF32U => b.push_str("i32.trunc_sat_f32_u")
+        Instr.I32TruncSatF64S => b.push_str("i32.trunc_sat_f64_s")
+        Instr.I32TruncSatF64U => b.push_str("i32.trunc_sat_f64_u")
+        Instr.I64TruncSatF32S => b.push_str("i64.trunc_sat_f32_s")
+        Instr.I64TruncSatF32U => b.push_str("i64.trunc_sat_f32_u")
+        Instr.I64TruncSatF64S => b.push_str("i64.trunc_sat_f64_s")
+        Instr.I64TruncSatF64U => b.push_str("i64.trunc_sat_f64_u")
+        Instr.MemoryInit { data_idx, .. } => { b.push_str("memory.init "); b.push_u64(data_idx.to_u64()) }
+        Instr.DataDrop { data_idx } => { b.push_str("data.drop "); b.push_u64(data_idx.to_u64()) }
+        Instr.MemoryCopy { .. } => b.push_str("memory.copy")
+        Instr.MemoryFill { .. } => b.push_str("memory.fill")
+        Instr.TableInit { elem_idx, table_idx } => {
+            b.push_str("table.init ")
+            b.push_u64(table_idx.to_u64())
+            b.push_byte(32u8)
+            b.push_u64(elem_idx.to_u64())
+        }
+        Instr.ElemDrop { elem_idx } => { b.push_str("elem.drop "); b.push_u64(elem_idx.to_u64()) }
+        Instr.TableCopy { dst_table, src_table } => {
+            b.push_str("table.copy ")
+            b.push_u64(dst_table.to_u64())
+            b.push_byte(32u8)
+            b.push_u64(src_table.to_u64())
+        }
+        Instr.TableGrow { table_idx } => { b.push_str("table.grow "); b.push_u64(table_idx.to_u64()) }
+        Instr.TableSize { table_idx } => { b.push_str("table.size "); b.push_u64(table_idx.to_u64()) }
+        Instr.TableFill { table_idx } => { b.push_str("table.fill "); b.push_u64(table_idx.to_u64()) }
+        Instr.SimdOp { sub } => { b.push_str("simd.0xfd_"); b.push_u64(sub.to_u64()) }
+        Instr.SimdConst { sub, idx } => {
+            if sub == 12 { b.push_str("v128.const ") } else { b.push_str("i8x16.shuffle ") }
+            if idx.to_u64() < v128_consts.len() {
+                let bits = v128_consts[idx.to_u64()]
+                push_hex_u64(mut b, bits.lo)
+                b.push_byte(32u8)
+                push_hex_u64(mut b, bits.hi)
+            }
+        }
+        Instr.SimdLane { sub, lane } => {
+            b.push_str("simd.lane_0xfd_")
+            b.push_u64(sub.to_u64())
+            b.push_byte(32u8)
+            b.push_u64(lane.to_u64())
+        }
+        Instr.SimdMem { sub, aux_idx } => {
+            b.push_str("v128.mem_0xfd_")
+            b.push_u64(sub.to_u64())
+            if aux_idx.to_u64() < simd_mem.len() {
+                let ma = simd_mem[aux_idx.to_u64()]
+                push_memarg_wat(mut b, ma.align, ma.offset)
+            }
+        }
+        Instr.SimdMemLane { sub, aux_idx } => {
+            b.push_str("v128.memlane_0xfd_")
+            b.push_u64(sub.to_u64())
+            if aux_idx.to_u64() < simd_mem.len() {
+                let ma = simd_mem[aux_idx.to_u64()]
+                push_memarg_wat(mut b, ma.align, ma.offset)
+                b.push_byte(32u8)
+                b.push_u64(ma.lane.to_u64())
+            }
+        }
+    }
+}
+
+pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096)
+    let lines: u32 = 1
+    let limit_lines = if max_lines == 0 { 0xFFFF_FFFFu32 } else { max_lines }
+    let limit_funcs = if max_funcs == 0 { 0xFFFF_FFFFu32 } else { max_funcs }
+
+    b.push_str("(module\n")
+
+    // Types
+    for i in 0..m.types.len() {
+        if lines >= limit_lines { break }
+        let ft = m.types[i]
+        b.push_str("  (type (;")
+        b.push_u64(i)
+        b.push_str(";) (func")
+        if !ft.params.is_empty() {
+            b.push_str(" (param")
+            for j in 0..ft.params.len() {
+                b.push_byte(32u8)
+                b.push_str(val_type_name(ft.params[j]))
+            }
+            b.push_str(")")
+        }
+        if !ft.results.is_empty() {
+            b.push_str(" (result")
+            for j in 0..ft.results.len() {
+                b.push_byte(32u8)
+                b.push_str(val_type_name(ft.results[j]))
+            }
+            b.push_str(")")
+        }
+        b.push_str("))\n")
+        lines += 1
+    }
+
+    // Imports
+    for i in 0..m.imports.len() {
+        if lines >= limit_lines { break }
+        let imp = m.imports[i]
+        b.push_str("  (import \"")
+        b.push_str(imp.module)
+        b.push_str("\" \"")
+        b.push_str(imp.name)
+        b.push_str("\" ")
+        match imp.desc {
+            ImportDesc.Func { type_idx } => {
+                b.push_str("(func (type ")
+                b.push_u64(type_idx.to_u64())
+                b.push_str("))")
+            }
+            ImportDesc.Table { tt } => {
+                b.push_str("(table ")
+                b.push_u64(tt.limits.min.to_u64())
+                b.push_byte(32u8)
+                b.push_str(val_type_name(tt.elem_type))
+                b.push_str(")")
+            }
+            ImportDesc.Memory { limits } => {
+                b.push_str("(memory ")
+                b.push_u64(limits.min.to_u64())
+                if limits.max is .Some(mx) {
+                    b.push_byte(32u8)
+                    b.push_u64(mx.to_u64())
+                }
+                b.push_str(")")
+            }
+            ImportDesc.Global { gt } => {
+                b.push_str("(global ")
+                if gt.mutable {
+                    b.push_str("(mut ")
+                    b.push_str(val_type_name(gt.val_type))
+                    b.push_str(")")
+                } else {
+                    b.push_str(val_type_name(gt.val_type))
+                }
+                b.push_str(")")
+            }
+        }
+        b.push_str(")\n")
+        lines += 1
+    }
+
+    // Memories
+    for i in 0..m.memories.len() {
+        if lines >= limit_lines { break }
+        let lim = m.memories[i]
+        b.push_str("  (memory (;")
+        b.push_u64(i)
+        b.push_str(";) ")
+        b.push_u64(lim.min.to_u64())
+        if lim.max is .Some(mx) {
+            b.push_byte(32u8)
+            b.push_u64(mx.to_u64())
+        }
+        b.push_str(")\n")
+        lines += 1
+    }
+
+    // Globals
+    let num_imp_g = m.num_imported_globals().to_u64()
+    for i in 0..m.globals.len() {
+        if lines >= limit_lines { break }
+        let g = m.globals[i]
+        b.push_str("  (global (;")
+        b.push_u64(num_imp_g + i)
+        b.push_str(";) ")
+        if g.mutable {
+            b.push_str("(mut ")
+            b.push_str(val_type_name(g.val_type))
+            b.push_str(")")
+        } else {
+            b.push_str(val_type_name(g.val_type))
+        }
+        b.push_str(")\n")
+        lines += 1
+    }
+
+    // Exports
+    for i in 0..m.exports.len() {
+        if lines >= limit_lines { break }
+        let e = m.exports[i]
+        b.push_str("  (export \"")
+        b.push_str(e.name)
+        b.push_str("\" (")
+        let kind_s = match e.kind {
+            ExportKind.Func => "func"
+            ExportKind.Table => "table"
+            ExportKind.Memory => "memory"
+            ExportKind.Global => "global"
+        }
+        b.push_str(kind_s)
+        b.push_byte(32u8)
+        b.push_u64(e.index.to_u64())
+        b.push_str("))\n")
+        lines += 1
+    }
+
+    // Functions
+    let num_imp_f = m.num_imported_funcs().to_u64()
+    let shown_funcs: u32 = 0
+    for i in 0..m.funcs.len() {
+        if lines >= limit_lines || shown_funcs >= limit_funcs {
+            if i < m.funcs.len() {
+                b.push_str("  ;; ... ")
+                b.push_u64(m.funcs.len() - i)
+                b.push_str(" more functions omitted ...\n")
+            }
+            break
+        }
+        shown_funcs += 1
+        let f = m.funcs[i]
+        b.push_str("  (func (;")
+        b.push_u64(num_imp_f + i)
+        b.push_str(";) (type ")
+        b.push_u64(f.type_idx.to_u64())
+        b.push_str(")\n")
+        lines += 1
+        if !f.locals.is_empty() && lines < limit_lines {
+            b.push_str("    (local")
+            let show_locs = if f.locals.len() > 24 { 24u64 } else { f.locals.len() }
+            for j in 0..show_locs {
+                b.push_byte(32u8)
+                b.push_str(val_type_name(f.locals[j]))
+            }
+            if f.locals.len() > 24 {
+                b.push_str(" ;; +")
+                b.push_u64(f.locals.len() - 24)
+            }
+            b.push_str(")\n")
+            lines += 1
+        }
+        let indent: u32 = 2
+        let code_n = f.code.len()
+        let body_n = if code_n > 0 { code_n - 1 } else { 0 }
+        for j in 0..body_n {
+            if lines >= limit_lines {
+                b.push_str("    ;; ... truncated ...\n")
+                break
+            }
+            let op = f.code[j]
+            match op {
+                Instr.End => {
+                    if indent > 2 { indent -= 1 }
+                }
+                Instr.Else => {
+                    if indent > 2 { indent -= 1 }
+                }
+                _ => ()
+            }
+            push_indent(mut b, indent)
+            push_instr_wat(mut b, op, f.br_tables, f.v128_consts, f.simd_mem, f.select_types)
+            b.push_byte(10u8)
+            lines += 1
+            match op {
+                Instr.Block { .. } => indent += 1
+                Instr.Loop { .. } => indent += 1
+                Instr.If { .. } => indent += 1
+                Instr.Else => indent += 1
+                _ => ()
+            }
+        }
+        b.push_str("  )\n")
+        lines += 1
+    }
+
+    b.push_str(")\n")
+    b.to_str() ?? ""
+}

@@ -1,0 +1,27 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// bloodywasm-optimizer v1.0.0 — Core Public API
+// Pure Blood (caps: [], 0 unsafe, 0 host imports, 100% deterministic).
+// ============================================================================
+
+pub fn version() -> str {
+    "1.0.0"
+}
+
+pub fn optimize_wasm(bytes: Vec<u8>, options: OptOptions) -> OptResult {
+    run_pipeline(bytes, options)
+}
+
+pub fn inspect_wasm(bytes: Vec<u8>, emit_wat: bool) -> InspectReport {
+    build_inspect_report(bytes, emit_wat)
+}
+
+pub fn inspect_wasm_json(bytes: Vec<u8>, emit_wat: bool) -> str {
+    std.json.encode(build_inspect_report(bytes, emit_wat))
+}
+
+pub fn disassemble_wasm_wat(bytes: Vec<u8>, max_funcs: u32, max_lines: u32) -> str fails { DecodeError } {
+    let m = decode_module(bytes)?
+    disassemble_module_wat(m, max_funcs, max_lines)
+}
