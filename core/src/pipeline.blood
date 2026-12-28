@@ -19,7 +19,7 @@ pub enum OptLevel {
 pub struct OptOptions {
     level: OptLevel = OptLevel.O2
     converge: bool = false
-    max_converge_iters: u32 = 16
+    max_converge_iters: u32 = 4
     strip_debug: bool = false
     strip_producers: bool = false
     strip_target_features: bool = false
@@ -27,6 +27,8 @@ pub struct OptOptions {
     wat_max_funcs: u32 = 16
     wat_max_lines: u32 = 400
     record_passes: bool = true
+    optimize_for_wire: bool = false
+    enable_tail_call: bool = false
 }
 
 pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
@@ -34,7 +36,7 @@ pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
     OptOptions {
         level
         converge: false
-        max_converge_iters: 16
+        max_converge_iters: 4
         strip_debug: size_mode
         strip_producers: size_mode
         strip_target_features: false
@@ -42,6 +44,8 @@ pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
         wat_max_funcs: 16
         wat_max_lines: 400
         record_passes: true
+        optimize_for_wire: false
+        enable_tail_call: false
     }
 }
 
@@ -64,6 +68,8 @@ pub fn opt_level_name(level: OptLevel) -> str {
 //   bit 6 (0x40): STRIP_TARGET_FEATURES
 //   bit 7 (0x80): EMIT_WAT
 //   bit 8 (0x100): KEEP_DEBUG (overrides default -Os/-Oz debug stripping)
+//   bit 9 (0x200): OPTIMIZE_FOR_WIRE (--optimize-for-wire)
+//   bit 10 (0x400): ENABLE_TAIL_CALL (--enable-tail-call)
 pub fn opt_options_from_flags(flags: u32) -> OptOptions {
     let level = match flags & 0x07 {
         0 => OptLevel.O0
@@ -81,6 +87,8 @@ pub fn opt_options_from_flags(flags: u32) -> OptOptions {
     if (flags & 0x40) != 0 { opts.strip_target_features = true }
     if (flags & 0x80) != 0 { opts.emit_wat = true }
     if (flags & 0x100) != 0 { opts.strip_debug = false }
+    if (flags & 0x200) != 0 { opts.optimize_for_wire = true }
+    if (flags & 0x400) != 0 { opts.enable_tail_call = true }
     opts
 }
 
@@ -109,6 +117,7 @@ priv fn run_one_iteration(
     opts: OptOptions,
     mut passes: Vec<PassStat>,
     start_bytes: u64,
+    iter: u32,
 ) -> (bool, u64) {
     let any_changed = false
     let lvl = opts.level
@@ -130,7 +139,7 @@ priv fn run_one_iteration(
         return (any_changed, cur_bytes)
     }
 
-    // 1. Fast whole-module cleanup: globals + DCE
+    // 1. Fast whole-module cleanup: globals + DCE + devirt/rodata/IPSCCP (Weapon 3)
     {
         let before = cur_bytes
         let ch = pass_simplify_globals(mut m)
@@ -143,8 +152,20 @@ priv fn run_one_iteration(
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "module-dce", before, cur_bytes, ch, rec)
     }
+    if lvl != OptLevel.O1 {
+        let before = cur_bytes
+        let ch = pass_devirt_rodata_ipsccp(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "devirt-rodata-ipsccp", before, cur_bytes, ch, rec)
+    }
 
-    // 2. Function-body core optimizations
+    // 2. Function-body core optimizations: Mem2Reg (Weapon 1) -> Peephole -> GVN/RLE/DSE/LICM (Weapon 2) -> CFG/Locals
+    if lvl != OptLevel.O1 {
+        let before = cur_bytes
+        let ch = pass_mem2reg(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "mem2reg", before, cur_bytes, ch, rec)
+    }
     {
         let before = cur_bytes
         let ch = pass_vacuum_dce(mut m)
@@ -156,6 +177,12 @@ priv fn run_one_iteration(
         let ch = pass_precompute_and_peephole(mut m, lvl)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "precompute-peephole", before, cur_bytes, ch, rec)
+    }
+    if lvl != OptLevel.O1 {
+        let before = cur_bytes
+        let ch = pass_gvn_rle_dse_licm(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "gvn-rle-dse-licm", before, cur_bytes, ch, rec)
     }
     {
         let before = cur_bytes
@@ -184,18 +211,25 @@ priv fn run_one_iteration(
         return (any_changed, cur_bytes)
     }
 
-    // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Inlining, ICF, Post-cleanup
+    // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Inlining, Post-cleanup, ICF, Outlining, Tail-Call
+    let inlined_or_dae = false
     {
         let before = cur_bytes
         let ch = pass_dae(mut m)
-        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        if ch { any_changed = true; inlined_or_dae = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "dae", before, cur_bytes, ch, rec)
     }
     {
         let before = cur_bytes
         let ch = pass_inlining(mut m, lvl)
-        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        if ch { any_changed = true; inlined_or_dae = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "inlining", before, cur_bytes, ch, rec)
+    }
+    if inlined_or_dae {
+        let before = cur_bytes
+        let ch = pass_devirt_rodata_ipsccp(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "devirt-rodata-ipsccp-post", before, cur_bytes, ch, rec)
     }
     {
         let before = cur_bytes
@@ -203,11 +237,23 @@ priv fn run_one_iteration(
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "simplify-globals-post", before, cur_bytes, ch, rec)
     }
+    if inlined_or_dae {
+        let before = cur_bytes
+        let ch = pass_mem2reg(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "mem2reg-post", before, cur_bytes, ch, rec)
+    }
     {
         let before = cur_bytes
         let ch = pass_precompute_and_peephole(mut m, lvl)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "precompute-peephole-post", before, cur_bytes, ch, rec)
+    }
+    if inlined_or_dae {
+        let before = cur_bytes
+        let ch = pass_gvn_rle_dse_licm(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "gvn-rle-dse-licm-post", before, cur_bytes, ch, rec)
     }
     {
         let before = cur_bytes
@@ -235,9 +281,23 @@ priv fn run_one_iteration(
     }
     {
         let before = cur_bytes
-        let ch = pass_icf(mut m)
+        let ch = pass_icf_with_level(mut m, lvl)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "icf", before, cur_bytes, ch, rec)
+    }
+    // Weapon 4: Cross-Function Outlining (-Os / -Oz only, single-shot on iter 0 so --converge never bloats Brotli-11 or stalls)
+    if (lvl == OptLevel.Os || lvl == OptLevel.Oz) && iter == 0 {
+        let before = cur_bytes
+        let ch = pass_cross_func_outlining(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "cross-func-outlining", before, cur_bytes, ch, rec)
+    }
+    // Weapon 6: Wasm 2.0 Tail-Call Lowering (opt-in via --enable-tail-call)
+    if opts.enable_tail_call {
+        let before = cur_bytes
+        let ch = pass_tail_call_opt(mut m, opts)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "tail-call-opt", before, cur_bytes, ch, rec)
     }
     {
         let before = cur_bytes
@@ -246,7 +306,8 @@ priv fn run_one_iteration(
         record_pass(mut passes, "module-dce-post", before, cur_bytes, ch, rec)
     }
 
-    // 4. Final canonicalization: types, data packing, frequency reordering
+    // 4. Final canonicalization: types & data packing
+    // (Note: reorder-funcs-globals and wire-cluster run ONCE after --converge stabilizes!)
     {
         let before = cur_bytes
         let ch = pass_dedup_types(mut m)
@@ -258,12 +319,6 @@ priv fn run_one_iteration(
         let ch = pass_memory_packing(mut m)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "memory-packing", before, cur_bytes, ch, rec)
-    }
-    {
-        let before = cur_bytes
-        let ch = pass_reorder_funcs_globals(mut m)
-        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
-        record_pass(mut passes, "reorder-funcs-globals", before, cur_bytes, ch, rec)
     }
 
     if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
@@ -320,56 +375,69 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
     let iterations: u32 = 0
     let has_best = false
     let best_bytes_len: u64 = 0xFFFF_FFFF_FFFF_FFFF
-    let best_out: Vec<u8> = []
-    let best_sections: Vec<SectionStat> = []
-    let best_funcs: u32 = funcs_before
-    let best_instrs: u64 = instrs_before
-    let best_wat = ""
+    let best_snapshot: Vec<u8> = []
 
     for iter in 0..max_iters {
         iterations = iter + 1
         let iter_start_bytes = cur_bytes
-        let (changed, next_bytes) = run_one_iteration(mut m, options, mut passes, cur_bytes)
+        let (changed, next_bytes) = run_one_iteration(mut m, options, mut passes, cur_bytes, iter)
         cur_bytes = next_bytes
 
         if !options.converge {
             break
         }
 
-        // Monotonic convergence guard: snapshot best encoded output whenever strictly smaller,
-        // and stop immediately without regressing if an iteration does not shrink.
+        // Monotonic convergence guard: stop early once marginal gain < max(0.1%, 128 B) on large binaries,
+        // and restore previous best snapshot if an iteration ever failed to shrink.
         if !has_best || cur_bytes < best_bytes_len {
-            let (snap_bytes, snap_secs) = encode_module_with_stats(m)
-            best_bytes_len = snap_bytes.len()
-            best_out = move snap_bytes
-            best_sections = move snap_secs
-            best_funcs = m.funcs.len().to_u32()
-            best_instrs = count_module_instrs(m)
-            if options.emit_wat {
-                best_wat = disassemble_module_wat(m, options.wat_max_funcs, options.wat_max_lines)
-            }
+            best_bytes_len = cur_bytes
             has_best = true
-            if !changed || cur_bytes >= iter_start_bytes {
+            let gain = if iter_start_bytes > cur_bytes { iter_start_bytes - cur_bytes } else { 0u64 }
+            let min_gain: u64 = if iter_start_bytes >= 131072 {
+                let pct = iter_start_bytes / 1000
+                if pct > 128 { pct } else { 128 }
+            } else {
+                1
+            }
+            if !changed || gain < min_gain || iter + 1 >= max_iters {
                 break
             }
+            best_snapshot = encode_module(m)
         } else {
+            if !best_snapshot.is_empty() {
+                m = try { decode_module(best_snapshot)? } catch { DecodeError { .. } => move m }
+                cur_bytes = best_bytes_len
+            }
             break
         }
     }
 
-    let (out_bytes, sections_after, funcs_after, instrs_after, wat_after) = if has_best {
-        (move best_out, move best_sections, best_funcs, best_instrs, best_wat)
-    } else {
-        let fa = m.funcs.len().to_u32()
-        let ia = count_module_instrs(m)
-        let wa = if options.emit_wat {
-            disassemble_module_wat(m, options.wat_max_funcs, options.wat_max_lines)
-        } else {
-            ""
+    // Final layout passes run ONCE after convergence stabilizes (zero redundant work & zero index scrambling):
+    let lvl = options.level
+    let rec = options.record_passes
+    if lvl != OptLevel.O0 && lvl != OptLevel.O1 {
+        {
+            let before = cur_bytes
+            let ch = pass_reorder_funcs_globals(mut m)
+            if ch && rec { cur_bytes = measure_module_bytes(m) }
+            record_pass(mut passes, "reorder-funcs-globals", before, cur_bytes, ch, rec)
         }
-        let (ob, sa) = encode_module_with_stats(m)
-        (move ob, move sa, fa, ia, wa)
+        if options.optimize_for_wire || lvl == OptLevel.Os || lvl == OptLevel.Oz {
+            let before = cur_bytes
+            let ch = pass_wire_cluster(mut m, options)
+            if ch && rec { cur_bytes = measure_module_bytes(m) }
+            record_pass(mut passes, "wire-cluster", before, cur_bytes, ch, rec)
+        }
     }
+
+    let funcs_after = m.funcs.len().to_u32()
+    let instrs_after = count_module_instrs(m)
+    let wat_after = if options.emit_wat {
+        disassemble_module_wat(m, options.wat_max_funcs, options.wat_max_lines)
+    } else {
+        ""
+    }
+    let (out_bytes, sections_after) = encode_module_with_stats(m)
 
     let optimized_bytes = out_bytes.len()
     let saved_bytes = original_bytes.to_i64() - optimized_bytes.to_i64()

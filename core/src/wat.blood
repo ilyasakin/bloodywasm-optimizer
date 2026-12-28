@@ -113,6 +113,16 @@ priv fn push_instr_wat(
                 b.push_u64(table_idx.to_u64())
             }
         }
+        Instr.ReturnCall { func_idx } => { b.push_str("return_call "); b.push_u64(func_idx.to_u64()) }
+        Instr.ReturnCallIndirect { type_idx, table_idx } => {
+            b.push_str("return_call_indirect (type ")
+            b.push_u64(type_idx.to_u64())
+            b.push_str(")")
+            if table_idx != 0 {
+                b.push_byte(32u8)
+                b.push_u64(table_idx.to_u64())
+            }
+        }
         Instr.Drop => b.push_str("drop")
         Instr.Select => b.push_str("select")
         Instr.SelectTyped { idx } => {

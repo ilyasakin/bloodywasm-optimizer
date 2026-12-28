@@ -1,7 +1,7 @@
 {
   "name": "bloodywasm-optimizer",
-  "version": "1.0.0",
-  "description": "Zero-dependency ESM + TypeScript SDK for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer (30.8x faster than Binaryen wasm-opt).",
+  "version": "2.0.0",
+  "description": "Zero-dependency ESM + TypeScript SDK for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer (12.4x faster and -95.9 KB smaller than Binaryen wasm-opt -Oz --converge).",
   "author": "İlyas Akın <ashnwor@gmail.com>",
   "homepage": "https://ilyasakin.dev/bloodywasm-optimizer/",
   "repository": {

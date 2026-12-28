@@ -395,6 +395,55 @@ async function main() {
     assert.equal(WebAssembly.Module.imports(selfMod).length, 0, 'Self-optimized Wasm must keep 0 imports');
   });
 
+  await test('supports v2.0 optimizeForWire, enableTailCall flags and return_call roundtrip', async () => {
+    const rWire = opt.optimize(sampleWasm, {
+      level: 'Oz',
+      optimizeForWire: true,
+    });
+    assert.ok(WebAssembly.validate(rWire.bytes), 'optimizeForWire output must validate');
+    const instWire = await WebAssembly.instantiate(rWire.bytes, {});
+    assert.equal(instWire.instance.exports.compute(10), 52);
+
+    const rTail = opt.optimize(sampleWasm, {
+      level: 'O3',
+      enableTailCall: true,
+    });
+    assert.ok(WebAssembly.validate(rTail.bytes), 'enableTailCall output must validate');
+    const instTail = await WebAssembly.instantiate(rTail.bytes, {});
+    assert.equal(instTail.instance.exports.compute(10), 52);
+
+    const rBoth = opt.optimize(sampleWasm, {
+      level: 'Oz',
+      converge: true,
+      optimizeForWire: true,
+      enableTailCall: true,
+    });
+    assert.ok(WebAssembly.validate(rBoth.bytes), 'Combined v2.0 flags output must validate');
+    const instBoth = await WebAssembly.instantiate(rBoth.bytes, {});
+    assert.equal(instBoth.instance.exports.answer(), 42);
+
+    // Wasm 2.0 explicit return_call (opcode 0x12) roundtrip + execution check
+    const expName = Array.from(new TextEncoder().encode('tail_inc'));
+    const body0 = [0, 0x20, 0, 0x12, 1, 0x0b]; // local.get 0; return_call 1; end
+    const body1 = [0, 0x20, 0, 0x41, 1, 0x6a, 0x0b]; // local.get 0; i32.const 1; i32.add; end
+    const tailCallWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...makeSection(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+      ...makeSection(3, [2, 0, 0]),
+      ...makeSection(7, [1, expName.length, ...expName, 0x00, 0]),
+      ...makeSection(10, [
+        2,
+        ...encodeU32Leb(body0.length), ...body0,
+        ...encodeU32Leb(body1.length), ...body1,
+      ]),
+    ]);
+    assert.ok(WebAssembly.validate(tailCallWasm), 'Synthetic return_call module must validate');
+    const rTc = opt.optimize(tailCallWasm, { level: 'O3', enableTailCall: true });
+    assert.ok(WebAssembly.validate(rTc.bytes), 'Optimized return_call module must validate');
+    const tcInst = await WebAssembly.instantiate(rTc.bytes, {});
+    assert.equal(tcInst.instance.exports.tail_inc(41), 42);
+  });
+
   await test('supports reset() and dispose() lifecycle', async () => {
     const lifeOpt = await createOptimizer(optimizerWasmBytes);
     const beforeInst = lifeOpt._instance;

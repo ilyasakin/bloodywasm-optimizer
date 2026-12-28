@@ -29,12 +29,16 @@ const LEVEL_TO_CODE = Object.freeze({
 // Bit 6 (0x40): STRIP_TARGET_FEATURES
 // Bit 7 (0x80): EMIT_WAT
 // Bit 8 (0x100): KEEP_DEBUG (overrides default -Os/-Oz debug stripping)
+// Bit 9 (0x200): OPTIMIZE_FOR_WIRE (--optimize-for-wire)
+// Bit 10 (0x400): ENABLE_TAIL_CALL (--enable-tail-call)
 const FLAG_CONVERGE = 1 << 3;
 const FLAG_STRIP_DEBUG = 1 << 4;
 const FLAG_STRIP_PRODUCERS = 1 << 5;
 const FLAG_STRIP_TARGET_FEATURES = 1 << 6;
 const FLAG_EMIT_WAT = 1 << 7;
 const FLAG_KEEP_DEBUG = 1 << 8;
+const FLAG_OPTIMIZE_FOR_WIRE = 1 << 9;
+const FLAG_ENABLE_TAIL_CALL = 1 << 10;
 
 const WASM_SECTION_NAMES = Object.freeze({
   0: 'Custom',
@@ -114,6 +118,8 @@ function normalizeOptimizeOptions(options = {}) {
     options.stripProducers !== undefined ? Boolean(options.stripProducers) : sizeDefaultStrip;
   const stripTargetFeatures = Boolean(options.stripTargetFeatures);
   const emitWat = Boolean(options.emitWat);
+  const optimizeForWire = Boolean(options.optimizeForWire);
+  const enableTailCall = Boolean(options.enableTailCall);
 
   let flags = LEVEL_TO_CODE[level];
   if (converge) flags |= FLAG_CONVERGE;
@@ -125,6 +131,8 @@ function normalizeOptimizeOptions(options = {}) {
   if (stripProducers) flags |= FLAG_STRIP_PRODUCERS;
   if (stripTargetFeatures) flags |= FLAG_STRIP_TARGET_FEATURES;
   if (emitWat) flags |= FLAG_EMIT_WAT;
+  if (optimizeForWire) flags |= FLAG_OPTIMIZE_FOR_WIRE;
+  if (enableTailCall) flags |= FLAG_ENABLE_TAIL_CALL;
 
   return {
     level,
@@ -133,6 +141,8 @@ function normalizeOptimizeOptions(options = {}) {
     stripProducers,
     stripTargetFeatures,
     emitWat,
+    optimizeForWire,
+    enableTailCall,
     flags,
   };
 }

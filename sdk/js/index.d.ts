@@ -22,6 +22,10 @@ export interface OptimizeOptions {
   stripTargetFeatures?: boolean;
   /** Include WAT disassembly text in the returned result (`wat`). */
   emitWat?: boolean;
+  /** Enable SimHash + call-graph Brotli/wire-friendly function clustering (`--optimize-for-wire`). */
+  optimizeForWire?: boolean;
+  /** Enable WebAssembly 2.0 tail-call optimization (`return_call` / `return_call_indirect`). */
+  enableTailCall?: boolean;
 }
 
 export interface TopLevelOptimizeOptions extends OptimizeOptions {

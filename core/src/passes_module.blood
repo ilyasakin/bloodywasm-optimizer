@@ -257,10 +257,19 @@ pub fn compute_pinned_funcs(m: Module) -> Vec<bool> {
     for i in 0..m.funcs.len() {
         let code = m.funcs[i].code
         for k in 0..code.len() {
-            if code[k] is Instr.RefFunc { func_idx } {
-                if func_idx.to_u64() < total {
-                    pinned[func_idx.to_u64()] = true
+            match code[k] {
+                Instr.RefFunc { func_idx } => {
+                    if func_idx.to_u64() < total {
+                        pinned[func_idx.to_u64()] = true
+                    }
                 }
+                Instr.ReturnCall { func_idx } => {
+                    // Conservatively pin return_call targets for DAE/inlining signature safety
+                    if func_idx.to_u64() < total {
+                        pinned[func_idx.to_u64()] = true
+                    }
+                }
+                _ => ()
             }
         }
     }
@@ -523,6 +532,9 @@ pub fn pass_module_dce(mut m: Module) -> bool {
                         Instr.Call { func_idx } => {
                             mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
                         }
+                        Instr.ReturnCall { func_idx } => {
+                            mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
+                        }
                         Instr.RefFunc { func_idx } => {
                             mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
                             if func_idx.to_u64() < total_funcs {
@@ -536,6 +548,9 @@ pub fn pass_module_dce(mut m: Module) -> bool {
                             mark_global_live(idx, num_imp_globals, mut global_live, mut global_wl)
                         }
                         Instr.CallIndirect { table_idx, .. } => {
+                            mark_table_live(table_idx, num_imp_tables, mut table_live)
+                        }
+                        Instr.ReturnCallIndirect { table_idx, .. } => {
                             mark_table_live(table_idx, num_imp_tables, mut table_live)
                         }
                         Instr.TableGet { table_idx } => {
@@ -918,6 +933,11 @@ pub fn pass_dedup_types(mut m: Module) -> bool {
                     }
                 }
                 Instr.CallIndirect { type_idx, .. } => {
+                    if type_idx.to_u64() < n_types {
+                        counts[type_idx.to_u64()] = counts[type_idx.to_u64()] + 2
+                    }
+                }
+                Instr.ReturnCallIndirect { type_idx, .. } => {
                     if type_idx.to_u64() < n_types {
                         counts[type_idx.to_u64()] = counts[type_idx.to_u64()] + 2
                     }
@@ -1577,6 +1597,12 @@ pub fn pass_reorder_funcs_globals(mut m: Module) -> bool {
             for k in 0..code.len() {
                 match code[k] {
                     Instr.Call { func_idx } => {
+                        if func_idx >= num_imp_f {
+                            let di = (func_idx - num_imp_f).to_u64()
+                            if di < n_funcs { freq_f[di] = freq_f[di] + 1 }
+                        }
+                    }
+                    Instr.ReturnCall { func_idx } => {
                         if func_idx >= num_imp_f {
                             let di = (func_idx - num_imp_f).to_u64()
                             if di < n_funcs { freq_f[di] = freq_f[di] + 1 }

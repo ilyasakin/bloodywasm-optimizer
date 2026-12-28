@@ -156,6 +156,14 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                 poly_stack[top_i] = true
                 out.push(op)
             }
+            Instr.ReturnCall { .. } => {
+                poly_stack[top_i] = true
+                out.push(op)
+            }
+            Instr.ReturnCallIndirect { .. } => {
+                poly_stack[top_i] = true
+                out.push(op)
+            }
             Instr.Unreachable => {
                 poly_stack[top_i] = true
                 out.push(op)
@@ -1126,6 +1134,8 @@ priv fn is_bb_boundary_cfg(op: Instr) -> bool {
         Instr.BrIf { .. } => true
         Instr.BrTable { .. } => true
         Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         Instr.Unreachable => true
         _ => false
     }
@@ -1545,6 +1555,8 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
             }
             Instr.Br { .. } => { poly_stack[top_i] = true }
             Instr.Return => { poly_stack[top_i] = true }
+            Instr.ReturnCall { .. } => { poly_stack[top_i] = true }
+            Instr.ReturnCallIndirect { .. } => { poly_stack[top_i] = true }
             Instr.Unreachable => { poly_stack[top_i] = true }
             Instr.BrTable { .. } => { poly_stack[top_i] = true }
             Instr.BrIf { .. } => {

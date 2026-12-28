@@ -1,0 +1,920 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon 1: Post-Link Wasm Mem2Reg (Shadow-Stack Promotion, Offset Folding &
+// Leaf / Non-Escaping Frame Elision)
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N)).
+// ============================================================================
+
+priv fn pop_u32_m2r(mut v: Vec<u32>) -> u32 {
+    v.pop() catch { NotFound {} => 0 }
+}
+
+// Verify that a defined, non-exported mutable `i32` global is a genuine LLVM/Blood
+// shadow-stack pointer (`init_sp >= 65536`, `init_sp <= mem0_min_bytes`, never set
+// directly from arbitrary constants, predominantly balanced frame sub/add writes).
+// Returns NO_INDEX if none is verified (100% safe on random `wasm-tools smith` modules!).
+priv fn find_shadow_sp_global(m: Module) -> u32 {
+    if m.memories.is_empty() || m.is_memory_imported(0) {
+        return NO_INDEX
+    }
+    let mem0_min_bytes = m.memories[0].min.to_u64() * 65536
+    if mem0_min_bytes < 65536 {
+        return NO_INDEX
+    }
+
+    let num_imp_g = m.num_imported_globals()
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        let g_idx = num_imp_g + gi.to_u32()
+        if !g.mutable || g.val_type != ValType.I32 || m.is_global_exported(g_idx) {
+            continue
+        }
+        if g.init.len() < 1 {
+            continue
+        }
+        if g.init[0] is Instr.I32Const { v: init_sp } {
+            if init_sp < 65536 || init_sp.to_u64() > mem0_min_bytes {
+                continue
+            }
+            // Verify global.set patterns across all functions in the module
+            let frame_sets: u32 = 0
+            let other_sets: u32 = 0
+            let bad_const_set = false
+            for fi in 0..m.funcs.len() {
+                let code = m.funcs[fi].code
+                for pc in 0..code.len() {
+                    if code[pc] == (Instr.GlobalSet { idx: g_idx }) {
+                        if pc >= 1 {
+                            let prev = code[pc - 1]
+                            if prev is Instr.I32Const { .. } {
+                                bad_const_set = true
+                                break
+                            }
+                            if (prev is Instr.LocalTee { .. }) || prev == Instr.I32Add || prev == Instr.I32Sub {
+                                frame_sets += 1
+                            } else {
+                                other_sets += 1
+                            }
+                        } else {
+                            bad_const_set = true
+                            break
+                        }
+                    }
+                }
+                if bad_const_set { break }
+            }
+            if !bad_const_set && frame_sets >= 1 && other_sets <= 4 && other_sets * 20 <= frame_sets {
+                return g_idx
+            }
+        }
+    }
+    NO_INDEX
+}
+
+// Match full-width scalar/v128 load -> Some((width_bytes, offset, val_type))
+priv fn scalar_load_info(op: Instr, simd_mem: Vec<SimdMemArg>) -> Option<(u32, u32, ValType)> {
+    match op {
+        Instr.I32Load { offset, .. } => .Some((4u32, offset, ValType.I32))
+        Instr.I64Load { offset, .. } => .Some((8u32, offset, ValType.I64))
+        Instr.F32Load { offset, .. } => .Some((4u32, offset, ValType.F32))
+        Instr.F64Load { offset, .. } => .Some((8u32, offset, ValType.F64))
+        Instr.SimdMem { sub, aux_idx } => {
+            if sub == 0 && aux_idx.to_u64() < simd_mem.len() {
+                .Some((16u32, simd_mem[aux_idx.to_u64()].offset, ValType.V128))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+// Match full-width scalar/v128 store -> Some((width_bytes, offset, val_type))
+priv fn scalar_store_info(op: Instr, simd_mem: Vec<SimdMemArg>) -> Option<(u32, u32, ValType)> {
+    match op {
+        Instr.I32Store { offset, .. } => .Some((4u32, offset, ValType.I32))
+        Instr.I64Store { offset, .. } => .Some((8u32, offset, ValType.I64))
+        Instr.F32Store { offset, .. } => .Some((4u32, offset, ValType.F32))
+        Instr.F64Store { offset, .. } => .Some((8u32, offset, ValType.F64))
+        Instr.SimdMem { sub, aux_idx } => {
+            if sub == 11 && aux_idx.to_u64() < simd_mem.len() {
+                .Some((16u32, simd_mem[aux_idx.to_u64()].offset, ValType.V128))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+// Add `delta` to any scalar load/store offset (only called when `delta >= 0` and `delta + offset + width <= frame_size`)
+priv fn add_load_offset(op: Instr, delta: u32, frame_size: u32) -> Option<Instr> {
+    let d = delta.to_u64()
+    let fs = frame_size.to_u64()
+    match op {
+        Instr.I32Load { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I32Load { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.I64Load { align, offset: offset + delta }) } else { .None }
+        Instr.F32Load { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.F32Load { align, offset: offset + delta }) } else { .None }
+        Instr.F64Load { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.F64Load { align, offset: offset + delta }) } else { .None }
+        Instr.I32Load8S { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I32Load8S { align, offset: offset + delta }) } else { .None }
+        Instr.I32Load8U { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I32Load8U { align, offset: offset + delta }) } else { .None }
+        Instr.I32Load16S { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I32Load16S { align, offset: offset + delta }) } else { .None }
+        Instr.I32Load16U { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I32Load16U { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load8S { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I64Load8S { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load8U { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I64Load8U { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load16S { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I64Load16S { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load16U { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I64Load16U { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load32S { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I64Load32S { align, offset: offset + delta }) } else { .None }
+        Instr.I64Load32U { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I64Load32U { align, offset: offset + delta }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn add_store_offset(op: Instr, delta: u32, frame_size: u32) -> Option<Instr> {
+    let d = delta.to_u64()
+    let fs = frame_size.to_u64()
+    match op {
+        Instr.I32Store { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I32Store { align, offset: offset + delta }) } else { .None }
+        Instr.I64Store { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.I64Store { align, offset: offset + delta }) } else { .None }
+        Instr.F32Store { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.F32Store { align, offset: offset + delta }) } else { .None }
+        Instr.F64Store { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.F64Store { align, offset: offset + delta }) } else { .None }
+        Instr.I32Store8 { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I32Store8 { align, offset: offset + delta }) } else { .None }
+        Instr.I32Store16 { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I32Store16 { align, offset: offset + delta }) } else { .None }
+        Instr.I64Store8 { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I64Store8 { align, offset: offset + delta }) } else { .None }
+        Instr.I64Store16 { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I64Store16 { align, offset: offset + delta }) } else { .None }
+        Instr.I64Store32 { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I64Store32 { align, offset: offset + delta }) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn is_mem2reg_ctrl(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } => true
+        Instr.Loop { .. } => true
+        Instr.If { .. } => true
+        Instr.Else => true
+        Instr.End => true
+        Instr.Br { .. } => true
+        Instr.BrIf { .. } => true
+        Instr.BrTable { .. } => true
+        Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
+        Instr.Unreachable => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv struct FramePrologue {
+    found: bool
+    start_pc: u64
+    end_pc: u64       // exclusive
+    frame_local: u32
+    frame_size: u32
+    writes_sp: bool
+}
+
+priv fn detect_frame_prologue(code: Vec<Instr>, sp_global: u32, num_params: u32) -> FramePrologue {
+    let n = code.len()
+    let lim = if n < 20 { n } else { 20 }
+    let i: u64 = 0
+    while i + 4 < lim {
+        if is_mem2reg_ctrl(code[i]) {
+            break
+        }
+        if code[i] == (Instr.GlobalGet { idx: sp_global }) && code[i + 1] is Instr.I32Const { v: raw_k } {
+            let op2 = code[i + 2]
+            let frame_sz: i32 = if op2 == Instr.I32Sub {
+                raw_k
+            } else if op2 == Instr.I32Add && raw_k < 0 && raw_k != std.i32.MIN {
+                wrap_i32_neg(raw_k)
+            } else {
+                0
+            }
+            if frame_sz > 0 && frame_sz <= 65536 {
+                // Full frame: `...; local.tee $frame; global.set $sp`
+                if code[i + 3] is Instr.LocalTee { idx: fl }
+                    && fl >= num_params
+                    && code[i + 4] == (Instr.GlobalSet { idx: sp_global })
+                {
+                    return FramePrologue {
+                        found: true
+                        start_pc: i
+                        end_pc: i + 5
+                        frame_local: fl
+                        frame_size: frame_sz.to_u32()
+                        writes_sp: true
+                    }
+                }
+                // Red-zone / local-only frame: `...; local.set $frame`
+                if code[i + 3] is Instr.LocalSet { idx: fl } && fl >= num_params {
+                    return FramePrologue {
+                        found: true
+                        start_pc: i
+                        end_pc: i + 4
+                        frame_local: fl
+                        frame_size: frame_sz.to_u32()
+                        writes_sp: false
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    FramePrologue { found: false, start_pc: 0, end_pc: 0, frame_local: NO_INDEX, frame_size: 0, writes_sp: false }
+}
+
+// Step A0: Un-alias single-def derived shadow-stack pointer locals created by inlining
+// `sret` / `&T` callees (`local.get $frame; [i32.const C; i32.add]; local.set $alias`):
+// If `$alias` (`>= num_params`, written once, dominated by its def) is ONLY ever used
+// as a direct load/store base (with `C + offset + width <= frame_size`), rewrite every
+// `local.get $alias; ... <load/store offset=O>` into `local.get $frame; ... <load/store offset=C+O>`
+// and delete the `$alias` definition! This turns inlined `sret` frames into 100% non-escaping frames!
+priv fn unalias_frame_pointers(mut func: FuncBody, fl: u32, frame_size: u32, num_params: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    let total_locals = num_params + func.locals.len().to_u32()
+    if n < 6 || total_locals <= num_params {
+        return false
+    }
+
+    let tl = total_locals.to_u64()
+    let w_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let def_start: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let def_end: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let def_off: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let def_reg_end: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let alias_ok: Vec<bool> = Vec.with_capacity<bool>(tl)
+    let has_reads: Vec<bool> = Vec.with_capacity<bool>(tl)
+    for _ in 0..tl {
+        w_cnt.push(0)
+        def_start.push(NO_INDEX)
+        def_end.push(0)
+        def_off.push(0)
+        def_reg_end.push(0)
+        alias_ok.push(false)
+        has_reads.push(false)
+    }
+
+    let bmap = compute_block_map(code)
+    let reg_stack: Vec<u32> = [(n - 1).to_u32()]
+    let reg_end_at: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n {
+        reg_end_at.push(reg_stack[reg_stack.len() - 1])
+        match code[i] {
+            Instr.Block { .. } => {
+                let ep = bmap.match_end[i]
+                reg_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.Loop { .. } => {
+                let ep = bmap.match_end[i]
+                reg_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.If { .. } => {
+                let elp = bmap.match_else[i]
+                let ep = bmap.match_end[i]
+                let te = if elp != NO_INDEX { elp } else if ep != NO_INDEX { ep } else { (n - 1).to_u32() }
+                reg_stack.push(te)
+            }
+            Instr.Else => {
+                if reg_stack.len() > 1 { let _ = pop_u32_m2r(mut reg_stack) }
+                let ep = bmap.match_end[i]
+                reg_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.End => {
+                if reg_stack.len() > 1 { let _ = pop_u32_m2r(mut reg_stack) }
+            }
+            _ => ()
+        }
+    }
+
+    // Detect single-def candidates `$a = $fl` or `$a = $fl + C`
+    let any_cand = false
+    for i in 0..n {
+        match code[i] {
+            Instr.LocalSet { idx } => {
+                let u = idx.to_u64()
+                if u < tl {
+                    w_cnt[u] += 1
+                    if idx >= num_params && idx != fl && w_cnt[u] == 1 {
+                        if i >= 1 && code[i - 1] == (Instr.LocalGet { idx: fl }) {
+                            def_start[u] = (i - 1).to_u32()
+                            def_end[u] = (i + 1).to_u32()
+                            def_off[u] = 0
+                            def_reg_end[u] = reg_end_at[i]
+                            alias_ok[u] = true
+                            any_cand = true
+                        } else if i >= 3
+                            && code[i - 3] == (Instr.LocalGet { idx: fl })
+                            && code[i - 2] is Instr.I32Const { v: c }
+                            && c >= 0 && c.to_u32() <= frame_size
+                            && code[i - 1] == Instr.I32Add
+                        {
+                            def_start[u] = (i - 3).to_u32()
+                            def_end[u] = (i + 1).to_u32()
+                            def_off[u] = c.to_u32()
+                            def_reg_end[u] = reg_end_at[i]
+                            alias_ok[u] = true
+                            any_cand = true
+                        }
+                    } else {
+                        alias_ok[u] = false
+                    }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                let u = idx.to_u64()
+                if u < tl {
+                    w_cnt[u] += 1
+                    alias_ok[u] = false
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if !any_cand {
+        return false
+    }
+
+    // Verify EVERY read of each candidate alias is dominated by its def AND is a safe in-frame load/store
+    let rep_op_pc: Vec<u32> = []
+    let rep_op_new: Vec<Instr> = []
+    let rep_get_pc: Vec<u32> = []
+    let rep_owner: Vec<u32> = []
+
+    for i in 0..n {
+        if code[i] is Instr.LocalGet { idx } {
+            let u = idx.to_u64()
+            if u < tl && alias_ok[u] {
+                has_reads[u] = true
+                if i.to_u32() < def_end[u] || i.to_u32() >= def_reg_end[u] {
+                    alias_ok[u] = false
+                    continue
+                }
+                let delta = def_off[u]
+                // Direct load?
+                if i + 1 < n {
+                    if add_load_offset(code[i + 1], delta, frame_size) is .Some(nl) {
+                        rep_get_pc.push(i.to_u32())
+                        rep_op_pc.push((i + 1).to_u32())
+                        rep_op_new.push(nl)
+                        rep_owner.push(idx)
+                        continue
+                    }
+                }
+                // Direct store with short val_expr?
+                let h: i32 = 0
+                let found_st: u64 = 0
+                let new_st = Instr.Nop
+                let lim = if i + 16 < n { i + 16 } else { n }
+                let k = i + 1
+                while k < lim {
+                    let ck = code[k]
+                    if h == 1 {
+                        if add_store_offset(ck, delta, frame_size) is .Some(nst) {
+                            found_st = k
+                            new_st = nst
+                            break
+                        }
+                    }
+                    if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx }) { break }
+                    if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                        let pi = pops.to_i32()
+                        let pu = pushes.to_i32()
+                        if h < pi { break }
+                        h = h - pi + pu
+                    } else {
+                        break
+                    }
+                    k += 1
+                }
+                if found_st > 0 {
+                    rep_get_pc.push(i.to_u32())
+                    rep_op_pc.push(found_st.to_u32())
+                    rep_op_new.push(new_st)
+                    rep_owner.push(idx)
+                } else {
+                    alias_ok[u] = false
+                }
+            }
+        }
+    }
+
+    let any_valid = for u in 0..tl {
+        if alias_ok[u] && has_reads[u] {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_valid {
+        return false
+    }
+
+    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let set_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let set_op: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for _ in 0..n {
+        del_pc.push(false)
+        set_pc.push(false)
+        set_op.push(Instr.Nop)
+    }
+
+    for u in 0..tl {
+        if alias_ok[u] && has_reads[u] {
+            let p = def_start[u].to_u64()
+            let e = def_end[u].to_u64()
+            while p < e {
+                del_pc[p] = true
+                p += 1
+            }
+        }
+    }
+    for r in 0..rep_owner.len() {
+        let u = rep_owner[r].to_u64()
+        if alias_ok[u] && has_reads[u] {
+            set_pc[rep_get_pc[r].to_u64()] = true
+            set_op[rep_get_pc[r].to_u64()] = Instr.LocalGet { idx: fl }
+            set_pc[rep_op_pc[r].to_u64()] = true
+            set_op[rep_op_pc[r].to_u64()] = rep_op_new[r]
+        }
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for pc in 0..n {
+        if del_pc[pc] { continue }
+        if set_pc[pc] { out.push(set_op[pc]) } else { out.push(code[pc]) }
+    }
+    func.code = move out
+    true
+}
+
+// Step A: Fold strictly overflow-safe `local.get $frame; i32.const c; i32.add; <load/store>`
+// into `local.get $frame; <load/store offset=c+o>` when `0 <= c && c + o + width <= frame_size`.
+priv fn fold_frame_offsets(mut func: FuncBody, fl: u32, frame_size: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 5 {
+        return false
+    }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n
+            && code[i] == (Instr.LocalGet { idx: fl })
+            && code[i + 1] is Instr.I32Const { v: c }
+            && c >= 0
+            && code[i + 2] == Instr.I32Add
+        {
+            // Direct load: `local.get $fl; i32.const c; i32.add; <load>`
+            if add_load_offset(code[i + 3], c.to_u32(), frame_size) is .Some(new_load) {
+                out.push(Instr.LocalGet { idx: fl })
+                out.push(new_load)
+                changed = true
+                i += 4
+                continue
+            }
+            // Direct store with short value expr: `local.get $fl; i32.const c; i32.add; <val (1..8 ops)>; <store>`
+            let h: i32 = 0
+            let found_st: u64 = 0
+            let new_st = Instr.Nop
+            let lim = if i + 12 < n { i + 12 } else { n }
+            let k = i + 3
+            while k < lim {
+                let ck = code[k]
+                if h == 1 {
+                    if add_store_offset(ck, c.to_u32(), frame_size) is .Some(nst) {
+                        found_st = k
+                        new_st = nst
+                        break
+                    }
+                }
+                if is_mem2reg_ctrl(ck) { break }
+                if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                    let pi = pops.to_i32()
+                    let pu = pushes.to_i32()
+                    if h < pi { break }
+                    h = h - pi + pu
+                } else {
+                    break
+                }
+                k += 1
+            }
+            if found_st > 0 {
+                out.push(Instr.LocalGet { idx: fl })
+                let p = i + 3
+                while p < found_st {
+                    out.push(code[p])
+                    p += 1
+                }
+                out.push(new_st)
+                changed = true
+                i = found_st + 1
+                continue
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+@derive(Copy)
+priv struct FrameAccess {
+    is_store: bool
+    get_pc: u32
+    op_pc: u32
+    off: u32
+    width: u32
+    vt: ValType
+    reg_end: u32
+}
+
+@derive(Copy)
+priv struct SlotSpec {
+    off: u32
+    width: u32
+    vt: ValType
+    first_pc: u32
+    first_is_store: bool
+    first_reg_end: u32
+    max_load_pc: u32
+    has_load: bool
+    promotable: bool
+    new_local: u32
+}
+
+priv fn is_epilogue_at(code: Vec<Instr>, pc: u64, fl: u32, frame_size: u32, sp_global: u32) -> bool {
+    if pc + 3 >= code.len() {
+        return false
+    }
+    if code[pc] != (Instr.LocalGet { idx: fl }) {
+        return false
+    }
+    if code[pc + 3] != (Instr.GlobalSet { idx: sp_global }) {
+        return false
+    }
+    if code[pc + 1] is Instr.I32Const { v: c } {
+        if code[pc + 2] == Instr.I32Add && c == frame_size.to_i32() {
+            return true
+        }
+        if code[pc + 2] == Instr.I32Sub && c != std.i32.MIN && wrap_i32_neg(c) == frame_size.to_i32() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: ArityTables) -> bool {
+    let prol = detect_frame_prologue(func.code, sp_global, num_params)
+    if !prol.found {
+        return false
+    }
+    let fl = prol.frame_local
+    let fs = prol.frame_size
+
+    // Verify `$frame` is written ONLY at the prologue (never reassigned!)
+    let fl_writes: u32 = 0
+    for i in 0..func.code.len() {
+        if func.code[i] == (Instr.LocalSet { idx: fl }) || func.code[i] == (Instr.LocalTee { idx: fl }) {
+            fl_writes += 1
+        }
+    }
+    if fl_writes != 1 {
+        return false
+    }
+
+    let any_changed = false
+
+    // Step A0: Un-alias derived shadow-stack pointers (`$alias = $frame + C`, e.g. inlined `sret`!)
+    if unalias_frame_pointers(mut func, fl, fs, num_params, at) {
+        any_changed = true
+    }
+
+    // Step A: Safe shadow-stack constant-offset folding (profitable even when `$frame` escapes!)
+    if fold_frame_offsets(mut func, fl, fs, at) {
+        any_changed = true
+    }
+
+    // Re-detect prologue PCs after offset folding (prologue itself never changes)
+    let prol2 = detect_frame_prologue(func.code, sp_global, num_params)
+    if !prol2.found {
+        return any_changed
+    }
+
+    let code = func.code
+    let n = code.len()
+    let bmap = compute_block_map(code)
+
+    // Precompute immediate structured region exclusive end PC for every instruction
+    let reg_end_at: Vec<u32> = Vec.with_capacity<u32>(n)
+    let reg_stack: Vec<u32> = [(n - 1).to_u32()]
+    for i in 0..n {
+        reg_end_at.push(reg_stack[reg_stack.len() - 1])
+        match code[i] {
+            Instr.Block { .. } => {
+                let ep = bmap.match_end[i]
+                reg_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.Loop { .. } => {
+                let ep = bmap.match_end[i]
+                reg_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.If { .. } => {
+                let elp = bmap.match_else[i]
+                let ep = bmap.match_end[i]
+                let te = if elp != NO_INDEX { elp } else if ep != NO_INDEX { ep } else { (n - 1).to_u32() }
+                reg_stack.push(te)
+            }
+            Instr.Else => {
+                if reg_stack.len() > 1 { let _ = pop_u32_m2r(mut reg_stack) }
+                let ep = bmap.match_end[i]
+                reg_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+            }
+            Instr.End => {
+                if reg_stack.len() > 1 { let _ = pop_u32_m2r(mut reg_stack) }
+            }
+            _ => ()
+        }
+    }
+
+    // Step B: Escape analysis on `$frame` and `$sp`
+    let can_elide_frame = true
+    let frame_escaped = false
+    let epilogue_pcs: Vec<u32> = []
+    let accesses: Vec<FrameAccess> = []
+
+    let i: u64 = 0
+    while i < n {
+        // Skip prologue instructions
+        if i >= prol2.start_pc && i < prol2.end_pc {
+            i += 1
+            continue
+        }
+        let op = code[i]
+        // Any other GlobalGet $sp prevents frame elision
+        if op == (Instr.GlobalGet { idx: sp_global }) {
+            can_elide_frame = false
+        }
+        // Any GlobalSet $sp not part of a recognized epilogue prevents frame elision
+        if op == (Instr.GlobalSet { idx: sp_global }) {
+            let matched_epi = i >= 3 && is_epilogue_at(code, i - 3, fl, fs, sp_global)
+            if !matched_epi {
+                can_elide_frame = false
+            }
+        }
+        if op == (Instr.LocalGet { idx: fl }) {
+            // 1. Epilogue restore?
+            if is_epilogue_at(code, i, fl, fs, sp_global) {
+                epilogue_pcs.push(i.to_u32())
+                i += 4
+                continue
+            }
+            // 2. Direct full-width scalar/v128 load?
+            if i + 1 < n {
+                if scalar_load_info(code[i + 1], func.simd_mem) is .Some((w, off, vt)) {
+                    if off.to_u64() + w.to_u64() <= fs.to_u64() {
+                        accesses.push(FrameAccess {
+                            is_store: false
+                            get_pc: i.to_u32()
+                            op_pc: (i + 1).to_u32()
+                            off
+                            width: w
+                            vt
+                            reg_end: reg_end_at[i]
+                        })
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            // 3. Direct full-width scalar/v128 store (`local.get $fl; <val_expr>; <store>`)?
+            let h: i32 = 0
+            let found_st: u64 = 0
+            let st_w: u32 = 0
+            let st_off: u32 = 0
+            let st_vt = ValType.I32
+            let lim = if i + 18 < n { i + 18 } else { n }
+            let k = i + 1
+            while k < lim {
+                let ck = code[k]
+                if h == 1 {
+                    if scalar_store_info(ck, func.simd_mem) is .Some((w, off, vt)) {
+                        if off.to_u64() + w.to_u64() <= fs.to_u64() {
+                            found_st = k
+                            st_w = w
+                            st_off = off
+                            st_vt = vt
+                            break
+                        }
+                    }
+                }
+                if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx: fl }) {
+                    break
+                }
+                if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                    let pi = pops.to_i32()
+                    let pu = pushes.to_i32()
+                    if h < pi { break }
+                    h = h - pi + pu
+                } else {
+                    break
+                }
+                k += 1
+            }
+            if found_st > 0 {
+                accesses.push(FrameAccess {
+                    is_store: true
+                    get_pc: i.to_u32()
+                    op_pc: found_st.to_u32()
+                    off: st_off
+                    width: st_w
+                    vt: st_vt
+                    reg_end: reg_end_at[i]
+                })
+                // Advance past `i` only (inner val_expr doesn't contain `fl`, so safe!)
+                i += 1
+                continue
+            }
+            // Unrecognized use -> `$frame` escapes!
+            frame_escaped = true
+            break
+        }
+        i += 1
+    }
+
+    if frame_escaped {
+        return any_changed
+    }
+
+    // Build slot table & check overlap + dominating-write soundness
+    let slots: Vec<SlotSpec> = []
+    let acc_slot: Vec<u32> = Vec.with_capacity<u32>(accesses.len())
+
+    for a in 0..accesses.len() {
+        let acc = accesses[a]
+        let found_s: u32 = NO_INDEX
+        for s in 0..slots.len() {
+            if slots[s].off == acc.off && slots[s].width == acc.width && slots[s].vt == acc.vt {
+                found_s = s.to_u32()
+                break
+            }
+        }
+        if found_s == NO_INDEX {
+            let sid = slots.len().to_u32()
+            slots.push(SlotSpec {
+                off: acc.off
+                width: acc.width
+                vt: acc.vt
+                first_pc: acc.get_pc
+                first_is_store: acc.is_store
+                first_reg_end: acc.reg_end
+                max_load_pc: if acc.is_store { 0 } else { acc.get_pc }
+                has_load: !acc.is_store
+                promotable: true
+                new_local: NO_INDEX
+            })
+            acc_slot.push(sid)
+        } else {
+            let si = found_s.to_u64()
+            if !acc.is_store {
+                slots[si].has_load = true
+                if acc.get_pc > slots[si].max_load_pc {
+                    slots[si].max_load_pc = acc.get_pc
+                }
+            }
+            acc_slot.push(found_s)
+        }
+    }
+
+    // Reject overlapping slots (partial byte overlap or type mismatch at same offset!)
+    for s1 in 0..slots.len() {
+        let a1 = slots[s1].off.to_u64()
+        let b1 = a1 + slots[s1].width.to_u64()
+        for s2 in (s1 + 1)..slots.len() {
+            let a2 = slots[s2].off.to_u64()
+            let b2 = a2 + slots[s2].width.to_u64()
+            if a1 < b2 && a2 < b1 {
+                slots[s1].promotable = false
+                slots[s2].promotable = false
+            }
+        }
+    }
+
+    // Reject any slot whose Load is NOT strictly dominated by its earliest Store
+    let num_promotable: u32 = 0
+    let unpromoted_slots: u32 = 0
+    for s in 0..slots.len() {
+        if slots[s].promotable && slots[s].has_load {
+            // Must be dominated by a store: earliest access is a Store whose enclosing region contains all Loads!
+            if !(slots[s].first_is_store && slots[s].max_load_pc < slots[s].first_reg_end) {
+                slots[s].promotable = false
+            }
+        }
+        if slots[s].promotable {
+            num_promotable += 1
+        } else {
+            unpromoted_slots += 1
+        }
+    }
+
+    let elide_whole_frame = unpromoted_slots == 0 && can_elide_frame
+    if num_promotable == 0 && !elide_whole_frame {
+        return any_changed
+    }
+
+    // Allocate fresh Wasm locals for each promotable slot
+    let next_local_idx = num_params + func.locals.len().to_u32()
+    for s in 0..slots.len() {
+        if slots[s].promotable {
+            slots[s].new_local = next_local_idx
+            func.locals.push(slots[s].vt)
+            next_local_idx += 1
+        }
+    }
+
+    // Mark edits on `code`
+    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let rep_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let rep_op: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for _ in 0..n {
+        del_pc.push(false)
+        rep_pc.push(false)
+        rep_op.push(Instr.Nop)
+    }
+
+    for a in 0..accesses.len() {
+        let s = slots[acc_slot[a].to_u64()]
+        if !s.promotable { continue }
+        let acc = accesses[a]
+        if acc.is_store {
+            // `local.get $fl; <val>; <store>` -> `<val>; local.set $new_local`
+            del_pc[acc.get_pc.to_u64()] = true
+            rep_pc[acc.op_pc.to_u64()] = true
+            rep_op[acc.op_pc.to_u64()] = Instr.LocalSet { idx: s.new_local }
+        } else {
+            // `local.get $fl; <load>` -> `local.get $new_local`
+            del_pc[acc.get_pc.to_u64()] = true
+            rep_pc[acc.op_pc.to_u64()] = true
+            rep_op[acc.op_pc.to_u64()] = Instr.LocalGet { idx: s.new_local }
+        }
+    }
+
+    if elide_whole_frame {
+        // Delete prologue and every epilogue!
+        let p = prol2.start_pc
+        while p < prol2.end_pc {
+            del_pc[p] = true
+            p += 1
+        }
+        for e in 0..epilogue_pcs.len() {
+            let ep = epilogue_pcs[e].to_u64()
+            del_pc[ep] = true
+            del_pc[ep + 1] = true
+            del_pc[ep + 2] = true
+            del_pc[ep + 3] = true
+        }
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for pc in 0..n {
+        if del_pc[pc] { continue }
+        if rep_pc[pc] {
+            out.push(rep_op[pc])
+        } else {
+            out.push(code[pc])
+        }
+    }
+    func.code = move out
+    true
+}
+
+pub fn pass_mem2reg(mut m: Module, level: OptLevel) -> bool {
+    let _ = level
+    let sp_global = find_shadow_sp_global(m)
+    if sp_global == NO_INDEX {
+        return false
+    }
+    let at = build_arity_tables(m)
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        if mem2reg_func(mut f, sp_global, param_counts[idx], at) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

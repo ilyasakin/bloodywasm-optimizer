@@ -7,7 +7,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 RELEASE=1
 SKIP_CLI=0
 SKIP_WASM=0
-MAX_WASM_BYTES=1048576
+MAX_WASM_BYTES=650000
 
 usage() {
   cat <<'EOF'
@@ -15,7 +15,7 @@ Usage: ./scripts/build.sh [options]
 
 Options:
   --release    Build optimized release artifacts (default: native --opt 3 --lto full, Wasm --opt z --lto full)
-  --dev        Build fast unoptimized debug artifacts (skips sub-1MB size gate)
+  --dev        Build fast unoptimized debug artifacts (skips <650 KB size gate)
   --wasm-only  Build only zero-import Wasm module (skip native CLI)
   --cli-only   Build only native CLI binary (skip Wasm)
   -h, --help   Show this help
@@ -98,7 +98,7 @@ if [ "$SKIP_WASM" -eq 0 ]; then
       -o dist/bloodywasm-optimizer.wasm
   fi
 
-  # Verify Wasm binary validity, 0 host imports, and sub-1MB size gate (in release mode)
+  # Verify Wasm binary validity, 0 host imports, and <650 KB size gate (in release mode)
   if ! command -v node >/dev/null 2>&1; then
     echo "FAIL: node is required to verify zero host imports on dist/bloodywasm-optimizer.wasm" >&2
     exit 1
@@ -116,7 +116,7 @@ if [ "$SKIP_WASM" -eq 0 ]; then
       process.exit(1);
     }
     if (release && bytes.length >= maxBytes) {
-      console.error(`FAIL: dist/bloodywasm-optimizer.wasm is ${bytes.length} bytes (>= ${maxBytes} byte sub-1MB limit)`);
+      console.error(`FAIL: dist/bloodywasm-optimizer.wasm is ${bytes.length} bytes (>= ${maxBytes} byte 650 KB budget)`);
       process.exit(1);
     }
     console.log(`OK: dist/bloodywasm-optimizer.wasm verified (0 host imports, ${exports.length} exports, ${bytes.length} bytes / ${(bytes.length / 1024).toFixed(1)} KiB)`);

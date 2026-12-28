@@ -667,3 +667,274 @@ test "fn_cfg trap tail code folding multi-tail and stack soundness" {
     }
     assert unr_nest == 1
 }
+
+test "fn_mem2reg shadow stack promotion frame elision and soundness guards" {
+    // Verified shadow-stack module: mem min=17 pages, non-exported mut i32 global 0 init=1048576
+    let ft = FuncType { params: [ValType.I32], results: [ValType.I32] }
+    let f = FuncBody {
+        type_idx: 0
+        locals: [ValType.I32]
+        code: [
+            Instr.GlobalGet { idx: 0 }
+            Instr.I32Const { v: 16 }
+            Instr.I32Sub
+            Instr.LocalTee { idx: 1 }
+            Instr.GlobalSet { idx: 0 }
+            // Store param 0 at frame+4 (via const add -> offset folded then promoted!)
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Const { v: 4 }
+            Instr.I32Add
+            Instr.LocalGet { idx: 0 }
+            Instr.I32Store { align: 2, offset: 0 }
+            // Load back from frame+4
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Load { align: 2, offset: 4 }
+            // Epilogue restore
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Const { v: 16 }
+            Instr.I32Add
+            Instr.GlobalSet { idx: 0 }
+            Instr.End
+        ]
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+    let m = Module {
+        types: [move ft]
+        imports: []
+        funcs: [move f]
+        tables: []
+        memories: [Limits { min: 17, max: .None, shared: false, memory64: false }]
+        globals: [GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 1048576 }, Instr.End] }]
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+    assert pass_mem2reg(mut m, OptLevel.Oz)
+    // Entire shadow-stack prologue, epilogue, load, and store are ELIMINATED!
+    let has_mem_or_glob = for i in 0..m.funcs[0].code.len() {
+        let op = m.funcs[0].code[i]
+        if (op is Instr.GlobalGet { .. }) || (op is Instr.GlobalSet { .. })
+            || (op is Instr.I32Load { .. }) || (op is Instr.I32Store { .. })
+        {
+            break true
+        }
+    } else { false }
+    assert !has_mem_or_glob
+
+    // Soundness guard: unverified global (init=0 -> potential OOB trap!) MUST NOT promote!
+    let ft2 = FuncType { params: [ValType.I32], results: [ValType.I32] }
+    let f2 = FuncBody {
+        type_idx: 0
+        locals: [ValType.I32]
+        code: [
+            Instr.GlobalGet { idx: 0 }
+            Instr.I32Const { v: 16 }
+            Instr.I32Sub
+            Instr.LocalTee { idx: 1 }
+            Instr.GlobalSet { idx: 0 }
+            Instr.LocalGet { idx: 1 }
+            Instr.LocalGet { idx: 0 }
+            Instr.I32Store { align: 2, offset: 0 }
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Load { align: 2, offset: 0 }
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Const { v: 16 }
+            Instr.I32Add
+            Instr.GlobalSet { idx: 0 }
+            Instr.End
+        ]
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+    let m_bad = Module {
+        types: [move ft2]
+        imports: []
+        funcs: [move f2]
+        tables: []
+        memories: [Limits { min: 1, max: .None, shared: false, memory64: false }]
+        globals: [GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 0 }, Instr.End] }]
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+    assert !pass_mem2reg(mut m_bad, OptLevel.Oz)
+
+    // Inlined `sret` alias (`local 2 = frame + 8`): un-aliased, promoted, and entire frame elided!
+    let ft3 = FuncType { params: [ValType.I32], results: [ValType.I32] }
+    let f3 = FuncBody {
+        type_idx: 0
+        locals: [ValType.I32, ValType.I32]
+        code: [
+            Instr.GlobalGet { idx: 0 }
+            Instr.I32Const { v: 16 }
+            Instr.I32Sub
+            Instr.LocalTee { idx: 1 }
+            Instr.GlobalSet { idx: 0 }
+            // Inlined callee param: `local 2 = frame + 8`
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Const { v: 8 }
+            Instr.I32Add
+            Instr.LocalSet { idx: 2 }
+            // Inlined callee writes to `local 2` offset 0
+            Instr.LocalGet { idx: 2 }
+            Instr.LocalGet { idx: 0 }
+            Instr.I32Store { align: 2, offset: 0 }
+            // Caller loads back from `frame` offset 8
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Load { align: 2, offset: 8 }
+            Instr.LocalGet { idx: 1 }
+            Instr.I32Const { v: 16 }
+            Instr.I32Add
+            Instr.GlobalSet { idx: 0 }
+            Instr.End
+        ]
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+    let m_sret = Module {
+        types: [move ft3]
+        imports: []
+        funcs: [move f3]
+        tables: []
+        memories: [Limits { min: 17, max: .None, shared: false, memory64: false }]
+        globals: [GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 1048576 }, Instr.End] }]
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+    assert pass_mem2reg(mut m_sret, OptLevel.O3)
+    let sret_has_mem = for i in 0..m_sret.funcs[0].code.len() {
+        let op = m_sret.funcs[0].code[i]
+        if (op is Instr.GlobalGet { .. }) || (op is Instr.GlobalSet { .. })
+            || (op is Instr.I32Load { .. }) || (op is Instr.I32Store { .. })
+        {
+            break true
+        }
+    } else { false }
+    assert !sret_has_mem
+}
+
+test "fn_gvn_licm range check rle dse cse and licm" {
+    // 1. Signed range check: `(x >= 65) & (x <= 90)` -> `(x - 65) <=u 25`
+    let m_rng = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 65 }
+        Instr.I32GeS
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 90 }
+        Instr.I32LeS
+        Instr.I32And
+        Instr.End
+    ])
+    assert pass_gvn_rle_dse_licm(mut m_rng, OptLevel.Oz)
+    assert m_rng.funcs[0].code.len() == 6
+    assert m_rng.funcs[0].code[3] == (Instr.I32Const { v: 25 })
+    assert m_rng.funcs[0].code[4] == Instr.I32LeU
+
+    // 2. Store-to-load forwarding across disjoint offset on same base + DSE of overwritten store
+    let m_rle = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        // Dead store at offset=0 immediately overwritten at offset=0!
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Store { align: 2, offset: 0 }
+        // Disjoint store at offset=8 on SAME base 0 -> does NOT clobber offset=0!
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 9 }
+        Instr.I32Store { align: 2, offset: 8 }
+        // Load offset=0 -> forwarded directly to `local.get 1`!
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load { align: 2, offset: 0 }
+        Instr.End
+    ])
+    assert pass_gvn_rle_dse_licm(mut m_rle, OptLevel.O3)
+    // No I32Load remains, and only 2 stores remain!
+    let loads: u32 = 0
+    let stores: u32 = 0
+    for i in 0..m_rle.funcs[0].code.len() {
+        if m_rle.funcs[0].code[i] is Instr.I32Load { .. } { loads += 1 }
+        if m_rle.funcs[0].code[i] is Instr.I32Store { .. } { stores += 1 }
+    }
+    assert loads == 0
+    assert stores == 2
+
+    // 3. Trap-aware DSE guard: intervening `i32.div_s` MUST prevent deleting earlier store!
+    let m_dse_trap = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32DivS
+        Instr.Drop
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.End
+    ])
+    let _ = pass_gvn_rle_dse_licm(mut m_dse_trap, OptLevel.O3)
+    let st_cnt: u32 = 0
+    for i in 0..m_dse_trap.funcs[0].code.len() {
+        if m_dse_trap.funcs[0].code[i] is Instr.I32Store { .. } { st_cnt += 1 }
+    }
+    assert st_cnt == 2
+
+    // 4. LICM hoists loop-invariant `local.get 0 * local.get 1` right before `Loop`!
+    let m_licm = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Mul
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Add
+        Instr.LocalTee { idx: 2 }
+        Instr.I32Const { v: 100 }
+        Instr.I32LtS
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 2 }
+        Instr.End
+    ])
+    assert pass_gvn_rle_dse_licm(mut m_licm, OptLevel.O3)
+    // Multiply was hoisted BEFORE `Loop`!
+    assert m_licm.funcs[0].code[2] == Instr.I32Mul
+    assert m_licm.funcs[0].code[4] == (Instr.Loop { bt: BlockType.Empty })
+}
+
+test "fn_tailcall return_call lowering and flag gating" {
+    let m = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Sub
+        Instr.Call { func_idx: 0 }
+        Instr.Return
+        Instr.End
+    ])
+    // Disabled by default!
+    let opts_off = OptOptions.for_level(OptLevel.Oz)
+    assert !pass_tail_call_opt(mut m, opts_off)
+    // Enabled with `--enable-tail-call`
+    let opts_on = OptOptions.for_level(OptLevel.Oz)
+    opts_on.enable_tail_call = true
+    assert pass_tail_call_opt(mut m, opts_on)
+    assert m.funcs[0].code.len() == 5
+    assert m.funcs[0].code[3] == (Instr.ReturnCall { func_idx: 0 })
+}

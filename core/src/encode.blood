@@ -157,6 +157,12 @@ priv fn write_instr(
             write_u32_leb(mut out, type_idx)
             write_u32_leb(mut out, table_idx)
         }
+        Instr.ReturnCall { func_idx } => { out.push(0x12); write_u32_leb(mut out, func_idx) }
+        Instr.ReturnCallIndirect { type_idx, table_idx } => {
+            out.push(0x13)
+            write_u32_leb(mut out, type_idx)
+            write_u32_leb(mut out, table_idx)
+        }
         Instr.Drop => out.push(0x1A)
         Instr.Select => out.push(0x1B)
         Instr.SelectTyped { idx } => {
@@ -796,6 +802,8 @@ pub fn instr_encoded_size(
         }
         Instr.Call { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
         Instr.CallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
+        Instr.ReturnCall { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
+        Instr.ReturnCallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
         Instr.SelectTyped { idx } => {
             let vts = select_types[idx.to_u64()]
             1 + leb_u32_size(vts.len().to_u32()).to_u64() + vts.len()

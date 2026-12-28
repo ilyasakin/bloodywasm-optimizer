@@ -380,3 +380,127 @@ test "mod pass_icf merges near-identical functions differing by constant into sh
     let after = measure_module_bytes(m)
     assert after < before
 }
+
+test "mod pass_module_dce preserves return_call target" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    // func 0 (exported): tail-calls func 1
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.ReturnCall { func_idx: 1 }, Instr.End]))
+    // func 1 (live only via return_call!)
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    // func 2 (dead)
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 99 }, Instr.End]))
+    m.exports.push(ExportEntry { name: "tail_inc", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_module_dce(mut m)
+    assert ch
+    assert m.funcs.len() == 2
+    assert m.funcs[0].code[1] == (Instr.ReturnCall { func_idx: 1 })
+}
+
+test "mod weapon3 devirtualizes constant call_indirect and folds rodata and pure const return" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0: (i32) -> i32
+    m.types.push(FuncType { params: [], results: [ValType.I32] })            // 1: () -> i32
+
+    // Internal unexported read-only memory with 0x12345678 at offset 16
+    m.memories.push(Limits { min: 1, max: .None })
+    m.data.push(DataSegment {
+        mem_idx: 0
+        offset_expr: [Instr.I32Const { v: 16 }, Instr.End]
+        bytes: [0x78, 0x56, 0x34, 0x12]
+        passive: false
+    })
+    // Internal closed table with func 1 at slot 1
+    m.tables.push(TableType { elem_type: ValType.FuncRef, limits: Limits { min: 4, max: .None } })
+    m.elems.push(ElemSegment {
+        mode: ElemMode.Active
+        table_idx: 0
+        offset_expr: [Instr.I32Const { v: 1 }, Instr.End]
+        elem_type: ValType.FuncRef
+        use_exprs: false
+        func_idxs: [1]
+        init_exprs: []
+    })
+
+    // func 0: calls slot 1 indirectly, loads rodata at 16, calls pure const func 2
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.CallIndirect { type_idx: 0, table_idx: 0 }
+        Instr.I32Const { v: 16 }
+        Instr.I32Load { align: 2, offset: 0 }
+        Instr.I32Add
+        Instr.Call { func_idx: 2 }
+        Instr.I32Add
+        Instr.End
+    ]))
+    // func 1: target of table slot 1
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 5 }, Instr.I32Add, Instr.End]))
+    // func 2: pure constant-returning function
+    m.funcs.push(make_func(1, [], [Instr.I32Const { v: 77 }, Instr.End]))
+    m.exports.push(ExportEntry { name: "entry", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_devirt_rodata_ipsccp(mut m, OptLevel.Oz)
+    assert ch
+    // call_indirect -> direct Call(1); rodata load -> I32Const(0x12345678); Call(2) -> I32Const(77)!
+    assert m.funcs[0].code[1] == (Instr.Call { func_idx: 1 })
+    assert m.funcs[0].code[2] == (Instr.I32Const { v: 0x1234_5678 })
+    assert m.funcs[0].code[4] == (Instr.I32Const { v: 77 })
+}
+
+priv fn make_outline_test_body(a: u32, b: u32, tail: i32) -> Vec<Instr> {
+    [
+        Instr.LocalGet { idx: a }, Instr.I32Const { v: 123456 }, Instr.I32Xor,
+        Instr.LocalGet { idx: b }, Instr.I32Const { v: 789012 }, Instr.I32Add,
+        Instr.I32Mul,
+        Instr.LocalGet { idx: a }, Instr.I32Const { v: 5 }, Instr.I32Rotl,
+        Instr.I32Xor,
+        Instr.I32Const { v: 654321 }, Instr.I32Add,
+        Instr.LocalGet { idx: b }, Instr.I32Const { v: 13 }, Instr.I32Rotr,
+        Instr.I32Xor,
+        Instr.I32Const { v: tail }, Instr.I32Add,
+        Instr.End
+    ]
+}
+
+test "mod weapon4 cross-function outlining extracts repeated local-parameterized sequence" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] })
+    // 4 functions containing the exact same 17-op pattern using different local indices!
+    m.funcs.push(make_func(0, [], make_outline_test_body(0, 1, 1)))
+    m.funcs.push(make_func(0, [], make_outline_test_body(1, 0, 2)))
+    m.funcs.push(make_func(0, [], make_outline_test_body(0, 1, 3)))
+    m.funcs.push(make_func(0, [], make_outline_test_body(1, 0, 4)))
+    m.exports.push(ExportEntry { name: "f0", kind: ExportKind.Func, index: 0 })
+    m.exports.push(ExportEntry { name: "f1", kind: ExportKind.Func, index: 1 })
+    m.exports.push(ExportEntry { name: "f2", kind: ExportKind.Func, index: 2 })
+    m.exports.push(ExportEntry { name: "f3", kind: ExportKind.Func, index: 3 })
+
+    let before = measure_module_bytes(m)
+    let ch = pass_cross_func_outlining(mut m, OptLevel.Oz)
+    assert ch
+    assert m.funcs.len() == 5
+    let after = measure_module_bytes(m)
+    assert after < before
+}
+
+test "mod weapon5 wire clustering groups similar functions under optimize_for_wire" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    // Interleave A1, B1, A2, B2 where A uses i32.add/xor and B uses f64 ops
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 7 }, Instr.I32Add, Instr.I32Const { v: 3 }, Instr.I32Xor, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.F64Const { bits: 0x3FF0_0000_0000_0000 }, Instr.F64Const { bits: 0x4000_0000_0000_0000 }, Instr.F64Mul, Instr.Drop, Instr.LocalGet { idx: 0 }, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 7 }, Instr.I32Add, Instr.I32Const { v: 3 }, Instr.I32Xor, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.F64Const { bits: 0x3FF0_0000_0000_0000 }, Instr.F64Const { bits: 0x4000_0000_0000_0000 }, Instr.F64Mul, Instr.Drop, Instr.LocalGet { idx: 0 }, Instr.End]))
+    m.exports.push(ExportEntry { name: "e0", kind: ExportKind.Func, index: 0 })
+    m.exports.push(ExportEntry { name: "e1", kind: ExportKind.Func, index: 1 })
+
+    let opts = OptOptions.for_level(OptLevel.Oz)
+    opts.optimize_for_wire = true
+    let ch = pass_wire_cluster(mut m, opts)
+    assert ch
+    // A1 and A2 should now be adjacent (indices 0 and 1)!
+    assert m.funcs[0].code[2] == Instr.I32Add
+    assert m.funcs[1].code[2] == Instr.I32Add
+}

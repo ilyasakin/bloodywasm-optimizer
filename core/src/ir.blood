@@ -145,6 +145,8 @@ pub enum Instr {
     Return
     Call { func_idx: u32 }
     CallIndirect { type_idx: u32, table_idx: u32 }
+    ReturnCall { func_idx: u32 }
+    ReturnCallIndirect { type_idx: u32, table_idx: u32 }
 
     // Parametric (0x1A..0x1C)
     Drop
@@ -754,12 +756,16 @@ pub fn instr_is_terminator(op: Instr) -> bool {
         Instr.Br { .. } => true
         Instr.BrTable { .. } => true
         Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         _ => false
     }
 }
 
 pub fn instr_reads_memory(op: Instr) -> bool {
     match op {
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         Instr.I32Load { .. } => true
         Instr.I64Load { .. } => true
         Instr.F32Load { .. } => true
@@ -784,6 +790,8 @@ pub fn instr_reads_memory(op: Instr) -> bool {
 
 pub fn instr_writes_memory(op: Instr) -> bool {
     match op {
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         Instr.I32Store { .. } => true
         Instr.I64Store { .. } => true
         Instr.F32Store { .. } => true
@@ -808,6 +816,8 @@ pub fn instr_can_trap(op: Instr) -> bool {
         Instr.Unreachable => true
         Instr.Call { .. } => true
         Instr.CallIndirect { .. } => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         Instr.TableGet { .. } => true
         Instr.TableSet { .. } => true
         Instr.I32Load { .. } => true
@@ -1121,6 +1131,14 @@ priv fn remap_instrs_func(mut code: Vec<Instr>, func_map: Vec<u32>) {
                     }
                 }
             }
+            Instr.ReturnCall { func_idx } => {
+                if func_idx.to_u64() < map_len {
+                    let nf = func_map[func_idx.to_u64()]
+                    if nf != NO_INDEX {
+                        code[i] = Instr.ReturnCall { func_idx: nf }
+                    }
+                }
+            }
             Instr.RefFunc { func_idx } => {
                 if func_idx.to_u64() < map_len {
                     let nf = func_map[func_idx.to_u64()]
@@ -1230,6 +1248,14 @@ pub fn remap_type_indices(mut m: Module, type_map: Vec<u32>) {
                         }
                     }
                 }
+                Instr.ReturnCallIndirect { type_idx, table_idx } => {
+                    if type_idx.to_u64() < map_len {
+                        let nt = type_map[type_idx.to_u64()]
+                        if nt != NO_INDEX {
+                            m.funcs[i].code[j] = Instr.ReturnCallIndirect { type_idx: nt, table_idx }
+                        }
+                    }
+                }
                 _ => ()
             }
         }
@@ -1297,6 +1323,11 @@ pub fn remap_table_indices(mut m: Module, table_map: Vec<u32>) {
                 Instr.CallIndirect { type_idx, table_idx } => {
                     if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
                         m.funcs[i].code[j] = Instr.CallIndirect { type_idx, table_idx: table_map[table_idx.to_u64()] }
+                    }
+                }
+                Instr.ReturnCallIndirect { type_idx, table_idx } => {
+                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
+                        m.funcs[i].code[j] = Instr.ReturnCallIndirect { type_idx, table_idx: table_map[table_idx.to_u64()] }
                     }
                 }
                 Instr.TableGet { table_idx } => {

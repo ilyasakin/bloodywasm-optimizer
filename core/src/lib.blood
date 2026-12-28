@@ -1,12 +1,12 @@
 namespace bloodywasm_opt
 
 // ============================================================================
-// bloodywasm-optimizer v1.0.0 — Core Public API
+// bloodywasm-optimizer v2.0.0 — Core Public API
 // Pure Blood (caps: [], 0 unsafe, 0 host imports, 100% deterministic).
 // ============================================================================
 
 pub fn version() -> str {
-    "1.0.0"
+    "2.0.0"
 }
 
 pub fn optimize_wasm(bytes: Vec<u8>, options: OptOptions) -> OptResult {

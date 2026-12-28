@@ -13,12 +13,12 @@ namespace bloodywasm_opt
 //   - Fixed-point iteration: merging leaf duplicates exposes caller duplicates!
 // ============================================================================
 
-priv const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325
-priv const FNV_PRIME: u64 = 0x0000_0100_0000_01B3
+pub const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325
+pub const FNV_PRIME: u64 = 0x0000_0100_0000_01B3
 priv const SELF_FUNC_SENTINEL: u32 = 0xFFFF_FFFE
 
 @overflow(wrap)
-priv fn fnv_mix_u64(h: u64, v: u64) -> u64 {
+pub fn fnv_mix_u64(h: u64, v: u64) -> u64 {
     (h ^ v) * FNV_PRIME
 }
 
@@ -83,6 +83,14 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
         }
         Instr.CallIndirect { type_idx, table_idx } => {
             let h = hash_blocktype(fnv_mix_u64(h0, 0x11), BlockType.TypeIdx { idx: type_idx }, types)
+            fnv_mix_u64(h, table_idx.to_u64())
+        }
+        Instr.ReturnCall { func_idx } => {
+            let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
+            fnv_mix_u64(fnv_mix_u64(h0, 0x12), norm.to_u64())
+        }
+        Instr.ReturnCallIndirect { type_idx, table_idx } => {
+            let h = hash_blocktype(fnv_mix_u64(h0, 0x13), BlockType.TypeIdx { idx: type_idx }, types)
             fnv_mix_u64(h, table_idx.to_u64())
         }
         Instr.Drop => fnv_mix_u64(h0, 0x1A)
@@ -342,6 +350,24 @@ priv fn instr_structurally_eq(
             }
             return false
         }
+        Instr.ReturnCall { func_idx: ca } => {
+            if op_b is Instr.ReturnCall { func_idx: cb } {
+                let na = if ca == idx_a { SELF_FUNC_SENTINEL } else { ca }
+                let nb = if cb == idx_b { SELF_FUNC_SENTINEL } else { cb }
+                return na == nb
+            }
+            return false
+        }
+        Instr.ReturnCallIndirect { type_idx: ta, table_idx: tbl_a } => {
+            if op_b is Instr.ReturnCallIndirect { type_idx: tb, table_idx: tbl_b } {
+                return tbl_a == tbl_b && blocktype_structurally_eq(
+                    BlockType.TypeIdx { idx: ta },
+                    BlockType.TypeIdx { idx: tb },
+                    types,
+                )
+            }
+            return false
+        }
         Instr.RefFunc { func_idx: ra } => {
             if op_b is Instr.RefFunc { func_idx: rb } {
                 let na = if ra == idx_a { SELF_FUNC_SENTINEL } else { ra }
@@ -457,7 +483,25 @@ priv fn func_bodies_identical(m: Module, def_a: u64, def_b: u64, num_imp: u32) -
     true
 }
 
+pub fn pass_icf_with_level(mut m: Module, level: OptLevel) -> bool {
+    let any_changed = pass_icf_exact(mut m)
+
+    // Phase 2: Near-Identical Function Merging (Parameterized ICF)
+    // Strictly gated to -Os / -Oz so -O2 / -O3 NEVER pay trampoline call overhead!
+    if level == OptLevel.Os || level == OptLevel.Oz {
+        if merge_similar_funcs(mut m) {
+            any_changed = true
+        }
+    }
+
+    any_changed
+}
+
 pub fn pass_icf(mut m: Module) -> bool {
+    pass_icf_with_level(mut m, OptLevel.Oz)
+}
+
+pub fn pass_icf_exact(mut m: Module) -> bool {
     let any_changed = false
     let num_imp = m.num_imported_funcs()
 
@@ -537,12 +581,6 @@ pub fn pass_icf(mut m: Module) -> bool {
 
         m.funcs = move new_funcs
         remap_func_indices(mut m, func_map)
-    }
-
-    // Phase 2: Near-Identical Function Merging (Parameterized ICF)
-    // Merges skeleton-identical functions differing only at 1..6 constant immediates!
-    if merge_similar_funcs(mut m) {
-        any_changed = true
     }
 
     any_changed

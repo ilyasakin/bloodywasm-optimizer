@@ -460,6 +460,12 @@ priv fn decode_instructions(
                 let table_idx = c.read_u32_leb(data)?
                 ops.push(Instr.CallIndirect { type_idx, table_idx })
             }
+            0x12 => ops.push(Instr.ReturnCall { func_idx: c.read_u32_leb(data)? })
+            0x13 => {
+                let type_idx = c.read_u32_leb(data)?
+                let table_idx = c.read_u32_leb(data)?
+                ops.push(Instr.ReturnCallIndirect { type_idx, table_idx })
+            }
             0x1A => ops.push(Instr.Drop)
             0x1B => ops.push(Instr.Select)
             0x1C => {

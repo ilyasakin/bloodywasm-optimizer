@@ -1,0 +1,310 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon 5: SimHash + Call-Graph Brotli-11 Wire Clustering
+// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+//
+// Places structurally similar functions adjacent to one another inside
+// Brotli's LZ77 sliding window:
+//   - In `-Os`/`-Oz`: leaves hot functions at indices < 128 untouched
+//     (preserving 100% of 1-byte LEB128 raw savings!) and clusters all
+//     remaining defined functions (>= 128) by 64-bit opcode-bigram SimHash
+//     + direct call-graph locality!
+//   - Under `--optimize-for-wire`: clusters ALL defined functions for maximum
+//     compressed wire-size reduction!
+// ============================================================================
+
+priv fn wire_op_bucket(op: Instr) -> u64 {
+    match op {
+        Instr.Unreachable => 1
+        Instr.Nop => 2
+        Instr.Block { .. } => 3
+        Instr.Loop { .. } => 4
+        Instr.If { .. } => 5
+        Instr.Else => 6
+        Instr.End => 7
+        Instr.Br { .. } => 8
+        Instr.BrIf { .. } => 9
+        Instr.BrTable { .. } => 10
+        Instr.Return => 11
+        Instr.Call { .. } => 12
+        Instr.CallIndirect { .. } => 13
+        Instr.ReturnCall { .. } => 14
+        Instr.ReturnCallIndirect { .. } => 15
+        Instr.Drop => 16
+        Instr.Select => 17
+        Instr.SelectTyped { .. } => 17
+        Instr.LocalGet { .. } => 18
+        Instr.LocalSet { .. } => 19
+        Instr.LocalTee { .. } => 20
+        Instr.GlobalGet { .. } => 21
+        Instr.GlobalSet { .. } => 22
+        Instr.I32Load { .. } => 23
+        Instr.I64Load { .. } => 24
+        Instr.F32Load { .. } => 25
+        Instr.F64Load { .. } => 26
+        Instr.I32Load8S { .. } => 27
+        Instr.I32Load8U { .. } => 27
+        Instr.I32Load16S { .. } => 28
+        Instr.I32Load16U { .. } => 28
+        Instr.I64Load8S { .. } => 29
+        Instr.I64Load8U { .. } => 29
+        Instr.I64Load16S { .. } => 29
+        Instr.I64Load16U { .. } => 29
+        Instr.I64Load32S { .. } => 30
+        Instr.I64Load32U { .. } => 30
+        Instr.I32Store { .. } => 31
+        Instr.I64Store { .. } => 32
+        Instr.F32Store { .. } => 33
+        Instr.F64Store { .. } => 34
+        Instr.I32Store8 { .. } => 35
+        Instr.I32Store16 { .. } => 35
+        Instr.I64Store8 { .. } => 36
+        Instr.I64Store16 { .. } => 36
+        Instr.I64Store32 { .. } => 36
+        Instr.I32Const { .. } => 37
+        Instr.I64Const { .. } => 38
+        Instr.F32Const { .. } => 39
+        Instr.F64Const { .. } => 40
+        Instr.I32Add => 41
+        Instr.I32Sub => 42
+        Instr.I32Mul => 43
+        Instr.I64Add => 44
+        Instr.I64Sub => 45
+        Instr.I64Mul => 46
+        Instr.F32Add => 47
+        Instr.F32Mul => 47
+        Instr.F64Add => 48
+        Instr.F64Mul => 48
+        Instr.SimdOp { .. } => 49
+        Instr.SimdConst { .. } => 50
+        Instr.SimdLane { .. } => 51
+        Instr.SimdMem { .. } => 52
+        Instr.SimdMemLane { .. } => 52
+        Instr.MemoryCopy { .. } => 53
+        Instr.MemoryFill { .. } => 54
+        _ => 55
+    }
+}
+
+@overflow(wrap)
+priv fn simhash_mix_feature(mut acc: Vec<i32>, feat: u64, weight: i32) {
+    // SplitMix64 avalanche for uniform 64-bit feature projection
+    let z = feat + 0x9E37_79B9_7F4A_7C15
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    let h = z ^ (z >> 31)
+    for bit in 0..64u64 {
+        if ((h >> bit) & 1) != 0 {
+            acc[bit] = acc[bit] + weight
+        } else {
+            acc[bit] = acc[bit] - weight
+        }
+    }
+}
+
+@derive(Copy)
+priv struct WireSig {
+    simhash: u64
+    callee0: u32
+    callee1: u32
+    callee2: u32
+    callee3: u32
+    size_bucket: u8
+}
+
+priv fn compute_wire_sig(f: FuncBody, num_imp: u32, n_funcs: u64) -> WireSig {
+    let acc: Vec<i32> = Vec.with_capacity<i32>(64)
+    for _ in 0..64 { acc.push(0) }
+
+    let code = f.code
+    let clen = code.len()
+    let prev: u64 = 0
+    let c0: u32 = NO_INDEX
+    let c1: u32 = NO_INDEX
+    let c2: u32 = NO_INDEX
+    let c3: u32 = NO_INDEX
+
+    // Sample up to 256 instructions per function for O(1)-bounded SimHash speed
+    let stride: u64 = if clen > 512 { clen / 256 } else { 1 }
+    let i: u64 = 0
+    while i < clen {
+        let op = code[i]
+        let b = wire_op_bucket(op)
+        let bigram = (prev << 8) | b
+        simhash_mix_feature(mut acc, bigram, 1)
+        match op {
+            Instr.Call { func_idx } => {
+                simhash_mix_feature(mut acc, 0x1000_0000u64 | func_idx.to_u64(), 4)
+                if func_idx >= num_imp {
+                    let di = func_idx - num_imp
+                    if di.to_u64() < n_funcs {
+                        if c0 == NO_INDEX { c0 = di }
+                        else if c1 == NO_INDEX && c0 != di { c1 = di }
+                        else if c2 == NO_INDEX && c0 != di && c1 != di { c2 = di }
+                        else if c3 == NO_INDEX && c0 != di && c1 != di && c2 != di { c3 = di }
+                    }
+                }
+            }
+            Instr.I32Const { v } => {
+                if v > 63 || v < -64 {
+                    simhash_mix_feature(mut acc, 0x5000_0000u64 | v.to_u32().to_u64(), 2)
+                }
+            }
+            Instr.I64Const { v } => {
+                if v > 63 || v < -64 {
+                    simhash_mix_feature(mut acc, 0x6000_0000u64 ^ v.to_u64(), 2)
+                }
+            }
+            Instr.I32Load { offset, .. } => simhash_mix_feature(mut acc, 0x2000_0000u64 | offset.to_u64(), 2)
+            Instr.I64Load { offset, .. } => simhash_mix_feature(mut acc, 0x2100_0000u64 | offset.to_u64(), 2)
+            Instr.F32Load { offset, .. } => simhash_mix_feature(mut acc, 0x2200_0000u64 | offset.to_u64(), 2)
+            Instr.F64Load { offset, .. } => simhash_mix_feature(mut acc, 0x2300_0000u64 | offset.to_u64(), 2)
+            Instr.I32Load8U { offset, .. } => simhash_mix_feature(mut acc, 0x2400_0000u64 | offset.to_u64(), 1)
+            Instr.I32Load16U { offset, .. } => simhash_mix_feature(mut acc, 0x2500_0000u64 | offset.to_u64(), 1)
+            Instr.I32Store { offset, .. } => simhash_mix_feature(mut acc, 0x3000_0000u64 | offset.to_u64(), 2)
+            Instr.I64Store { offset, .. } => simhash_mix_feature(mut acc, 0x3100_0000u64 | offset.to_u64(), 2)
+            Instr.F32Store { offset, .. } => simhash_mix_feature(mut acc, 0x3200_0000u64 | offset.to_u64(), 2)
+            Instr.F64Store { offset, .. } => simhash_mix_feature(mut acc, 0x3300_0000u64 | offset.to_u64(), 2)
+            Instr.SimdMem { aux_idx, .. } => {
+                if aux_idx.to_u64() < f.simd_mem.len() {
+                    simhash_mix_feature(mut acc, 0x3800_0000u64 | f.simd_mem[aux_idx.to_u64()].offset.to_u64(), 2)
+                }
+            }
+            _ => ()
+        }
+        prev = b
+        i += stride
+    }
+
+    // Mix function signature type_idx (weight 1)
+    simhash_mix_feature(mut acc, 0x4000_0000u64 | f.type_idx.to_u64(), 1)
+
+    let sig: u64 = 0
+    for bit in 0..64u64 {
+        if acc[bit] >= 0 {
+            sig = sig | (1u64 << bit)
+        }
+    }
+
+    let sb: u8 = if clen < 24 { 0 } else if clen < 80 { 1 } else if clen < 250 { 2 } else { 3 }
+    WireSig { simhash: sig, callee0: c0, callee1: c1, callee2: c2, callee3: c3, size_bucket: sb }
+}
+
+priv fn wire_distance(a: WireSig, b: WireSig, idx_a: u32, idx_b: u32) -> u32 {
+    let dist = std.u64.popcount(a.simhash ^ b.simhash).to_u32()
+    // Call-graph adjacency bonus (direct caller <-> callee share constants/types/structures)
+    let call_linked = a.callee0 == idx_b || a.callee1 == idx_b || a.callee2 == idx_b || a.callee3 == idx_b
+        || b.callee0 == idx_a || b.callee1 == idx_a || b.callee2 == idx_a || b.callee3 == idx_a
+    if call_linked {
+        if dist > 7 { dist -= 7 } else { dist = 0 }
+    }
+    if a.size_bucket == b.size_bucket && dist > 1 {
+        dist -= 1
+    }
+    dist
+}
+
+pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
+    let run_wire = opts.optimize_for_wire || opts.level == OptLevel.Os || opts.level == OptLevel.Oz
+    if !run_wire {
+        return false
+    }
+
+    let n_funcs = m.funcs.len()
+    let num_imp = m.num_imported_funcs()
+    // ALWAYS protect the 0..127 1-byte LEB128 hot prefix when total functions > 128!
+    // (When total <= 128 under --optimize-for-wire, all indices are already 1 byte.)
+    let cluster_start: u64 = if num_imp.to_u64() + n_funcs > 128 && num_imp < 128 {
+        (128u32 - num_imp).to_u64()
+    } else if opts.optimize_for_wire {
+        0
+    } else {
+        return false
+    }
+
+    if n_funcs <= cluster_start + 2 {
+        return false
+    }
+    let m_len = n_funcs - cluster_start
+
+    // Compute 64-bit SimHash + call-graph signature for each function in [cluster_start..n_funcs)
+    let sigs: Vec<WireSig> = Vec.with_capacity<WireSig>(m_len)
+    for i in 0..m_len {
+        sigs.push(compute_wire_sig(m.funcs[cluster_start + i], num_imp, n_funcs))
+    }
+
+    // Locality-preserving SimHash greedy chain over [0..m_len):
+    // Pull a non-adjacent function forward ONLY when it has strong structural similarity
+    // (Hamming distance <= 14 out of 64 bits or direct call-graph link); otherwise follow
+    // the next unvisited function in original LLVM order to preserve module locality!
+    let visited: Vec<bool> = Vec.with_capacity<bool>(m_len)
+    for _ in 0..m_len { visited.push(false) }
+    let chain: Vec<u32> = Vec.with_capacity<u32>(m_len)
+
+    let cur: u64 = 0
+    visited[0] = true
+    chain.push(0)
+    let next_unvisited: u64 = 1
+    let sim_thresh: u32 = if opts.optimize_for_wire { 18 } else { 14 }
+
+    for _ in 1..m_len {
+        while next_unvisited < m_len && visited[next_unvisited] {
+            next_unvisited += 1
+        }
+        if next_unvisited >= m_len { break }
+
+        let cur_sig = sigs[cur]
+        let cur_def = (cluster_start + cur).to_u32()
+        let nat_dist = wire_distance(cur_sig, sigs[next_unvisited], cur_def, (cluster_start + next_unvisited).to_u32())
+        let best_i = next_unvisited
+        let best_dist = nat_dist
+
+        if nat_dist > 4 {
+            for cand in next_unvisited..m_len {
+                if visited[cand] { continue }
+                let d = wire_distance(cur_sig, sigs[cand], cur_def, (cluster_start + cand).to_u32())
+                if d <= sim_thresh && d + 4 < best_dist {
+                    best_dist = d
+                    best_i = cand
+                    if d == 0 { break }
+                }
+            }
+        }
+        visited[best_i] = true
+        chain.push(best_i.to_u32())
+        cur = best_i
+    }
+
+    // Check if order actually changed
+    let is_ident = for i in 0..m_len {
+        if chain[i] != i.to_u32() { break false }
+    } else {
+        true
+    }
+    if is_ident {
+        return false
+    }
+
+    // Build full func remap table preserving [0..num_imp) and [num_imp..num_imp+cluster_start)
+    let total_f = num_imp.to_u64() + n_funcs
+    let func_map: Vec<u32> = Vec.with_capacity<u32>(total_f)
+    for i in 0..num_imp { func_map.push(i) }
+    for i in 0..cluster_start { func_map.push(num_imp + i.to_u32()) }
+    for _ in 0..m_len { func_map.push(0) }
+
+    let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs)
+    for i in 0..cluster_start {
+        new_funcs.push(clone_func_body(m.funcs[i]))
+    }
+    for new_pos in 0..m_len {
+        let old_rel = chain[new_pos].to_u64()
+        let old_def = cluster_start + old_rel
+        func_map[num_imp.to_u64() + old_def] = num_imp + (cluster_start + new_pos).to_u32()
+        new_funcs.push(clone_func_body(m.funcs[old_def]))
+    }
+
+    m.funcs = move new_funcs
+    remap_func_indices(mut m, func_map)
+    true
+}

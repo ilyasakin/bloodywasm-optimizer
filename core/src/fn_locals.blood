@@ -43,6 +43,8 @@ priv fn is_control_op(op: Instr) -> bool {
         Instr.BrIf { .. } => true
         Instr.BrTable { .. } => true
         Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         Instr.Unreachable => true
         _ => false
     }
@@ -502,7 +504,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             if is_control_op(op) {
                 // Any unread local write in this BB immediately before `Return` or `Unreachable`
                 // (or right before the final function `End`) is 100% DEAD!
-                if op == Instr.Return || op == Instr.Unreachable || (op == Instr.End && i == n - 1) {
+                if op == Instr.Return || (op is Instr.ReturnCall { .. }) || (op is Instr.ReturnCallIndirect { .. }) || op == Instr.Unreachable || (op == Instr.End && i == n - 1) {
                     for w in 0..bb_writes.len() {
                         let u = bb_writes[w].to_u64()
                         if last_wr_gen[u] == gen {
@@ -759,7 +761,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                                 if read_locals[rl] == widx { conflict = true; break }
                             }
                         } else if reads_global {
-                            if (ck is Instr.GlobalSet { .. }) || (ck is Instr.Call { .. }) || (ck is Instr.CallIndirect { .. }) {
+                            if (ck is Instr.GlobalSet { .. }) || (ck is Instr.Call { .. }) || (ck is Instr.CallIndirect { .. }) || (ck is Instr.ReturnCall { .. }) || (ck is Instr.ReturnCallIndirect { .. }) {
                                 conflict = true
                             }
                         }
@@ -1250,6 +1252,8 @@ priv fn sort_intervals(mut arr: Vec<LocalInterval>) {
     }
 }
 
+// Sort by ValType group (minimal local-decl header) and frequency descending within each group
+// (concentrates Brotli Huffman symbol probabilities onto small indices 0..3 -> huge ~19 KB br11 win!).
 priv fn slot_less_type_refs(a: SlotInfo, b: SlotInfo) -> bool {
     if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
     if a.refs != b.refs { return a.refs > b.refs }

@@ -22,6 +22,8 @@ const FLAG_STRIP_PRODUCERS = 1 << 5;
 const FLAG_STRIP_TARGET_FEATURES = 1 << 6;
 const FLAG_EMIT_WAT = 1 << 7;
 const FLAG_KEEP_DEBUG = 1 << 8;
+const FLAG_OPTIMIZE_FOR_WIRE = 1 << 9;
+const FLAG_ENABLE_TAIL_CALL = 1 << 10;
 
 const WASM_SECTION_NAMES = Object.freeze({
   0: 'Custom',
@@ -56,6 +58,8 @@ const el = {
   flagStripProducers: document.getElementById('flag-strip-producers'),
   flagStripTarget: document.getElementById('flag-strip-target'),
   flagEmitWat: document.getElementById('flag-emit-wat'),
+  flagOptimizeForWire: document.getElementById('flag-optimize-for-wire'),
+  flagEnableTailCall: document.getElementById('flag-enable-tail-call'),
   cliPreview: document.getElementById('cli-preview'),
   btnRun: document.getElementById('btn-run'),
   btnDownload: document.getElementById('btn-download'),
@@ -493,6 +497,8 @@ function getCurrentFlags() {
   if (el.flagStripProducers.checked) flags |= FLAG_STRIP_PRODUCERS;
   if (el.flagStripTarget.checked) flags |= FLAG_STRIP_TARGET_FEATURES;
   if (el.flagEmitWat.checked) flags |= FLAG_EMIT_WAT;
+  if (el.flagOptimizeForWire?.checked) flags |= FLAG_OPTIMIZE_FOR_WIRE;
+  if (el.flagEnableTailCall?.checked) flags |= FLAG_ENABLE_TAIL_CALL;
   return flags;
 }
 
@@ -503,6 +509,8 @@ function updateCliPreview() {
   if (el.flagStripProducers.checked) parts.push('--strip-producers');
   if (el.flagStripTarget.checked) parts.push('--strip-target-features');
   if (el.flagEmitWat.checked) parts.push('--emit-wat');
+  if (el.flagOptimizeForWire?.checked) parts.push('--optimize-for-wire');
+  if (el.flagEnableTailCall?.checked) parts.push('--enable-tail-call');
   if (state.inputName) parts.push(state.inputName);
   el.cliPreview.textContent = parts.join(' ');
 }
@@ -859,8 +867,10 @@ function wireEvents() {
     el.flagStripProducers,
     el.flagStripTarget,
     el.flagEmitWat,
+    el.flagOptimizeForWire,
+    el.flagEnableTailCall,
   ]) {
-    cb.addEventListener('change', () => {
+    cb?.addEventListener('change', () => {
       updateCliPreview();
       if (state.inputBytes) runOptimization();
     });

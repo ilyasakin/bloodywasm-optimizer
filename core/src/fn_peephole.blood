@@ -994,6 +994,8 @@ priv fn is_bb_boundary(op: Instr) -> bool {
         Instr.BrIf { .. } => true
         Instr.BrTable { .. } => true
         Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
         Instr.Unreachable => true
         _ => false
     }

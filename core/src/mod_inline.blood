@@ -109,6 +109,15 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32) -> CalleeInfo {
             Instr.CallIndirect { .. } => {
                 has_calls = true
             }
+            Instr.ReturnCall { .. } => {
+                // Never inline a callee containing a tail-call (it would return from the caller!)
+                has_calls = true
+                calls_self = true
+            }
+            Instr.ReturnCallIndirect { .. } => {
+                has_calls = true
+                calls_self = true
+            }
             _ => ()
         }
     }
@@ -274,22 +283,16 @@ priv fn should_inline_callee(
                 return info.instr_count <= 64 && info.n_locals <= 8
             }
             OptLevel.O2 => {
-                return info.instr_count <= 72 && info.n_locals <= 8
+                return info.instr_count <= 96 && info.n_locals <= 10
             }
             OptLevel.O3 => {
-                return info.instr_count <= 100 && info.n_locals <= 10
+                return info.instr_count <= 160 && info.n_locals <= 14
             }
             _ => return false
         }
     }
 
     // Multi-caller or pinned callee:
-    // NEVER inline multi-caller functions containing calls (prevents re-inlining
-    // merge_similar_funcs trampolines in --converge and avoids Brotli-11 / V8 bloat!).
-    if info.has_calls {
-        return false
-    }
-
     let call_bytes = 1u64 + leb_u32_size(callee_idx).to_u64()
     let eff_body_bytes = if info.direct_stack_params {
         let saved = info.n_params.to_u64() * 2
@@ -303,16 +306,22 @@ priv fn should_inline_callee(
     match level {
         OptLevel.Oz => {
             // Strictly non-increasing raw size, leaf-only, tiny (zero Brotli-11 blowup!)
-            info.n_locals == 0 && info.instr_count <= 5 && site_bytes <= call_bytes
+            !info.has_calls && info.n_locals == 0 && info.instr_count <= 5 && site_bytes <= call_bytes
         }
         OptLevel.Os => {
-            info.n_locals == 0 && info.instr_count <= 6 && site_bytes <= call_bytes + 1
+            !info.has_calls && info.n_locals == 0 && info.instr_count <= 6 && site_bytes <= call_bytes + 1
         }
         OptLevel.O2 => {
-            info.n_locals <= 2 && info.instr_count <= 10 && site_bytes <= 16 && call_count <= 24
+            !info.has_calls && info.n_locals <= 2 && info.instr_count <= 16 && site_bytes <= 28 && call_count <= 40
         }
         OptLevel.O3 => {
-            info.n_locals <= 2 && info.instr_count <= 14 && site_bytes <= 22 && call_count <= 32
+            // V8 & Wasmtime speed engine: inline hot small leaf helpers AND tiny wrapper helpers
+            // directly into dispatch loops!
+            if !info.has_calls {
+                info.n_locals <= 4 && info.instr_count <= 36 && site_bytes <= 64 && call_count <= 80
+            } else {
+                info.n_locals <= 2 && info.instr_count <= 16 && site_bytes <= 28 && call_count <= 40
+            }
         }
         _ => false
     }
@@ -637,15 +646,15 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
 
         let round_changed = false
         let max_caller_code: u64 = match level {
-            OptLevel.O2 => 550
-            OptLevel.O3 => 850
+            OptLevel.O2 => 12000
+            OptLevel.O3 => 40000
             OptLevel.Os => 1600
             OptLevel.Oz => 1200
             _ => 600
         }
         let max_caller_locals: u64 = match level {
-            OptLevel.O2 => 40
-            OptLevel.O3 => 56
+            OptLevel.O2 => 64
+            OptLevel.O3 => 96
             OptLevel.Os => 36
             OptLevel.Oz => 28
             _ => 32

@@ -1,7 +1,7 @@
 namespace bloodywasm_opt.wasm
 
 // ============================================================================
-// bloodywasm-optimizer v1.0.0 — Zero-Import Pure-Blood Wasm Library ABI
+// bloodywasm-optimizer v2.0.0 — Zero-Import Pure-Blood Wasm Library ABI
 // caps: [], 0 unsafe, 0 Wasm host imports, 100% deterministic.
 //
 // Built-in Blood wasm32 cdylib exports:
@@ -92,6 +92,8 @@ pub fn destroy(handle: u64) -> i32 {
 ///   bit 6     (0x40): STRIP_TARGET_FEATURES (--strip-target-features)
 ///   bit 7     (0x80): EMIT_WAT (--wat / emitWat)
 ///   bit 8    (0x100): KEEP_DEBUG (overrides default -Os/-Oz debug stripping)
+///   bit 9    (0x200): OPTIMIZE_FOR_WIRE (--optimize-for-wire / optimizeForWire)
+///   bit 10   (0x400): ENABLE_TAIL_CALL (--enable-tail-call / enableTailCall)
 ///
 /// Returns >= 0 (byte length of optimized Wasm) on success, or < 0 on error:
 ///   -1: invalid handle
@@ -345,6 +347,12 @@ test "wasm abi optimize and inspect roundtrip" {
     let erc = optimize_wasm(h, bad.view_of(), 2)
     assert erc < 0
     assert last_error_len(h) > 0
+
+    // v2.0 flags: OPTIMIZE_FOR_WIRE (0x200) | ENABLE_TAIL_CALL (0x400)
+    let rc2 = optimize_wasm(h, minimal.view_of(), 5 | 0x200 | 0x400)
+    assert rc2 == 8
+    assert last_output_len(h) == 8
+    assert last_error_len(h) == 0
 
     assert free_output(h) == 0
     assert last_output_len(h) == 0

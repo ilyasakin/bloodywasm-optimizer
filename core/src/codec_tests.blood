@@ -403,12 +403,112 @@ test "wat disassembly handles negative constants including i32 min and i64 min" 
 }
 
 test "opt_options_from_flags matches ABI spec" {
-    let o0 = opt_options_from_flags(0)
-    assert o0.level == OptLevel.O0 && !o0.converge && !o0.strip_debug
+    assert version() == "2.0.0"
 
-    let oz = opt_options_from_flags(5 | 0x08 | 0x40 | 0x80)
+    let o0 = opt_options_from_flags(0)
+    assert o0.level == OptLevel.O0 && !o0.converge && !o0.strip_debug && !o0.optimize_for_wire && !o0.enable_tail_call
+
+    let oz = opt_options_from_flags(5 | 0x08 | 0x40 | 0x80 | 0x200 | 0x400)
     assert oz.level == OptLevel.Oz && oz.converge && oz.strip_debug && oz.strip_producers && oz.strip_target_features && oz.emit_wat
+    assert oz.optimize_for_wire && oz.enable_tail_call
 
     let oz_keep = opt_options_from_flags(5 | 0x100)
-    assert oz_keep.level == OptLevel.Oz && !oz_keep.strip_debug
+    assert oz_keep.level == OptLevel.Oz && !oz_keep.strip_debug && !oz_keep.optimize_for_wire && !oz_keep.enable_tail_call
+}
+
+test "wasm 2.0 tail-call return_call and return_call_indirect roundtrip, wat, and remap" {
+    let m = Module {
+        types: [
+            FuncType { params: [ValType.I32], results: [ValType.I32] }
+            FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }
+        ]
+        imports: []
+        funcs: [
+            FuncBody {
+                type_idx: 0
+                locals: []
+                code: [
+                    Instr.LocalGet { idx: 0 }
+                    Instr.ReturnCall { func_idx: 1 }
+                    Instr.End
+                ]
+                br_tables: []
+                v128_consts: []
+                simd_mem: []
+                select_types: []
+            }
+            FuncBody {
+                type_idx: 0
+                locals: []
+                code: [
+                    Instr.LocalGet { idx: 0 }
+                    Instr.I32Const { v: 0 }
+                    Instr.ReturnCallIndirect { type_idx: 0, table_idx: 0 }
+                    Instr.End
+                ]
+                br_tables: []
+                v128_consts: []
+                simd_mem: []
+                select_types: []
+            }
+        ]
+        tables: [
+            TableType { elem_type: ValType.FuncRef, limits: Limits { min: 1, max: .Some(1) } }
+        ]
+        memories: []
+        globals: []
+        exports: [
+            ExportEntry { name: "f0", kind: ExportKind.Func, index: 0 }
+            ExportEntry { name: "f1", kind: ExportKind.Func, index: 1 }
+        ]
+        start: .None
+        elems: [
+            ElemSegment {
+                mode: ElemMode.Active
+                table_idx: 0
+                offset_expr: [Instr.I32Const { v: 0 }, Instr.End]
+                elem_type: ValType.FuncRef
+                use_exprs: false
+                func_idxs: [0u32]
+                init_exprs: []
+            }
+        ]
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+
+    assert instr_is_terminator(Instr.ReturnCall { func_idx: 1 })
+    assert instr_is_terminator(Instr.ReturnCallIndirect { type_idx: 0, table_idx: 0 })
+    assert instr_can_trap(Instr.ReturnCall { func_idx: 1 })
+    assert instr_can_trap(Instr.ReturnCallIndirect { type_idx: 0, table_idx: 0 })
+    assert instr_reads_memory(Instr.ReturnCall { func_idx: 1 })
+    assert instr_writes_memory(Instr.ReturnCall { func_idx: 1 })
+    assert !instr_is_pure(Instr.ReturnCall { func_idx: 1 })
+    assert !instr_is_pure(Instr.ReturnCallIndirect { type_idx: 0, table_idx: 0 })
+
+    let measured = measure_module_bytes(m)
+    let encoded = encode_module(m)
+    assert encoded.len() == measured
+
+    let m2 = try { decode_module(encoded)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert m2.funcs[0].code[1] == Instr.ReturnCall { func_idx: 1 }
+    assert m2.funcs[1].code[2] == Instr.ReturnCallIndirect { type_idx: 0, table_idx: 0 }
+
+    let wat = disassemble_module_wat(m2, 16, 200)
+    assert wat.contains("return_call 1")
+    assert wat.contains("return_call_indirect (type 0)")
+
+    let re_encoded = encode_module(m2)
+    assert re_encoded.len() == encoded.len()
+    for i in 0..encoded.len() {
+        assert re_encoded[i] == encoded[i]
+    }
+
+    remap_func_indices(mut m2, [1u32, 0u32])
+    assert m2.funcs[0].code[1] == Instr.ReturnCall { func_idx: 0 }
+    remap_type_indices(mut m2, [1u32, 0u32])
+    assert m2.funcs[1].code[2] == Instr.ReturnCallIndirect { type_idx: 1, table_idx: 0 }
+    remap_table_indices(mut m2, [2u32])
+    assert m2.funcs[1].code[2] == Instr.ReturnCallIndirect { type_idx: 1, table_idx: 2 }
 }

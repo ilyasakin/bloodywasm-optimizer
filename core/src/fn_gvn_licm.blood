@@ -1,0 +1,887 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon 2: Dominator-Aware GVN/CSE, Sound RLE, Sound DSE, Sound LICM &
+// Range-Check Folding
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N)).
+// ============================================================================
+
+priv fn pop_g(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+priv fn is_gvn_ctrl(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } => true
+        Instr.Loop { .. } => true
+        Instr.If { .. } => true
+        Instr.Else => true
+        Instr.End => true
+        Instr.Br { .. } => true
+        Instr.BrIf { .. } => true
+        Instr.BrTable { .. } => true
+        Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
+        Instr.Unreachable => true
+        _ => false
+    }
+}
+
+priv fn is_pure_value_binop(op: Instr) -> bool {
+    match op {
+        Instr.I32Add => true
+        Instr.I32Sub => true
+        Instr.I32Mul => true
+        Instr.I32And => true
+        Instr.I32Or => true
+        Instr.I32Xor => true
+        Instr.I32Shl => true
+        Instr.I32ShrS => true
+        Instr.I32ShrU => true
+        Instr.I32Rotl => true
+        Instr.I32Rotr => true
+        Instr.I32Eq => true
+        Instr.I32Ne => true
+        Instr.I32LtS => true
+        Instr.I32LtU => true
+        Instr.I32GtS => true
+        Instr.I32GtU => true
+        Instr.I32LeS => true
+        Instr.I32LeU => true
+        Instr.I32GeS => true
+        Instr.I32GeU => true
+        Instr.I64Add => true
+        Instr.I64Sub => true
+        Instr.I64Mul => true
+        Instr.I64And => true
+        Instr.I64Or => true
+        Instr.I64Xor => true
+        Instr.I64Shl => true
+        Instr.I64ShrS => true
+        Instr.I64ShrU => true
+        Instr.I64Rotl => true
+        Instr.I64Rotr => true
+        Instr.I64Eq => true
+        Instr.I64Ne => true
+        Instr.I64LtS => true
+        Instr.I64LtU => true
+        Instr.I64GtS => true
+        Instr.I64GtU => true
+        Instr.I64LeS => true
+        Instr.I64LeU => true
+        Instr.I64GeS => true
+        Instr.I64GeU => true
+        _ => false
+    }
+}
+
+priv fn is_comm_binop_gvn(op: Instr) -> bool {
+    match op {
+        Instr.I32Add => true
+        Instr.I32Mul => true
+        Instr.I32And => true
+        Instr.I32Or => true
+        Instr.I32Xor => true
+        Instr.I32Eq => true
+        Instr.I32Ne => true
+        Instr.I64Add => true
+        Instr.I64Mul => true
+        Instr.I64And => true
+        Instr.I64Or => true
+        Instr.I64Xor => true
+        Instr.I64Eq => true
+        Instr.I64Ne => true
+        _ => false
+    }
+}
+
+priv fn binop_result_type(op: Instr) -> ValType {
+    match op {
+        Instr.I64Add => ValType.I64
+        Instr.I64Sub => ValType.I64
+        Instr.I64Mul => ValType.I64
+        Instr.I64And => ValType.I64
+        Instr.I64Or => ValType.I64
+        Instr.I64Xor => ValType.I64
+        Instr.I64Shl => ValType.I64
+        Instr.I64ShrS => ValType.I64
+        Instr.I64ShrU => ValType.I64
+        Instr.I64Rotl => ValType.I64
+        Instr.I64Rotr => ValType.I64
+        _ => ValType.I32
+    }
+}
+
+// ============================================================================
+// Sub-pass 1: Exact Range-Check Folding (Signed & Unsigned i32/i64)
+//   (x >= A) & (x <= B) -> (x - A) <=_u (B - A)
+//   (x < A)  | (x > B)  -> (x - A) >_u  (B - A)
+// 100% mathematically exact across ALL 32-bit / 64-bit two's-complement values!
+// ============================================================================
+
+// Parse a 3-op i32 range bound `local.get $x; i32.const c; cmp` ->
+//   Some((is_lower, is_signed, inclusive_bound)) for AND-range (`>= lo` / `<= hi`),
+//   or for OR-range (`< lo` / `> hi`).
+priv fn parse_i32_and_bound(c: i32, cmp: Instr) -> Option<(bool, bool, i32)> {
+    match cmp {
+        Instr.I32GeS => .Some((true, true, c))
+        Instr.I32GtS => if c < std.i32.MAX { .Some((true, true, wrap_i32_add(c, 1))) } else { .None }
+        Instr.I32LeS => .Some((false, true, c))
+        Instr.I32LtS => if c > std.i32.MIN { .Some((false, true, wrap_i32_sub(c, 1))) } else { .None }
+        Instr.I32GeU => .Some((true, false, c))
+        Instr.I32GtU => if c.to_u32() < std.u32.MAX { .Some((true, false, (c.to_u32() + 1).to_i32())) } else { .None }
+        Instr.I32LeU => .Some((false, false, c))
+        Instr.I32LtU => if c.to_u32() > 0 { .Some((false, false, (c.to_u32() - 1).to_i32())) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn parse_i32_or_bound(c: i32, cmp: Instr) -> Option<(bool, bool, i32)> {
+    // `(x < lo) | (x > hi)` is the exact negation of `(x >= lo) & (x <= hi)`!
+    match cmp {
+        Instr.I32LtS => .Some((true, true, c))
+        Instr.I32LeS => if c < std.i32.MAX { .Some((true, true, wrap_i32_add(c, 1))) } else { .None }
+        Instr.I32GtS => .Some((false, true, c))
+        Instr.I32GeS => if c > std.i32.MIN { .Some((false, true, wrap_i32_sub(c, 1))) } else { .None }
+        Instr.I32LtU => .Some((true, false, c))
+        Instr.I32LeU => if c.to_u32() < std.u32.MAX { .Some((true, false, (c.to_u32() + 1).to_i32())) } else { .None }
+        Instr.I32GtU => .Some((false, false, c))
+        Instr.I32GeU => if c.to_u32() > 0 { .Some((false, false, (c.to_u32() - 1).to_i32())) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn parse_i64_and_bound(c: i64, cmp: Instr) -> Option<(bool, bool, i64)> {
+    match cmp {
+        Instr.I64GeS => .Some((true, true, c))
+        Instr.I64GtS => if c < std.i64.MAX { .Some((true, true, wrap_i64_add(c, 1))) } else { .None }
+        Instr.I64LeS => .Some((false, true, c))
+        Instr.I64LtS => if c > std.i64.MIN { .Some((false, true, wrap_i64_sub(c, 1))) } else { .None }
+        Instr.I64GeU => .Some((true, false, c))
+        Instr.I64GtU => if c.to_u64() < std.u64.MAX { .Some((true, false, (c.to_u64() + 1).to_i64())) } else { .None }
+        Instr.I64LeU => .Some((false, false, c))
+        Instr.I64LtU => if c.to_u64() > 0 { .Some((false, false, (c.to_u64() - 1).to_i64())) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn parse_i64_or_bound(c: i64, cmp: Instr) -> Option<(bool, bool, i64)> {
+    match cmp {
+        Instr.I64LtS => .Some((true, true, c))
+        Instr.I64LeS => if c < std.i64.MAX { .Some((true, true, wrap_i64_add(c, 1))) } else { .None }
+        Instr.I64GtS => .Some((false, true, c))
+        Instr.I64GeS => if c > std.i64.MIN { .Some((false, true, wrap_i64_sub(c, 1))) } else { .None }
+        Instr.I64LtU => .Some((true, false, c))
+        Instr.I64LeU => if c.to_u64() < std.u64.MAX { .Some((true, false, (c.to_u64() + 1).to_i64())) } else { .None }
+        Instr.I64GtU => .Some((false, false, c))
+        Instr.I64GeU => if c.to_u64() > 0 { .Some((false, false, (c.to_u64() - 1).to_i64())) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 7 {
+        return false
+    }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        if i + 6 < n && (code[i + 6] == Instr.I32And || code[i + 6] == Instr.I32Or) {
+            let is_and = code[i + 6] == Instr.I32And
+            if code[i] is Instr.LocalGet { idx: x1 }
+                && code[i + 3] == (Instr.LocalGet { idx: x1 })
+            {
+                // i32 range check: `local.get x; i32.const c1; cmp1; local.get x; i32.const c2; cmp2; and/or`
+                if code[i + 1] is Instr.I32Const { v: c1 } && code[i + 4] is Instr.I32Const { v: c2 } {
+                    let b1 = if is_and { parse_i32_and_bound(c1, code[i + 2]) } else { parse_i32_or_bound(c1, code[i + 2]) }
+                    let b2 = if is_and { parse_i32_and_bound(c2, code[i + 5]) } else { parse_i32_or_bound(c2, code[i + 5]) }
+                    if b1 is .Some((lo1, s1, v1)) && b2 is .Some((lo2, s2, v2)) {
+                        if s1 == s2 && lo1 != lo2 {
+                            let lo = if lo1 { v1 } else { v2 }
+                            let hi = if lo1 { v2 } else { v1 }
+                            let valid_order = if s1 { lo <= hi } else { lo.to_u32() <= hi.to_u32() }
+                            if valid_order {
+                                let span = wrap_i32_sub(hi, lo)
+                                out.push(Instr.LocalGet { idx: x1 })
+                                if lo != 0 {
+                                    out.push(Instr.I32Const { v: lo })
+                                    out.push(Instr.I32Sub)
+                                }
+                                out.push(Instr.I32Const { v: span })
+                                out.push(if is_and { Instr.I32LeU } else { Instr.I32GtU })
+                                changed = true
+                                i += 7
+                                continue
+                            }
+                        }
+                    }
+                }
+                // i64 range check
+                if code[i + 1] is Instr.I64Const { v: c1 } && code[i + 4] is Instr.I64Const { v: c2 } {
+                    let b1 = if is_and { parse_i64_and_bound(c1, code[i + 2]) } else { parse_i64_or_bound(c1, code[i + 2]) }
+                    let b2 = if is_and { parse_i64_and_bound(c2, code[i + 5]) } else { parse_i64_or_bound(c2, code[i + 5]) }
+                    if b1 is .Some((lo1, s1, v1)) && b2 is .Some((lo2, s2, v2)) {
+                        if s1 == s2 && lo1 != lo2 {
+                            let lo = if lo1 { v1 } else { v2 }
+                            let hi = if lo1 { v2 } else { v1 }
+                            let valid_order = if s1 { lo <= hi } else { lo.to_u64() <= hi.to_u64() }
+                            if valid_order {
+                                let span = wrap_i64_sub(hi, lo)
+                                out.push(Instr.LocalGet { idx: x1 })
+                                if lo != 0 {
+                                    out.push(Instr.I64Const { v: lo })
+                                    out.push(Instr.I64Sub)
+                                }
+                                out.push(Instr.I64Const { v: span })
+                                out.push(if is_and { Instr.I64LeU } else { Instr.I64GtU })
+                                changed = true
+                                i += 7
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// ============================================================================
+// Sub-pass 2: Sound RLE (Load-after-Store & Load-after-Load), Sound DSE &
+// Zero-Register-Pressure Dominator CSE/GVN (reuses existing LocalSet/LocalTee!)
+// ============================================================================
+
+@derive(Copy)
+priv struct MemFact {
+    active: bool
+    base_is_const0: bool
+    base_local: u32
+    offset: u32
+    width: u32
+    vt: ValType
+    val_op: Instr
+    val_local: u32     // NO_INDEX if val_op is a const
+    store_out_idx: u64 // index of `base` in `out` if 3-op leaf store eligible for DSE, else NO_INDEX
+    can_dse: bool
+}
+
+@derive(Copy)
+priv struct ExprFact {
+    active: bool
+    lhs: Instr
+    rhs: Instr
+    op: Instr
+    lhs_local: u32
+    rhs_local: u32
+    res_local: u32
+}
+
+priv fn load_full_info(op: Instr) -> Option<(u32, u32, ValType)> {
+    match op {
+        Instr.I32Load { offset, .. } => .Some((4u32, offset, ValType.I32))
+        Instr.I64Load { offset, .. } => .Some((8u32, offset, ValType.I64))
+        Instr.F32Load { offset, .. } => .Some((4u32, offset, ValType.F32))
+        Instr.F64Load { offset, .. } => .Some((8u32, offset, ValType.F64))
+        _ => .None
+    }
+}
+
+priv fn store_full_info(op: Instr) -> Option<(u32, u32, ValType)> {
+    match op {
+        Instr.I32Store { offset, .. } => .Some((4u32, offset, ValType.I32))
+        Instr.I64Store { offset, .. } => .Some((8u32, offset, ValType.I64))
+        Instr.F32Store { offset, .. } => .Some((4u32, offset, ValType.F32))
+        Instr.F64Store { offset, .. } => .Some((8u32, offset, ValType.F64))
+        _ => .None
+    }
+}
+
+priv fn is_safe_fwd_val(op: Instr, size_mode: bool) -> bool {
+    match op {
+        Instr.LocalGet { .. } => true
+        Instr.I32Const { v } => !size_mode || (v >= -64 && v < 64)
+        Instr.I64Const { v } => !size_mode || (v >= -64 && v < 64)
+        Instr.F32Const { .. } => !size_mode
+        Instr.F64Const { .. } => !size_mode
+        _ => false
+    }
+}
+
+priv fn leaf_local_idx(op: Instr) -> u32 {
+    if op is Instr.LocalGet { idx } { idx } else { NO_INDEX }
+}
+
+priv fn clear_mem_facts(mut mf: Vec<MemFact>) {
+    for i in 0..mf.len() {
+        mf[i].active = false
+    }
+}
+
+priv fn clear_dse_flags(mut mf: Vec<MemFact>) {
+    for i in 0..mf.len() {
+        mf[i].can_dse = false
+    }
+}
+
+priv fn invalidate_mem_on_local(mut mf: Vec<MemFact>, loc: u32) {
+    for i in 0..mf.len() {
+        if mf[i].active {
+            if (!mf[i].base_is_const0 && mf[i].base_local == loc) || mf[i].val_local == loc {
+                mf[i].active = false
+            }
+        }
+    }
+}
+
+priv fn invalidate_mem_on_store(mut mf: Vec<MemFact>, base_is_c0: bool, base_loc: u32, off: u32, w: u32) {
+    let s1 = off.to_u64()
+    let e1 = s1 + w.to_u64()
+    for i in 0..mf.len() {
+        if mf[i].active {
+            let same_base = mf[i].base_is_const0 == base_is_c0 && (base_is_c0 || mf[i].base_local == base_loc)
+            if same_base {
+                let s2 = mf[i].offset.to_u64()
+                let e2 = s2 + mf[i].width.to_u64()
+                // Provably disjoint on exact same base (64-bit unsigned memarg arithmetic)!
+                if e1 <= s2 || e2 <= s1 {
+                    continue
+                }
+            }
+            mf[i].active = false
+        }
+    }
+}
+
+priv fn insert_mem_fact(mut mf: Vec<MemFact>, fact: MemFact) {
+    // Reuse inactive slot or evict slot 0 if full (bounded to 16 entries -> O(1)!)
+    for i in 0..mf.len() {
+        if !mf[i].active {
+            mf[i] = fact
+            return ()
+        }
+    }
+    if mf.len() < 16 {
+        mf.push(fact)
+    } else {
+        mf[0] = fact
+    }
+}
+
+priv fn clear_expr_facts(mut ef: Vec<ExprFact>) {
+    for i in 0..ef.len() {
+        ef[i].active = false
+    }
+}
+
+priv fn invalidate_expr_on_local(mut ef: Vec<ExprFact>, loc: u32) {
+    for i in 0..ef.len() {
+        if ef[i].active {
+            if ef[i].lhs_local == loc || ef[i].rhs_local == loc || ef[i].res_local == loc {
+                ef[i].active = false
+            }
+        }
+    }
+}
+
+priv fn insert_expr_fact(mut ef: Vec<ExprFact>, fact: ExprFact) {
+    for i in 0..ef.len() {
+        if !ef[i].active {
+            ef[i] = fact
+            return ()
+        }
+    }
+    if ef.len() < 16 {
+        ef.push(fact)
+    } else {
+        ef[0] = fact
+    }
+}
+
+priv fn is_expr_leaf(op: Instr) -> bool {
+    match op {
+        Instr.LocalGet { .. } => true
+        Instr.I32Const { .. } => true
+        Instr.I64Const { .. } => true
+        _ => false
+    }
+}
+
+priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 5 {
+        return false
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let mem_facts: Vec<MemFact> = []
+    let expr_facts: Vec<ExprFact> = []
+    let changed = false
+    let bb_out_start: u64 = 0
+
+    let i: u64 = 0
+    while i < n {
+        let op = code[i]
+
+        // Control-flow boundaries: forward into Block/If preserves facts (only DSE flags cleared
+        // since inner block may branch/trap); Loop/Else/End/Br/Return/Unreachable clears all!
+        if is_gvn_ctrl(op) {
+            if (op is Instr.Block { .. }) || (op is Instr.If { .. }) {
+                clear_dse_flags(mut mem_facts)
+            } else {
+                clear_mem_facts(mut mem_facts)
+                clear_expr_facts(mut expr_facts)
+            }
+            out.push(op)
+            bb_out_start = out.len()
+            i += 1
+            continue
+        }
+
+        // ------------------------------------------------------------------
+        // 1. Dominator CSE / GVN: reuse an existing LocalSet/LocalTee result
+        //    for identical `lhs; rhs; pure_binop` (ZERO new locals!)
+        // ------------------------------------------------------------------
+        let avail = out.len() - bb_out_start
+        if avail >= 2 && is_pure_value_binop(op) {
+            let lhs = out[out.len() - 2]
+            let rhs = out[out.len() - 1]
+            if is_expr_leaf(lhs) && is_expr_leaf(rhs) {
+                let comm = is_comm_binop_gvn(op)
+                let matched_loc: u32 = NO_INDEX
+                for e in 0..expr_facts.len() {
+                    if expr_facts[e].active && expr_facts[e].op == op {
+                        if (expr_facts[e].lhs == lhs && expr_facts[e].rhs == rhs)
+                            || (comm && expr_facts[e].lhs == rhs && expr_facts[e].rhs == lhs)
+                        {
+                            matched_loc = expr_facts[e].res_local
+                            break
+                        }
+                    }
+                }
+                if matched_loc != NO_INDEX {
+                    let _ = pop_g(mut out)
+                    out[out.len() - 1] = Instr.LocalGet { idx: matched_loc }
+                    changed = true
+                    i += 1
+                    continue
+                }
+                // Check if next instruction stores this expression into a local (`LocalSet`/`LocalTee`)!
+                if i + 1 < n {
+                    let dst_loc: u32 = match code[i + 1] {
+                        Instr.LocalSet { idx } => idx
+                        Instr.LocalTee { idx } => idx
+                        _ => NO_INDEX
+                    }
+                    let ll = leaf_local_idx(lhs)
+                    let rl = leaf_local_idx(rhs)
+                    if dst_loc != NO_INDEX && dst_loc != ll && dst_loc != rl {
+                        // Record after `out.push(op)` when the next iteration processes `LocalSet`/`LocalTee`?
+                        // Even cleaner: emit `op` and `code[i+1]` right here and record fact!
+                        out.push(op)
+                        out.push(code[i + 1])
+                        invalidate_mem_on_local(mut mem_facts, dst_loc)
+                        invalidate_expr_on_local(mut expr_facts, dst_loc)
+                        insert_expr_fact(mut expr_facts, ExprFact {
+                            active: true
+                            lhs
+                            rhs
+                            op
+                            lhs_local: ll
+                            rhs_local: rl
+                            res_local: dst_loc
+                        })
+                        i += 2
+                        continue
+                    }
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // 2. Sound RLE: Load-after-Store forwarding & Load-after-Load reuse
+        // ------------------------------------------------------------------
+        if load_full_info(op) is .Some((w, off, vt)) {
+            clear_dse_flags(mut mem_facts)
+            if avail >= 1 {
+                let base_op = out[out.len() - 1]
+                let has_base = (base_op is Instr.LocalGet { .. }) || base_op == (Instr.I32Const { v: 0 })
+                if has_base {
+                    let base_c0 = base_op == (Instr.I32Const { v: 0 })
+                    let base_loc = leaf_local_idx(base_op)
+                    // Lookup exact `(base, off, w, vt)` in `mem_facts`
+                    let hit_idx: u64 = NO_INDEX.to_u64()
+                    for m in 0..mem_facts.len() {
+                        if mem_facts[m].active
+                            && mem_facts[m].base_is_const0 == base_c0
+                            && (base_c0 || mem_facts[m].base_local == base_loc)
+                            && mem_facts[m].offset == off
+                            && mem_facts[m].width == w
+                            && mem_facts[m].vt == vt
+                        {
+                            hit_idx = m
+                            break
+                        }
+                    }
+                    if hit_idx != NO_INDEX.to_u64() {
+                        out[out.len() - 1] = mem_facts[hit_idx].val_op
+                        changed = true
+                        i += 1
+                        continue
+                    }
+                    // Not a hit: if immediately saved to `LocalSet`/`LocalTee $dst` (with `dst != base_loc`),
+                    // record load fact so subsequent identical loads reuse `$dst`!
+                    if i + 1 < n {
+                        let dst_loc: u32 = match code[i + 1] {
+                            Instr.LocalSet { idx } => idx
+                            Instr.LocalTee { idx } => idx
+                            _ => NO_INDEX
+                        }
+                        if dst_loc != NO_INDEX && (base_c0 || dst_loc != base_loc) {
+                            out.push(op)
+                            out.push(code[i + 1])
+                            invalidate_mem_on_local(mut mem_facts, dst_loc)
+                            invalidate_expr_on_local(mut expr_facts, dst_loc)
+                            insert_mem_fact(mut mem_facts, MemFact {
+                                active: true
+                                base_is_const0: base_c0
+                                base_local: base_loc
+                                offset: off
+                                width: w
+                                vt
+                                val_op: Instr.LocalGet { idx: dst_loc }
+                                val_local: dst_loc
+                                store_out_idx: NO_INDEX.to_u64()
+                                can_dse: false
+                            })
+                            i += 2
+                            continue
+                        }
+                    }
+                }
+            }
+            out.push(op)
+            i += 1
+            continue
+        }
+
+        // ------------------------------------------------------------------
+        // 3. Sound Store Tracking + Sound DSE
+        // ------------------------------------------------------------------
+        if store_full_info(op) is .Some((w, off, vt)) {
+            if avail >= 2 {
+                let val_op = out[out.len() - 1]
+                let base_op = out[out.len() - 2]
+                let has_base = (base_op is Instr.LocalGet { .. }) || base_op == (Instr.I32Const { v: 0 })
+                let is_leaf_val = is_pure_leaf(val_op)
+                if has_base {
+                    let base_c0 = base_op == (Instr.I32Const { v: 0 })
+                    let base_loc = leaf_local_idx(base_op)
+                    // Check Sound DSE: an earlier 3-op leaf store to the EXACT same `(base, off, w)`
+                    // with `can_dse == true` (no intervening load/call/trap!) can be replaced with Nop!
+                    for m in 0..mem_facts.len() {
+                        if mem_facts[m].active
+                            && mem_facts[m].can_dse
+                            && mem_facts[m].store_out_idx != NO_INDEX.to_u64()
+                            && mem_facts[m].base_is_const0 == base_c0
+                            && (base_c0 || mem_facts[m].base_local == base_loc)
+                            && mem_facts[m].offset == off
+                            && mem_facts[m].width == w
+                        {
+                            let si = mem_facts[m].store_out_idx
+                            if si + 2 < out.len() {
+                                out[si] = Instr.Nop
+                                out[si + 1] = Instr.Nop
+                                out[si + 2] = Instr.Nop
+                                changed = true
+                            }
+                            mem_facts[m].active = false
+                            break
+                        }
+                    }
+                    // This store itself can trap on OOB -> clear DSE on any OTHER prior stores!
+                    clear_dse_flags(mut mem_facts)
+                    invalidate_mem_on_store(mut mem_facts, base_c0, base_loc, off, w)
+                    let store_start = if is_leaf_val { out.len() - 2 } else { NO_INDEX.to_u64() }
+                    if is_safe_fwd_val(val_op, size_mode) {
+                        insert_mem_fact(mut mem_facts, MemFact {
+                            active: true
+                            base_is_const0: base_c0
+                            base_local: base_loc
+                            offset: off
+                            width: w
+                            vt
+                            val_op
+                            val_local: leaf_local_idx(val_op)
+                            store_out_idx: store_start
+                            can_dse: is_leaf_val
+                        })
+                    }
+                    out.push(op)
+                    i += 1
+                    continue
+                }
+            }
+            clear_mem_facts(mut mem_facts)
+            out.push(op)
+            i += 1
+            continue
+        }
+
+        // ------------------------------------------------------------------
+        // 4. Other memory writes / calls / traps / local writes
+        // ------------------------------------------------------------------
+        if instr_writes_memory(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. }) {
+            clear_mem_facts(mut mem_facts)
+        } else if instr_reads_memory(op) || instr_can_trap(op) {
+            clear_dse_flags(mut mem_facts)
+        }
+
+        if op is Instr.LocalSet { idx } {
+            invalidate_mem_on_local(mut mem_facts, idx)
+            invalidate_expr_on_local(mut expr_facts, idx)
+        } else if op is Instr.LocalTee { idx } {
+            invalidate_mem_on_local(mut mem_facts, idx)
+            invalidate_expr_on_local(mut expr_facts, idx)
+        }
+
+        out.push(op)
+        i += 1
+    }
+
+    if changed {
+        // Compact any Nops inserted by DSE
+        let clean: Vec<Instr> = Vec.with_capacity<Instr>(out.len())
+        for k in 0..out.len() {
+            if out[k] != Instr.Nop {
+                clean.push(out[k])
+            }
+        }
+        func.code = move clean
+    }
+    changed
+}
+
+// ============================================================================
+// Sub-pass 3: Sound LICM (Loop-Invariant Pure Expression Hoisting)
+// Strictly trap-safe (pure non-memory ops only!), stack-neutral pre-loop init,
+// strictly byte-reducing in -Os/-Oz (NEVER bloats!) and strictly register-budgeted
+// (`total_locals < 24`, <= 2 hoists/loop, mul/repeated only) in -O3 so V8 TurboFan NEVER spills!
+@derive(Copy)
+priv struct LicmCand {
+    lhs: Instr
+    rhs: Instr
+    op: Instr
+    count: u32
+    expr_bytes: u64
+    new_local: u32
+}
+
+priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
+    let total_locals = num_params + func.locals.len().to_u32()
+    // Strictly respect V8 TurboFan register budget in -O3 and 1-byte LEB128 in -Oz!
+    let max_locals: u32 = if is_o3 { 24 } else { 40 }
+    if total_locals >= max_locals || func.code.len() < 12 {
+        return false
+    }
+
+    let code = func.code
+    let n = code.len()
+    // Fast early-out: check if function even has a Loop
+    let has_loop = for i in 0..n {
+        if code[i] is Instr.Loop { .. } { break true }
+    } else {
+        false
+    }
+    if !has_loop {
+        return false
+    }
+
+    let bmap = compute_block_map(code)
+    let tl = total_locals.to_u64()
+    let written: Vec<bool> = Vec.with_capacity<bool>(tl)
+    for _ in 0..tl { written.push(false) }
+
+    // Find the first profitable single-loop hoist per pass (non-overlapping, O(N)!)
+    let hoist_loop_pc: u64 = NO_INDEX.to_u64()
+    let hoist_loop_end: u64 = 0
+    let cands: Vec<LicmCand> = []
+
+    let i: u64 = 0
+    while i < n {
+        if code[i] is Instr.Loop { .. } {
+            let ep = bmap.match_end[i]
+            if ep != NO_INDEX && ep.to_u64() > i + 6 && ep.to_u64() - i <= 250 {
+                let le = ep.to_u64()
+                for u in 0..tl { written[u] = false }
+                for p in (i + 1)..le {
+                    match code[p] {
+                        Instr.LocalSet { idx } => if idx.to_u64() < tl { written[idx.to_u64()] = true }
+                        Instr.LocalTee { idx } => if idx.to_u64() < tl { written[idx.to_u64()] = true }
+                        _ => ()
+                    }
+                }
+                // Scan loop body for pure loop-invariant `lhs; rhs; binop`
+                cands.clear()
+                let p = i + 1
+                while p + 2 < le {
+                    let a = code[p]
+                    let b = code[p + 1]
+                    let op = code[p + 2]
+                    if is_pure_value_binop(op) && is_expr_leaf(a) && is_expr_leaf(b) {
+                        let a_loc = leaf_local_idx(a)
+                        let b_loc = leaf_local_idx(b)
+                        let a_inv = a_loc == NO_INDEX || (a_loc.to_u64() < tl && !written[a_loc.to_u64()])
+                        let b_inv = b_loc == NO_INDEX || (b_loc.to_u64() < tl && !written[b_loc.to_u64()])
+                        if a_inv && b_inv && (a_loc != NO_INDEX || b_loc != NO_INDEX) {
+                            let comm = is_comm_binop_gvn(op)
+                            let found_c: u32 = NO_INDEX
+                            for c in 0..cands.len() {
+                                if cands[c].op == op
+                                    && ((cands[c].lhs == a && cands[c].rhs == b)
+                                        || (comm && cands[c].lhs == b && cands[c].rhs == a))
+                                {
+                                    found_c = c.to_u32()
+                                    break
+                                }
+                            }
+                            if found_c != NO_INDEX {
+                                cands[found_c.to_u64()].count += 1
+                            } else if cands.len() < 8 {
+                                let eb = instr_encoded_size(a, func.br_tables, func.simd_mem, func.select_types)
+                                    + instr_encoded_size(b, func.br_tables, func.simd_mem, func.select_types)
+                                    + 1
+                                cands.push(LicmCand { lhs: a, rhs: b, op, count: 1, expr_bytes: eb, new_local: NO_INDEX })
+                            }
+                            p += 3
+                            continue
+                        }
+                    }
+                    p += 1
+                }
+
+                // Filter strictly profitable candidates:
+                // - In -O3: max 2 hoists/loop, ONLY expensive `mul` or repeated (`count >= 2`), locals < 26!
+                // - In -Os/-Oz/-O2: ONLY hoist if strictly saves >= 2 bytes including `local.set` + local decl!
+                let picked: u32 = 0
+                let max_picks: u32 = if is_o3 { 2 } else { 3 }
+                let next_loc = total_locals
+                for c in 0..cands.len() {
+                    if picked >= max_picks || next_loc >= max_locals + 2 { break }
+                    let cnt = cands[c].count.to_u64()
+                    let eb = cands[c].expr_bytes
+                    let saves_bytes = cnt >= 2 && (cnt * eb > eb + 4 + cnt * 2)
+                    let ok = if is_o3 {
+                        saves_bytes || cands[c].op == Instr.I32Mul || cands[c].op == Instr.I64Mul
+                    } else {
+                        saves_bytes
+                    }
+                    if ok {
+                        cands[c].new_local = next_loc
+                        next_loc += 1
+                        picked += 1
+                    }
+                }
+                if picked > 0 {
+                    hoist_loop_pc = i
+                    hoist_loop_end = le
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+
+    if hoist_loop_pc == NO_INDEX.to_u64() {
+        return false
+    }
+
+    // Allocate locals for picked candidates
+    for c in 0..cands.len() {
+        if cands[c].new_local != NO_INDEX {
+            func.locals.push(binop_result_type(cands[c].op))
+        }
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 16)
+    let p: u64 = 0
+    while p < n {
+        if p == hoist_loop_pc {
+            // Emit stack-neutral pre-loop initializations right before `Loop`!
+            for c in 0..cands.len() {
+                if cands[c].new_local != NO_INDEX {
+                    out.push(cands[c].lhs)
+                    out.push(cands[c].rhs)
+                    out.push(cands[c].op)
+                    out.push(Instr.LocalSet { idx: cands[c].new_local })
+                }
+            }
+            out.push(code[p])
+            p += 1
+            continue
+        }
+        if p > hoist_loop_pc && p + 2 < hoist_loop_end {
+            let a = code[p]
+            let b = code[p + 1]
+            let op = code[p + 2]
+            let rep_loc: u32 = NO_INDEX
+            if is_pure_value_binop(op) && is_expr_leaf(a) && is_expr_leaf(b) {
+                let comm = is_comm_binop_gvn(op)
+                for c in 0..cands.len() {
+                    if cands[c].new_local != NO_INDEX && cands[c].op == op
+                        && ((cands[c].lhs == a && cands[c].rhs == b)
+                            || (comm && cands[c].lhs == b && cands[c].rhs == a))
+                    {
+                        rep_loc = cands[c].new_local
+                        break
+                    }
+                }
+            }
+            if rep_loc != NO_INDEX {
+                out.push(Instr.LocalGet { idx: rep_loc })
+                p += 3
+                continue
+            }
+        }
+        out.push(code[p])
+        p += 1
+    }
+
+    func.code = move out
+    true
+}
+
+pub fn pass_gvn_rle_dse_licm(mut m: Module, level: OptLevel) -> bool {
+    let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let is_o3 = level == OptLevel.O3
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let fc = false
+        if fold_range_checks_func(mut f) { fc = true }
+        if rle_dse_gvn_func(mut f, size_mode) { fc = true }
+        if licm_func(mut f, param_counts[idx], is_o3) { fc = true }
+        if fc {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

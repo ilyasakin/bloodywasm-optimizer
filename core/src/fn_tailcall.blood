@@ -1,0 +1,112 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon 6: Wasm 2.0 Tail-Call Lowering (`return_call` / `return_call_indirect`)
+// Active ONLY when `opts.enable_tail_call` is true!
+// Exact result-type match verified before every lowering (100% spec-sound).
+// ============================================================================
+
+priv fn results_eq(a: Vec<ValType>, b: Vec<ValType>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn pass_tail_call_opt(mut m: Module, opts: OptOptions) -> bool {
+    if !opts.enable_tail_call {
+        return false
+    }
+
+    // Precompute `func_idx -> type_idx` table (imported + defined) so we don't borrow `m` while mutating `m.funcs`
+    let total_f = m.total_funcs().to_u64()
+    let func_tidx: Vec<u32> = Vec.with_capacity<u32>(total_f)
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Func { type_idx } {
+            func_tidx.push(type_idx)
+        }
+    }
+    for i in 0..m.funcs.len() {
+        func_tidx.push(m.funcs[i].type_idx)
+    }
+
+    // Precompute `type_idx -> results: Vec<ValType>`
+    let type_results: Vec<Vec<ValType>> = Vec.with_capacity<Vec<ValType>>(m.types.len())
+    for i in 0..m.types.len() {
+        type_results.push(m.types[i].results.clone())
+    }
+
+    let any_changed = false
+    for f in mut m.funcs {
+        let caller_ti = f.type_idx.to_u64()
+        if caller_ti >= type_results.len() {
+            continue
+        }
+        let caller_res = type_results[caller_ti]
+        let n = f.code.len()
+        if n < 2 {
+            continue
+        }
+
+        let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+        let f_changed = false
+        let depth: u32 = 0
+        let i: u64 = 0
+        while i < n {
+            let op = f.code[i]
+            match op {
+                Instr.Block { .. } => { depth += 1; out.push(op); i += 1 }
+                Instr.Loop { .. } => { depth += 1; out.push(op); i += 1 }
+                Instr.If { .. } => { depth += 1; out.push(op); i += 1 }
+                Instr.End => {
+                    if depth > 0 { depth -= 1 }
+                    out.push(op)
+                    i += 1
+                }
+                Instr.Call { func_idx } => {
+                    let is_tail_ret = i + 1 < n && f.code[i + 1] == Instr.Return
+                    let is_tail_end = depth == 0 && i + 1 == n - 1 && f.code[i + 1] == Instr.End
+                    if (is_tail_ret || is_tail_end) && func_idx.to_u64() < func_tidx.len() {
+                        let callee_ti = func_tidx[func_idx.to_u64()].to_u64()
+                        if callee_ti < type_results.len() && results_eq(type_results[callee_ti], caller_res) {
+                            out.push(Instr.ReturnCall { func_idx })
+                            f_changed = true
+                            i += if is_tail_ret { 2 } else { 1 }
+                            continue
+                        }
+                    }
+                    out.push(op)
+                    i += 1
+                }
+                Instr.CallIndirect { type_idx, table_idx } => {
+                    let is_tail_ret = i + 1 < n && f.code[i + 1] == Instr.Return
+                    let is_tail_end = depth == 0 && i + 1 == n - 1 && f.code[i + 1] == Instr.End
+                    if (is_tail_ret || is_tail_end) && type_idx.to_u64() < type_results.len() {
+                        if results_eq(type_results[type_idx.to_u64()], caller_res) {
+                            out.push(Instr.ReturnCallIndirect { type_idx, table_idx })
+                            f_changed = true
+                            i += if is_tail_ret { 2 } else { 1 }
+                            continue
+                        }
+                    }
+                    out.push(op)
+                    i += 1
+                }
+                _ => {
+                    out.push(op)
+                    i += 1
+                }
+            }
+        }
+        if f_changed {
+            f.code = move out
+            any_changed = true
+        }
+    }
+    any_changed
+}
