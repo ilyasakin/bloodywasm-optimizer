@@ -1,0 +1,37 @@
+name: Publish PyPI (Trusted Publishing)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub release tag to publish'
+        required: true
+        default: 'v1.0.0'
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  publish-pypi:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified wheel from GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist
+          gh release download "${{ inputs.release_tag }}" \
+            --repo "${{ github.repository }}" \
+            --pattern "*.whl" \
+            --pattern "SHA256SUMS.txt" \
+            --dir dist
+          cd dist
+          grep '\.whl$' SHA256SUMS.txt | sha256sum -c -
+          rm -f SHA256SUMS.txt
+
+      - name: Publish to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

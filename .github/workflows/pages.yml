@@ -1,0 +1,109 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  BLOOD_VERSION: v0.0.23
+
+jobs:
+  build:
+    name: Build Wasm Studio
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Install Wasm linker toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang curl ca-certificates gnupg lsb-release
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          CODENAME="$(lsb_release -cs)"
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld-22
+          wasm-ld-22 --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-tar
+
+      - name: Install Blood toolchain
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          VER="${BLOOD_VERSION#v}"
+          ARCHIVE="$RUNNER_TEMP/blood-${VER}-linux-x86_64.tar.gz"
+          EXPECTED="22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+          curl -fsSL --proto '=https' --proto-redir '=https' --output "$ARCHIVE" \
+            "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-${VER}-linux-x86_64.tar.gz"
+          ACTUAL="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Blood archive checksum mismatch: got $ACTUAL expected $EXPECTED" >&2
+            exit 1
+          fi
+          mkdir -p "$HOME/.blood"
+          tar -xzf "$ARCHIVE" -C "$HOME/.blood"
+          rm -f "$ARCHIVE"
+
+      - name: Add Blood to PATH
+        run: |
+          BLOOD_BIN="$(find "$HOME/.blood" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)"
+          test -n "$BLOOD_BIN"
+          dirname "$BLOOD_BIN" >> "$GITHUB_PATH"
+          "$BLOOD_BIN" --version
+
+      - name: Build size-optimized browser Wasm from source
+        run: |
+          ./scripts/build.sh --release --wasm-only
+          node -e '
+            const fs = require("node:fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("web/bloodywasm-optimizer.wasm"));
+            if (WebAssembly.Module.imports(mod).length !== 0) {
+              console.error("FAIL: unexpected Wasm imports");
+              process.exit(1);
+            }
+            console.log(`OK: web/bloodywasm-optimizer.wasm (${fs.statSync("web/bloodywasm-optimizer.wasm").size} B, 0 imports)`);
+          '
+          echo "wasmopt.bloodpkgs.org" > web/CNAME
+          touch web/.nojekyll
+
+      - name: Configure Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

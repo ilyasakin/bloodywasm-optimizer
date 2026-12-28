@@ -9,11 +9,13 @@
 
 # bloodywasm-optimizer v1.0.0
 
+> **Live Web Studio (100% Client-Side, Zero Upload):** [ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/) · [wasmopt.bloodpkgs.org](https://wasmopt.bloodpkgs.org/)
+
 A **pure-Blood (`caps: []`), zero-`unsafe`, zero-host-import WebAssembly binary optimizer** engineered as a blazing-fast, sub-1MB drop-in replacement for Binaryen `wasm-opt` — compiling from one deterministic codebase into:
 
-- **Native CLI (`dist/bloodywasm-optimizer`)** — `wasm-opt`-compatible CLI (`-O0`..`-Oz`, `--converge`, `--strip-debug`, `--strip-producers`, `--print-passes`, `--inspect`, `--wat`, `--json`)
-- **Zero-Import WebAssembly (`dist/bloodywasm-optimizer.wasm`)** — sub-1MB self-hosting Wasm optimizer with `WebAssembly.Module.imports(mod).length === 0` and 100% SHA-256 bit-identical parity with the Native CLI
-- **Zero-Dependency JS / TypeScript ESM SDK (`sdk/js/`)** — works in Node.js 20+/24+ and modern Browsers with cached `WebAssembly.Module` compilation and automatic Wasm trap recovery
+- **Native CLI (`bloodywasm-optimizer`)** — `wasm-opt`-compatible CLI (`-O0`..`-Oz`, `--converge`, `--strip-debug`, `--strip-producers`, `--print-passes`, `--inspect`, `--wat`, `--json`)
+- **Zero-Import WebAssembly (`bloodywasm-optimizer.wasm`)** — sub-1MB self-hosting Wasm optimizer with `WebAssembly.Module.imports(mod).length === 0` and 100% SHA-256 bit-identical parity with the Native CLI
+- **Multi-Language SDKs** — official packages for **npm (`bloodywasm-optimizer`)**, **PyPI (`bloodywasm-optimizer`)**, **NuGet (`BloodyWasmOptimizer`)**, and **Homebrew (`ilyasakin/tap/bloodywasm-optimizer`)**
 - **Obsidian-and-Crimson Web Studio (`web/`)** — 100% client-side Drop-a-Wasm optimizer with 1-click self-optimization, live Gzip/Brotli savings, section comparison bars, pass-by-pass waterfall, and WAT diff preview
 
 ---
@@ -115,50 +117,29 @@ All passes are **100% sound, deterministic, and iterative** (explicit heap stack
 | Core Optimizer | `core/` | `caps: []` | Flat-arena Wasm IR, binary decoder/encoder, WAT disassembler, JSON telemetry, module & function passes (0 `unsafe`) |
 | Wasm Library | `wasm/` | `caps: []` | Zero-import WebAssembly library (`dist/bloodywasm-optimizer.wasm`, 0 `unsafe`, 0 host imports) |
 | Native CLI | `cli/` | `caps: [.Stdio, .Env, .Fs]` | `wasm-opt`-compatible native binary (`dist/bloodywasm-optimizer`) |
-| JS / TS SDK | `sdk/js/` | Zero deps | Cross-runtime ESM SDK for Node.js & Browsers with module caching & automatic trap recovery |
-| Web Studio | `web/` | Browser Wasm | 100% client-side Obsidian-and-Crimson Drop-a-Wasm optimizer studio |
+| JS / TS SDK | `sdk/js/` | Zero deps | Cross-runtime ESM SDK (`npm i bloodywasm-optimizer`) for Node.js, Browsers & Workers with module caching & automatic trap recovery |
+| Python SDK | `sdk/python/` | Wasmtime | Typed Python 3.10+ SDK (`pip install bloodywasm-optimizer`) bundling zero-import Wasm |
+| .NET SDK | `sdk/dotnet/` | Wasmtime | Self-contained `net6.0+` NuGet SDK (`dotnet add package BloodyWasmOptimizer`) embedding zero-import Wasm |
+| Web Studio | `web/` | Browser Wasm | 100% client-side Obsidian-and-Crimson Drop-a-Wasm optimizer studio ([ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/) · [wasmopt.bloodpkgs.org](https://wasmopt.bloodpkgs.org/)) |
 | Verification | `scripts/` | Node 24 | W3C Wasm 1.0 spec differential suite, 6-binary E2E suite, and Binaryen benchmark harness |
 
 ---
 
-## Quickstart
+## Install & Usage
 
-### 1. Build from Source
-
-Requires [Blood](https://blood-lang.org) `v0.0.23+`, Node.js 20+, and `wasm-ld`.
+### JavaScript / TypeScript (npm)
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-
-# Typecheck, unit tests, and lint (0 findings)
-blood check && blood test && blood lint
-
-# Build release Native CLI + zero-import sub-1MB Wasm
-./scripts/build.sh
+npm i bloodywasm-optimizer
 ```
-
-### 2. Native CLI (`wasm-opt`-compatible)
-
-```sh
-# Optimize for smallest binary size (-Oz) with fixed-point convergence
-./dist/bloodywasm-optimizer input.wasm -Oz --converge -o output.wasm
-
-# Strip debug & producers metadata, print pass-by-pass telemetry
-./dist/bloodywasm-optimizer input.wasm -Os --strip-debug --strip-producers --print-passes -o output.wasm
-
-# Inspect a binary and emit WAT preview as JSON
-./dist/bloodywasm-optimizer input.wasm --inspect --wat --json
-```
-
-### 3. JavaScript / TypeScript ESM SDK (`sdk/js/`)
 
 ```js
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createOptimizer, optimizeWasm, inspectWasm } from './sdk/js/index.mjs';
+import { createOptimizer, optimizeWasm } from 'bloodywasm-optimizer';
 
 const input = readFileSync('app.wasm');
 
-// One-shot optimization (caches compiled WebAssembly.Module automatically)
+// One-shot optimization (auto-loads bundled zero-import bloodywasm-optimizer.wasm)
 const result = await optimizeWasm(input, {
   level: 'Oz',
   converge: true,
@@ -176,12 +157,79 @@ writeFileSync('app.opt.wasm', result.bytes);
 const optimizer = await createOptimizer();
 const info = optimizer.inspect(result.bytes, { emitWat: true });
 console.log(info.functionCount, 'functions,', info.exports.length, 'exports');
+optimizer.dispose();
 ```
 
-### 4. Run the Obsidian-and-Crimson Web Studio Locally
+### Python (PyPI)
 
 ```sh
+pip install bloodywasm-optimizer
+```
+
+```python
+from pathlib import Path
+import bloodywasm_optimizer as bwo
+
+raw = Path("app.wasm").read_bytes()
+result = bwo.optimize(raw, level="Oz", converge=True)
+
+Path("app.opt.wasm").write_bytes(result.wasm)
+print(f"Saved {result.saved_bytes:,} B (-{result.saved_percent:.2f}%) in {result.elapsed_ms:.1f} ms")
+```
+
+### .NET / C# (NuGet)
+
+```sh
+dotnet add package BloodyWasmOptimizer
+```
+
+```csharp
+using BloodyWasmOptimizer;
+
+using var optimizer = new WasmOptimizer();
+var result = optimizer.Optimize(File.ReadAllBytes("app.wasm"), new OptimizeOptions
+{
+    Level = OptimizationLevel.Oz,
+    Converge = true,
+});
+
+File.WriteAllBytes("app.opt.wasm", result.Wasm);
+Console.WriteLine($"Saved {result.SavedBytes:N0} B (-{result.SavedPercent:F2}%)");
+```
+
+### Native CLI (Homebrew)
+
+```sh
+brew install ilyasakin/tap/bloodywasm-optimizer
+```
+
+```sh
+# Optimize for smallest binary size (-Oz) with fixed-point convergence
+bloodywasm-optimizer input.wasm -Oz --converge -o output.wasm
+
+# Strip debug & producers metadata, print pass-by-pass telemetry
+bloodywasm-optimizer input.wasm -Os --strip-debug --strip-producers --print-passes -o output.wasm
+
+# Inspect a binary and emit WAT preview as JSON
+bloodywasm-optimizer input.wasm --inspect --wat --json
+```
+
+---
+
+## Build from Source
+
+Requires [Blood](https://blood-lang.org) `v0.0.23+`, Node.js 20+, and `wasm-ld`.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# Typecheck, unit tests, and lint (0 findings)
+blood check && blood test && blood lint
+
+# Build release Native CLI + zero-import sub-1MB Wasm
 ./scripts/build.sh
+
+# Run the Obsidian-and-Crimson Web Studio locally
 python3 -m http.server 8080 --directory web
 # Open http://localhost:8080/
 ```

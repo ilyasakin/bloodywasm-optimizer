@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+
+    <PackageId>BloodyWasmOptimizer</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>İlyas Akın</Authors>
+    <Description>Pure-Blood, zero-import WebAssembly binary optimizer for .NET (30.8x faster than Binaryen wasm-opt 134, smaller raw and Brotli-11 output, 100% SHA-256 deterministic parity with Native CLI).</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://ilyasakin.dev/bloodywasm-optimizer/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/ilyasakin/bloodywasm-optimizer</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>webassembly;wasm;wasm-opt;optimizer;binaryen;blood;zero-import</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Wasmtime" Version="22.0.0" />
+  </ItemGroup>
+
+  <ItemGroup Condition="Exists('../../../dist/bloodywasm-optimizer.wasm')">
+    <EmbeddedResource Include="../../../dist/bloodywasm-optimizer.wasm" LogicalName="BloodyWasmOptimizer.bloodywasm-optimizer.wasm" />
+  </ItemGroup>
+  <ItemGroup Condition="!Exists('../../../dist/bloodywasm-optimizer.wasm') And Exists('../../../web/bloodywasm-optimizer.wasm')">
+    <EmbeddedResource Include="../../../web/bloodywasm-optimizer.wasm" LogicalName="BloodyWasmOptimizer.bloodywasm-optimizer.wasm" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

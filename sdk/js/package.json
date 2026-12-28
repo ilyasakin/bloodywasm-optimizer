@@ -1,7 +1,18 @@
 {
   "name": "bloodywasm-optimizer",
   "version": "1.0.0",
-  "description": "Zero-dependency ESM + TypeScript SDK for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer.",
+  "description": "Zero-dependency ESM + TypeScript SDK for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer (30.8x faster than Binaryen wasm-opt).",
+  "author": "İlyas Akın <ashnwor@gmail.com>",
+  "homepage": "https://ilyasakin.dev/bloodywasm-optimizer/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ilyasakin/bloodywasm-optimizer.git",
+    "directory": "sdk/js"
+  },
+  "bugs": "https://github.com/ilyasakin/bloodywasm-optimizer/issues",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./index.mjs",
   "types": "./index.d.ts",
@@ -10,14 +21,19 @@
       "types": "./index.d.ts",
       "import": "./index.mjs",
       "default": "./index.mjs"
-    }
+    },
+    "./bloodywasm-optimizer.wasm": "./bloodywasm-optimizer.wasm"
   },
   "files": [
     "index.mjs",
-    "index.d.ts"
+    "index.d.ts",
+    "bloodywasm-optimizer.wasm",
+    "README.md"
   ],
   "scripts": {
-    "test": "node ./test.mjs"
+    "test": "node ./test.mjs",
+    "prepack": "node -e \"const fs=require('node:fs'),p=require('node:path');const s=['../../dist/bloodywasm-optimizer.wasm','../../web/bloodywasm-optimizer.wasm'].map(x=>p.resolve(x)).find(x=>fs.existsSync(x));if(!s){console.error('bloodywasm-optimizer.wasm not found; run ./scripts/build.sh first');process.exit(1);}fs.copyFileSync(s,p.resolve('bloodywasm-optimizer.wasm'));\"",
+    "postpack": "node -e \"const fs=require('node:fs'),p=require('node:path');fs.rmSync(p.resolve('bloodywasm-optimizer.wasm'),{force:true});\""
   },
   "engines": {
     "node": ">=20.0.0"
@@ -27,6 +43,7 @@
     "wasm",
     "wasm-opt",
     "optimizer",
+    "binaryen",
     "compiler",
     "minifier",
     "blood",
