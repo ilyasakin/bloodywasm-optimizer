@@ -63,13 +63,13 @@ Measured across 6 real-world production `.wasm` binaries (PlayStation 1 emulator
 
 ## Release Binary Sizes
 
-Built with `./scripts/build.sh` (`blood` v0.0.23, `--release`, LTO full):
+Built with `./scripts/build.sh` (`blood` v0.0.25, `--release`, LTO full):
 
 <!-- RELEASE_SIZES_START -->
 | Artifact | Raw | `gzip -9` | `brotli -11` | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `dist/bloodywasm-optimizer` | 714,049 B (697.3 KiB) | 308,709 B (301.5 KiB) | 237,763 B (232.2 KiB) | Native CLI binary (`--opt 3 --lto full`) |
-| `dist/bloodywasm-optimizer.wasm` | **403,696 B (394.2 KiB)** | **133,711 B (130.6 KiB)** | **103,021 B (100.6 KiB)** | **0 host imports**, `caps: []`, 0 `unsafe`, self-hosting |
+| `dist/bloodywasm-optimizer` | 714,193 B (697.5 KiB) | 306,701 B (299.5 KiB) | 236,022 B (230.5 KiB) | Native CLI binary (`--opt 3 --lto full`) |
+| `dist/bloodywasm-optimizer.wasm` | **402,557 B (393.1 KiB)** | **130,877 B (127.8 KiB)** | **101,287 B (98.9 KiB)** | **0 host imports**, `caps: []`, 0 `unsafe`, self-hosting |
 <!-- RELEASE_SIZES_END -->
 
 ---
@@ -223,7 +223,7 @@ bloodywasm-optimizer input.wasm --inspect --wat --json
 
 ## Build from Source
 
-Requires [Blood](https://blood-lang.org) `v0.0.23+`, Node.js 20+, and `wasm-ld`.
+Requires [Blood](https://blood-lang.org) `v0.0.25+`, Node.js 20+, and `wasm-ld`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"

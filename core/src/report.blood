@@ -225,7 +225,7 @@ pub fn build_inspect_report(bytes: Vec<u8>, emit_wat: bool) -> InspectReport {
             ImportDesc.Memory { .. } => "memory"
             ImportDesc.Global { .. } => "global"
         }
-        imports.push(InspectImport { module: imp.module, name: imp.name, kind })
+        imports.push(InspectImport { module: imp.module.clone(), name: imp.name.clone(), kind })
     }
 
     let exports: Vec<InspectExport> = []
@@ -237,7 +237,7 @@ pub fn build_inspect_report(bytes: Vec<u8>, emit_wat: bool) -> InspectReport {
             ExportKind.Memory => "memory"
             ExportKind.Global => "global"
         }
-        exports.push(InspectExport { name: e.name, kind, index: e.index })
+        exports.push(InspectExport { name: e.name.clone(), kind, index: e.index })
     }
 
     let wat = if emit_wat {
