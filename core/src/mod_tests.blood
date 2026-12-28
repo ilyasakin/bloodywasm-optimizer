@@ -677,7 +677,7 @@ test "mod v3 trap-guard and structured if outlining shrink repeated guards in Oz
 test "mod v3 structured if-else subtree outlining extracts repeated blocks cleanly" {
     let m = empty_test_module()
     m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 0
-    // 6 functions sharing the exact same 14-op `If(Value I32) .. Else .. End` subtree with 1 read-only local!
+    // 6 functions sharing the exact same 16-op `If(Value I32) .. Else .. End` subtree with 1 read-only local!
     for k in 0..6i32 {
         let body: Vec<Instr> = [
             Instr.LocalGet { idx: 0 },
@@ -686,6 +686,7 @@ test "mod v3 structured if-else subtree outlining extracts repeated blocks clean
             Instr.I32Const { v: 789012 }, Instr.I32Add,
             Instr.Else,
             Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 654321 }, Instr.I32Mul,
+            Instr.I32Const { v: 11111 }, Instr.I32Xor,
             Instr.I32Const { v: 321 }, Instr.I32Sub,
             Instr.End,
             Instr.I32Const { v: k }, Instr.I32Add,
@@ -804,4 +805,95 @@ test "mod v5 escape SRA rejects escaping pointer stored to memory or returned" {
 
     let ch = pass_escape_sra(mut m, OptLevel.O3)
     assert !ch
+}
+
+test "mod v6 bolt hot-cold split extracts cold trap if-block into tail helper in O3" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [] }) // 1: panic
+    // func 0: panic
+    m.funcs.push(make_func(1, [], [Instr.Unreachable, Instr.End]))
+    // func 1: 36-op hot function with a 12-op cold `If(Empty) { ... unreachable } End`
+    let body: Vec<Instr> = [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 100 }, Instr.I32GtU,
+        Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+        Instr.I32Const { v: 2 }, Instr.I32Mul,
+        Instr.I32Const { v: 3 }, Instr.I32Xor,
+        Instr.I32Const { v: 4 }, Instr.I32Add,
+        Instr.I32Const { v: 99 },
+        Instr.Call { func_idx: 0 },
+        Instr.Unreachable,
+        Instr.End
+    ]
+    for _ in 0..8 {
+        body.push(Instr.LocalGet { idx: 0 })
+        body.push(Instr.I32Const { v: 1 })
+        body.push(Instr.I32Add)
+        body.push(Instr.Drop)
+    }
+    body.push(Instr.LocalGet { idx: 0 })
+    body.push(Instr.End)
+    m.funcs.push(make_func(0, [], move body))
+    m.exports.push(ExportEntry { name: "hot", kind: ExportKind.Func, index: 1 })
+
+    let before_len = m.funcs[1].code.len()
+    let ch = pass_hot_cold_split(mut m, OptLevel.O3)
+    assert ch
+    assert m.funcs.len() == 3
+    assert m.funcs[1].code.len() < before_len
+}
+
+test "mod v6 bolt hfsort c3 places hot call-chain adjacent and cold trap at tail in O3" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // func 0: cold trap function (currently at index 0!)
+    m.funcs.push(make_func(0, [], [Instr.Unreachable, Instr.End]))
+    // func 1: exported hot caller calling func 2 inside a loop
+    m.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 2 }, Instr.LocalTee { idx: 0 },
+        Instr.I32Const { v: 10 }, Instr.I32LtS, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    // func 2: hot callee
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    m.exports.push(ExportEntry { name: "entry", kind: ExportKind.Func, index: 1 })
+
+    let opts = OptOptions.for_level(OptLevel.O3)
+    let ch = pass_wire_cluster(mut m, opts)
+    assert ch
+    // Cold trap function MUST now be parked at the very last index (2)!
+    assert m.funcs[2].code[0] == Instr.Unreachable
+}
+
+test "mod v6 sa-lcp const-wildcard outlining extracts repeated sequence differing in 1 constant" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // 5 functions sharing an identical 20-op sequence differing ONLY in 1 scalar constant!
+    for k in 0..5i32 {
+        let body: Vec<Instr> = [
+            Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 111111 }, Instr.I32Xor,
+            Instr.I32Const { v: 222222 }, Instr.I32Add,
+            Instr.I32Const { v: 333333 }, Instr.I32Mul,
+            Instr.I32Const { v: 10000 + k }, Instr.I32Xor, // <-- differing constant!
+            Instr.I32Const { v: 444444 }, Instr.I32Add,
+            Instr.I32Const { v: 555555 }, Instr.I32Xor,
+            Instr.I32Const { v: 666666 }, Instr.I32Mul,
+            Instr.I32Const { v: 7 }, Instr.I32Rotl,
+            Instr.I32Const { v: 888888 }, Instr.I32Add,
+            Instr.I32Const { v: k }, Instr.I32Add,
+            Instr.End
+        ]
+        m.funcs.push(make_func(0, [], move body))
+        m.exports.push(ExportEntry { name: "c", kind: ExportKind.Func, index: k.to_u32() })
+    }
+
+    let before = measure_module_bytes(m)
+    let ch = pass_cross_func_outlining(mut m, OptLevel.Oz)
+    assert ch
+    assert m.funcs.len() == 6
+    let after = measure_module_bytes(m)
+    assert after < before
 }

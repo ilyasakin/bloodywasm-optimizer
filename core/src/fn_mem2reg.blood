@@ -856,6 +856,98 @@ priv fn shrink_wrap_sp_frame(
     true
 }
 
+// Weapon V6-5B (`-O2`/`-O3`): Early-Return Shadow-SP ShrinkWrapping!
+// If entry `$sp` prologue `0..prol.end_pc` is immediately followed by an early-return
+// fast path `<cond>; If { Empty } <no Else, ends with Return, 1 epilogue restoring $sp,
+// ZERO other uses of $fl or $sp or Call!> End`, hoist that early-return `If` BEFORE
+// the `$sp` prologue (deleting its epilogue!) so fast-path early returns never touch `$sp`!
+priv fn shrink_wrap_early_return_sp(
+    mut func: FuncBody,
+    prol: FramePrologue,
+    epilogue_pcs: Vec<u32>,
+    sp_global: u32,
+) -> bool {
+    let code = func.code
+    let n = code.len()
+    if prol.start_pc != 0 || prol.end_pc >= n || epilogue_pcs.len() < 2 {
+        return false
+    }
+    let fl = prol.frame_local
+    let bmap = compute_block_map(code)
+    let if_pc: u64 = 0
+    let lim = if prol.end_pc + 10 < n { prol.end_pc + 10 } else { n }
+    for p in prol.end_pc..lim {
+        let op = code[p]
+        if op == (Instr.If { bt: BlockType.Empty }) {
+            if p > prol.end_pc { if_pc = p }
+            break
+        }
+        if is_mem2reg_ctrl(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+            || op == (Instr.LocalGet { idx: fl }) || op == (Instr.LocalSet { idx: fl }) || op == (Instr.LocalTee { idx: fl })
+            || op == (Instr.GlobalGet { idx: sp_global }) || op == (Instr.GlobalSet { idx: sp_global })
+            || instr_writes_memory(op)
+        {
+            break
+        }
+    }
+    if if_pc == 0 || bmap.match_else[if_pc] != NO_INDEX || bmap.match_end[if_pc] == NO_INDEX {
+        return false
+    }
+    let ep = bmap.match_end[if_pc].to_u64()
+    if ep <= if_pc + 5 || code[ep - 1] != Instr.Return {
+        return false
+    }
+    let epi_in_if: u64 = 0
+    let epi_cnt: u32 = 0
+    for e in 0..epilogue_pcs.len() {
+        let epc = epilogue_pcs[e].to_u64()
+        if epc > if_pc && epc + 4 <= ep {
+            epi_in_if = epc
+            epi_cnt += 1
+        }
+    }
+    if epi_cnt != 1 { return false }
+    let inner_d: u32 = 0
+    for p in (if_pc + 1)..ep {
+        if p >= epi_in_if && p < epi_in_if + 4 { continue }
+        let op = code[p]
+        match op {
+            Instr.Block { .. } => { inner_d += 1 }
+            Instr.Loop { .. } => { inner_d += 1 }
+            Instr.If { .. } => { inner_d += 1 }
+            Instr.End => { if inner_d > 0 { inner_d -= 1 } }
+            Instr.Return => { if p != ep - 1 { return false } }
+            Instr.ReturnCall { .. } => { return false }
+            Instr.ReturnCallIndirect { .. } => { return false }
+            Instr.Br { depth } => { if depth >= inner_d { return false } }
+            Instr.BrIf { depth } => { if depth >= inner_d { return false } }
+            Instr.BrTable { .. } => { return false }
+            Instr.Call { .. } => { return false }
+            Instr.CallIndirect { .. } => { return false }
+            Instr.LocalGet { idx } => { if idx == fl { return false } }
+            Instr.LocalSet { idx } => { if idx == fl { return false } }
+            Instr.LocalTee { idx } => { if idx == fl { return false } }
+            Instr.GlobalGet { idx } => { if idx == sp_global { return false } }
+            Instr.GlobalSet { idx } => { if idx == sp_global { return false } }
+            _ => ()
+        }
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for p in prol.end_pc..(ep + 1) {
+        if p >= epi_in_if && p < epi_in_if + 4 { continue }
+        out.push(code[p])
+    }
+    for p in prol.start_pc..prol.end_pc {
+        out.push(code[p])
+    }
+    for p in (ep + 1)..n {
+        out.push(code[p])
+    }
+    func.code = move out
+    true
+}
+
 priv fn mem2reg_func(
     mut func: FuncBody,
     sp_global: u32,
@@ -1180,6 +1272,9 @@ priv fn mem2reg_func(
     let elide_whole_frame = !has_bounded_escapes && unpromoted_slots == 0 && can_elide_frame
     if num_promotable == 0 && !elide_whole_frame {
         if can_elide_frame && shrink_wrap_sp_frame(mut func, prol2, epilogue_pcs, sp_global, speed_mode) {
+            return true
+        }
+        if speed_mode && can_elide_frame && shrink_wrap_early_return_sp(mut func, prol2, epilogue_pcs, sp_global) {
             return true
         }
         return any_changed

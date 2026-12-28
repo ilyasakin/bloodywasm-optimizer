@@ -1259,23 +1259,145 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
 }
 
 
+// ----------------------------------------------------------------------------
+// Pass 6 (`-O2`/`-O3`, Weapon V6-5A): Meta BOLT `LoopInversion` (`while -> do-while`)
+// Matches:
+//   Block { Empty }
+//     Loop { Empty }
+//       <pure non-mem cond 1..6 ops, net 0->1>
+//       BrIf 1
+//       <body (NO Br/BrIf/BrTable targeting Loop depth 0 except final Br 0!)>
+//       Br 0
+//     End
+//   End
+// ->
+//   <cond>; I32Eqz; If { Empty } Loop { Empty } <body> <cond>; I32Eqz; BrIf 0 End End
+// Eliminates 1 unconditional `br 0` jump EVERY iteration! Every inner branch
+// depth is 100% IDENTICAL (`If` == old `Block` at depth 1, `Loop` at depth 0)!
+// ----------------------------------------------------------------------------
+priv fn emit_inverted_cond(code: Vec<Instr>, cond_s: u64, brif_pc: u64, mut out: Vec<Instr>) {
+    let last = code[brif_pc - 1]
+    if last == Instr.I32Eqz && brif_pc > cond_s + 1 {
+        for p in cond_s..(brif_pc - 1) { out.push(code[p]) }
+        return
+    }
+    if invert_int_cmp(last) is .Some(inv) {
+        for p in cond_s..(brif_pc - 1) { out.push(code[p]) }
+        out.push(inv)
+        return
+    }
+    for p in cond_s..brif_pc { out.push(code[p]) }
+    out.push(Instr.I32Eqz)
+}
+
+priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 10 { return false }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 32)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        if i + 6 < n
+            && code[i] == (Instr.Block { bt: BlockType.Empty })
+            && code[i + 1] == (Instr.Loop { bt: BlockType.Empty })
+            && bmap.match_end[i] != NO_INDEX
+            && bmap.match_end[i + 1] != NO_INDEX
+        {
+            let be = bmap.match_end[i].to_u64()
+            let le = bmap.match_end[i + 1].to_u64()
+            if be == le + 1 && le >= i + 6 && le - i <= 240 && code[le - 1] == (Instr.Br { depth: 0 }) {
+                // Find pure non-memory 1..4 op condition ending in `BrIf { depth: 1 }`
+                let cond_s = i + 2
+                let brif_pc: u64 = 0
+                let h: i32 = 0
+                let lim = if cond_s + 5 < le - 1 { cond_s + 5 } else { le - 1 }
+                let k = cond_s
+                while k < lim {
+                    let cop = code[k]
+                    if cop == (Instr.BrIf { depth: 1 }) {
+                        if h == 1 && k > cond_s { brif_pc = k }
+                        break
+                    }
+                    if !instr_is_pure(cop) || instr_reads_memory(cop) { break }
+                    if fast_stack_delta(cop, at) is .Some((pops, pushes)) {
+                        let pi = pops.to_i32()
+                        if h < pi { break }
+                        h = h - pi + pushes.to_i32()
+                    } else {
+                        break
+                    }
+                    k += 1
+                }
+                if brif_pc > 0 && brif_pc + 2 < le {
+                    let ok = true
+                    let nd: u32 = 0
+                    for p in (brif_pc + 1)..(le - 1) {
+                        let bop = code[p]
+                        match bop {
+                            Instr.Block { .. } => { nd += 1 }
+                            Instr.Loop { .. } => { nd += 1 }
+                            Instr.If { .. } => { nd += 1 }
+                            Instr.End => { if nd > 0 { nd -= 1 } }
+                            Instr.Br { depth } => { if depth == nd { ok = false; break } }
+                            Instr.BrIf { depth } => { if depth == nd { ok = false; break } }
+                            Instr.BrTable { table_idx, default_depth } => {
+                                if default_depth == nd { ok = false; break }
+                                let tbl = func.br_tables[table_idx.to_u64()]
+                                for j in 0..tbl.len() {
+                                    if tbl[j] == nd { ok = false; break }
+                                }
+                                if !ok { break }
+                            }
+                            _ => ()
+                        }
+                    }
+                    if ok {
+                        emit_inverted_cond(code, cond_s, brif_pc, mut out)
+                        out.push(Instr.If { bt: BlockType.Empty })
+                        out.push(Instr.Loop { bt: BlockType.Empty })
+                        for p in (brif_pc + 1)..(le - 1) { out.push(code[p]) }
+                        emit_inverted_cond(code, cond_s, brif_pc, mut out)
+                        out.push(Instr.BrIf { depth: 0 })
+                        out.push(Instr.End)
+                        out.push(Instr.End)
+                        changed = true
+                        matched = true
+                        i = be + 1
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
 pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
     let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let has_mem0 = !m.memories.is_empty() || m.is_memory_imported(0)
-    if !has_mem0 {
-        return false
-    }
     let mem_always_lt_4g = false
-    if !m.memories.is_empty() && !m.is_memory_imported(0) {
+    if has_mem0 && !m.memories.is_empty() && !m.is_memory_imported(0) {
         if m.memories[0].max is .Some(mx) && mx < 65536 {
             mem_always_lt_4g = true
         }
     }
     // In `-Os`/`-Oz`, ONLY run unguarded `memory.fill` lowering (strictly shrinks); skip in O(1) when `!mem_always_lt_4g`!
-    if !speed_mode && !mem_always_lt_4g {
+    if !speed_mode && (!has_mem0 || !mem_always_lt_4g) {
         return false
     }
 
+    let at = build_arity_tables(m)
     let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
     for i in 0..m.funcs.len() {
         param_counts.push(m.func_param_count(i))
@@ -1285,22 +1407,25 @@ pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
     let idx: u64 = 0
     for f in mut m.funcs {
         let np = param_counts[idx]
-        if (speed_mode || mem_always_lt_4g) && lower_scalar_fill_loops(mut f, mem_always_lt_4g) {
+        if has_mem0 && (speed_mode || mem_always_lt_4g) && lower_scalar_fill_loops(mut f, mem_always_lt_4g) {
             any_changed = true
         }
-        if speed_mode && lower_countdown_fill_loops(mut f, mem_always_lt_4g) {
+        if speed_mode && has_mem0 && lower_countdown_fill_loops(mut f, mem_always_lt_4g) {
             any_changed = true
         }
-        if speed_mode && lower_forward_copy_loops(mut f, mem_always_lt_4g) {
+        if speed_mode && has_mem0 && lower_forward_copy_loops(mut f, mem_always_lt_4g) {
             any_changed = true
         }
-        if speed_mode && vectorize_memchr_loops(mut f) {
+        if speed_mode && has_mem0 && vectorize_memchr_loops(mut f) {
             any_changed = true
         }
-        if speed_mode && split_cold_call_loops(mut f) {
+        if speed_mode && has_mem0 && split_cold_call_loops(mut f) {
             any_changed = true
         }
-        if speed_mode && hoist_versioned_strided_loops(mut f, np) {
+        if speed_mode && has_mem0 && hoist_versioned_strided_loops(mut f, np) {
+            any_changed = true
+        }
+        if speed_mode && invert_while_loops(mut f, at) {
             any_changed = true
         }
         idx += 1

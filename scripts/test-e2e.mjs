@@ -1035,7 +1035,8 @@ async function main() {
         const selfGen1Cli = optimizeWithCli(distWasmPath, selfGen1Path, 'converge');
         const selfGen1Wasm = origWasmOpt.optimize(origSelfBytes, 'converge');
         assert.equal(sha256(selfGen1Cli), sha256(selfGen1Wasm), 'Gen-1 self-opt CLI !== Wasm');
-        assert.ok(selfGen1Wasm.length < 1_048_576, `Gen-1 self-opt >= 1 MB (${selfGen1Wasm.length} B)`);
+        assert.ok(selfGen1Wasm.length <= origSelfBytes.length, `Gen-1 self-opt grew (${origSelfBytes.length} -> ${selfGen1Wasm.length} B)`);
+        assert.ok(selfGen1Wasm.length < 650_000, `Gen-1 self-opt >= 650 KB (${selfGen1Wasm.length} B)`);
 
         const selfOpt = await createDirectWasmOptimizer(selfGen1Wasm);
 

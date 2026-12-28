@@ -1421,6 +1421,131 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
     changed
 }
 
+// Weapon V6-7a: Binaryen SFA Speculative `CodePushing` (`push_pure_sets_into_if`)
+// Sinks a pure non-memory 2..5 op single-def `LocalSet $x` immediately before
+// `<pure non-mem cond>; If { Empty } ... End` directly into the top of the SOLE
+// arm (`then` OR `else`) that reads `$x` (when ZERO reads exist outside that arm!).
+priv fn push_pure_sets_into_if(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    let tl = num_params.to_u64() + func.locals.len()
+    if n < 8 || tl == 0 { return false }
+
+    let w_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let r_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let min_r: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let max_r: Vec<u32> = Vec.with_capacity<u32>(tl)
+    for _ in 0..tl {
+        w_cnt.push(0); r_cnt.push(0); min_r.push(NO_INDEX); max_r.push(0)
+    }
+    for i in 0..n {
+        let pc = i.to_u32()
+        match code[i] {
+            Instr.LocalSet { idx } => if idx.to_u64() < tl { w_cnt[idx.to_u64()] += 1 }
+            Instr.LocalTee { idx } => if idx.to_u64() < tl { w_cnt[idx.to_u64()] += 1 }
+            Instr.LocalGet { idx } => if idx.to_u64() < tl {
+                let u = idx.to_u64()
+                r_cnt[u] += 1
+                if min_r[u] == NO_INDEX { min_r[u] = pc }
+                max_r[u] = pc
+            }
+            _ => ()
+        }
+    }
+
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let matched = false
+        if code[i] == (Instr.If { bt: BlockType.Empty }) && bmap.match_end[i] != NO_INDEX {
+            let ep = bmap.match_end[i].to_u64()
+            let elp_u = bmap.match_else[i]
+            let cond_s = out.len()
+            let need: i32 = 1
+            let steps: u32 = 0
+            while cond_s > 0 && steps < 6 && need > 0 {
+                let cop = out[cond_s - 1]
+                if !instr_is_pure(cop) || instr_reads_memory(cop) { break }
+                if fast_stack_delta(cop, at) is .Some((pops, pushes)) {
+                    let pu = pushes.to_i32()
+                    if need < pu { break }
+                    need = need - pu + pops.to_i32()
+                    cond_s -= 1
+                    steps += 1
+                } else {
+                    break
+                }
+            }
+            if need == 0 && cond_s >= 3 && out[cond_s - 1] is Instr.LocalSet { idx: lx } {
+                let lu = lx.to_u64()
+                if lu < tl && w_cnt[lu] == 1 && r_cnt[lu] >= 1 {
+                    let mr = min_r[lu].to_u64()
+                    let xr = max_r[lu].to_u64()
+                    let in_then = if elp_u == NO_INDEX {
+                        mr > i && xr < ep
+                    } else {
+                        mr > i && xr < elp_u.to_u64()
+                    }
+                    let in_else = elp_u != NO_INDEX && mr > elp_u.to_u64() && xr < ep
+                    if in_then || in_else {
+                        let rhs_s = cond_s - 1
+                        let rneed: i32 = 1
+                        let rsteps: u32 = 0
+                        while rhs_s > 0 && rsteps < 5 && rneed > 0 {
+                            let rop = out[rhs_s - 1]
+                            if !instr_is_pure(rop) || instr_reads_memory(rop) { break }
+                            if fast_stack_delta(rop, at) is .Some((pops, pushes)) {
+                                let pu = pushes.to_i32()
+                                if rneed < pu { break }
+                                rneed = rneed - pu + pops.to_i32()
+                                rhs_s -= 1
+                                rsteps += 1
+                            } else {
+                                break
+                            }
+                        }
+                        if rneed == 0 && rsteps >= 2 {
+                            let set_len = cond_s - rhs_s
+                            let cond_len = out.len() - cond_s
+                            let set_buf: Vec<Instr> = Vec.with_capacity<Instr>(set_len)
+                            let cond_buf: Vec<Instr> = Vec.with_capacity<Instr>(cond_len)
+                            for p in rhs_s..cond_s { set_buf.push(out[p]) }
+                            for p in cond_s..out.len() { cond_buf.push(out[p]) }
+                            for _ in 0..(set_len + cond_len) { let _ = pop_l(mut out) }
+                            for p in 0..cond_buf.len() { out.push(cond_buf[p]) }
+                            out.push(code[i])
+                            if in_then {
+                                for p in 0..set_buf.len() { out.push(set_buf[p]) }
+                                changed = true
+                                matched = true
+                                i += 1
+                            } else {
+                                let elp = elp_u.to_u64()
+                                for p in (i + 1)..(elp + 1) { out.push(code[p]) }
+                                for p in 0..set_buf.len() { out.push(set_buf[p]) }
+                                changed = true
+                                matched = true
+                                i = elp + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
 pub fn run_simplify_locals(mut m: Module) -> bool {
     let at = build_arity_tables(m)
     let any_changed = false
@@ -1431,6 +1556,9 @@ pub fn run_simplify_locals(mut m: Module) -> bool {
     let idx: u64 = 0
     for f in mut m.funcs {
         let num_params = param_counts[idx]
+        if push_pure_sets_into_if(mut f, num_params, at) {
+            any_changed = true
+        }
         if simplify_locals_func(mut f, num_params, at) {
             any_changed = true
             // Second quick pass catches newly exposed tees/dead sets after copy prop!

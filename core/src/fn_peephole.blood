@@ -1340,6 +1340,166 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
         }
 
         // ------------------------------------------------------------------
+        // 9b. Overdrive v6.0 PickLoadSigns + Reinterpret Load/Store Folding +
+        //     Cranelift ISLE Peephole Pack (Select, Clz/Ctz, Chained Shifts)
+        // ------------------------------------------------------------------
+        if avail >= 1 {
+            let prev = out[out.len() - 1]
+            // PickLoadSigns: unsigned load + sign-ext -> signed load!
+            if cur == Instr.I32Extend8S && prev is Instr.I32Load8U { align, offset } {
+                out[out.len() - 1] = Instr.I32Load8S { align, offset }; return true
+            }
+            if cur == Instr.I32Extend16S && prev is Instr.I32Load16U { align, offset } {
+                out[out.len() - 1] = Instr.I32Load16S { align, offset }; return true
+            }
+            if cur == Instr.I64Extend8S && prev is Instr.I64Load8U { align, offset } {
+                out[out.len() - 1] = Instr.I64Load8S { align, offset }; return true
+            }
+            if cur == Instr.I64Extend16S && prev is Instr.I64Load16U { align, offset } {
+                out[out.len() - 1] = Instr.I64Load16S { align, offset }; return true
+            }
+            if cur == Instr.I64Extend32S && prev is Instr.I64Load32U { align, offset } {
+                out[out.len() - 1] = Instr.I64Load32S { align, offset }; return true
+            }
+            // Reinterpret load/store folding (100% bit-exact in Wasm!)
+            if cur == Instr.I32ReinterpretF32 && prev is Instr.F32Load { align, offset } {
+                out[out.len() - 1] = Instr.I32Load { align, offset }; return true
+            }
+            if cur == Instr.F32ReinterpretI32 && prev is Instr.I32Load { align, offset } {
+                out[out.len() - 1] = Instr.F32Load { align, offset }; return true
+            }
+            if cur == Instr.I64ReinterpretF64 && prev is Instr.F64Load { align, offset } {
+                out[out.len() - 1] = Instr.I64Load { align, offset }; return true
+            }
+            if cur == Instr.F64ReinterpretI64 && prev is Instr.I64Load { align, offset } {
+                out[out.len() - 1] = Instr.F64Load { align, offset }; return true
+            }
+            if prev == Instr.I32ReinterpretF32 && cur is Instr.I32Store { align, offset } {
+                out[out.len() - 1] = Instr.F32Store { align, offset }; return true
+            }
+            if prev == Instr.F32ReinterpretI32 && cur is Instr.F32Store { align, offset } {
+                out[out.len() - 1] = Instr.I32Store { align, offset }; return true
+            }
+            if prev == Instr.I64ReinterpretF64 && cur is Instr.I64Store { align, offset } {
+                out[out.len() - 1] = Instr.F64Store { align, offset }; return true
+            }
+            if prev == Instr.F64ReinterpretI64 && cur is Instr.F64Store { align, offset } {
+                out[out.len() - 1] = Instr.I64Store { align, offset }; return true
+            }
+            // Cranelift ISLE: `clz(x) == 0 -> x <s 0`, `ctz(x) == 0 -> x & 1` (speed mode!)
+            if !size_mode && cur == Instr.I32Eqz {
+                if prev == Instr.I32Clz {
+                    out[out.len() - 1] = Instr.I32Const { v: 0 }
+                    cur = Instr.I32LtS; changed = true; continue
+                }
+                if prev == Instr.I32Ctz {
+                    out[out.len() - 1] = Instr.I32Const { v: 1 }
+                    cur = Instr.I32And; changed = true; continue
+                }
+            }
+        }
+        // PickLoadSigns: signed load + mask -> unsigned load!
+        if avail >= 2 {
+            let p2 = out[out.len() - 2]
+            let p1 = out[out.len() - 1]
+            if cur == Instr.I32And && p1 is Instr.I32Const { v: m } {
+                if m == 255 && p2 is Instr.I32Load8S { align, offset } {
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I32Load8U { align, offset }; return true
+                }
+                if m == 65535 && p2 is Instr.I32Load16S { align, offset } {
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I32Load16U { align, offset }; return true
+                }
+            }
+            if cur == Instr.I64And && p1 is Instr.I64Const { v: m } {
+                if m == 255 && p2 is Instr.I64Load8S { align, offset } {
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I64Load8U { align, offset }; return true
+                }
+                if m == 65535 && p2 is Instr.I64Load16S { align, offset } {
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I64Load16U { align, offset }; return true
+                }
+                if m == 4294967295 && p2 is Instr.I64Load32S { align, offset } {
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I64Load32U { align, offset }; return true
+                }
+            }
+        }
+        // Cranelift ISLE Select simplifications: `select(1, 0, c)`, `select(0, 1, c)`, `select(a, a, c)`
+        if cur == Instr.Select && avail >= 3 {
+            let s_a = out[out.len() - 3]
+            let s_b = out[out.len() - 2]
+            let s_c = out[out.len() - 1]
+            if is_pure_leaf(s_c) {
+                if s_a == (Instr.I32Const { v: 0 }) && s_b == (Instr.I32Const { v: 1 }) {
+                    let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    out[out.len() - 1] = s_c
+                    cur = Instr.I32Eqz; changed = true; continue
+                }
+                if s_a == (Instr.I32Const { v: 1 }) && s_b == (Instr.I32Const { v: 0 }) {
+                    let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    out[out.len() - 1] = s_c
+                    out.push(Instr.I32Const { v: 0 })
+                    cur = Instr.I32Ne; changed = true; continue
+                }
+                if is_pure_leaf(s_a) && s_a == s_b {
+                    let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    return true
+                }
+            }
+        }
+        // Cranelift ISLE Chained constant shifts: `(x << s1) << s2`, `(x >>_u s1) >>_u s2`, `(x >>_s s1) >>_s s2`
+        if avail >= 3 {
+            let c1_op = out[out.len() - 3]
+            let sh1_op = out[out.len() - 2]
+            let c2_op = out[out.len() - 1]
+            if sh1_op == cur && c1_op is Instr.I32Const { v: v1 } && c2_op is Instr.I32Const { v: v2 } {
+                let s1 = v1.to_u32() & 31
+                let s2 = v2.to_u32() & 31
+                if cur == Instr.I32Shl || cur == Instr.I32ShrU {
+                    let _ = pop_p(mut out); let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    if s1 + s2 < 32 {
+                        out.push(Instr.I32Const { v: (s1 + s2).to_i32() })
+                        changed = true; continue
+                    } else {
+                        push_drop_fast(mut out)
+                        out.push(Instr.I32Const { v: 0 })
+                        return true
+                    }
+                }
+                if cur == Instr.I32ShrS {
+                    let ns = if s1 + s2 > 31 { 31 } else { s1 + s2 }
+                    let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I32Const { v: ns.to_i32() }
+                    changed = true; continue
+                }
+            }
+            if sh1_op == cur && c1_op is Instr.I64Const { v: v1 } && c2_op is Instr.I64Const { v: v2 } {
+                let s1 = v1.to_u64() & 63
+                let s2 = v2.to_u64() & 63
+                if cur == Instr.I64Shl || cur == Instr.I64ShrU {
+                    let _ = pop_p(mut out); let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    if s1 + s2 < 64 {
+                        out.push(Instr.I64Const { v: (s1 + s2).to_i64() })
+                        changed = true; continue
+                    } else {
+                        push_drop_fast(mut out)
+                        out.push(Instr.I64Const { v: 0 })
+                        return true
+                    }
+                }
+                if cur == Instr.I64ShrS {
+                    let ns = if s1 + s2 > 63 { 63 } else { s1 + s2 }
+                    let _ = pop_p(mut out); let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I64Const { v: ns.to_i64() }
+                    changed = true; continue
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
         // 10. Sound memory address constant folding
         //     (ONLY constant base where u64(base) + u64(offset) <= u32::MAX,
         //      OR provably non-wrapping `(x & mask) + k` where mask>=0, k>=0,
@@ -1439,11 +1599,145 @@ priv fn peephole_func(mut func: FuncBody, size_mode: bool) -> bool {
     changed
 }
 
+// ============================================================================
+// Weapon V6-6: Cranelift `div_const.rs` Exact Magic-Number Lowering (`-O2`/`-O3`)
+// Ported directly from Cranelift `div_const.rs` (Hacker's Delight / Henry Warren).
+// Replaces 20-40 cycle trapping `i32.{div_u,rem_u,div_s,rem_s}(x, const d)` for
+// non-zero non-power-of-2 divisors (`d != -1, 0, 1`) with pure trap-free `i64`
+// high-multiply + shift (3-4 cycles, hoistable by LICM, 100% exact on all 2^32!).
+// ============================================================================
+
+@overflow(wrap) priv fn w_u32_add(a: u32, b: u32) -> u32 { a + b }
+@overflow(wrap) priv fn w_u32_sub(a: u32, b: u32) -> u32 { a - b }
+@overflow(wrap) priv fn w_u32_mul(a: u32, b: u32) -> u32 { a * b }
+@overflow(wrap) priv fn w_u32_neg(a: u32) -> u32 { 0u32 - a }
+
+pub fn magic_u32(d: u32) -> (u32, bool, i32) {
+    let do_add = false
+    let p: i32 = 31
+    let nc: u32 = 0xFFFF_FFFFu32 - (w_u32_neg(d) % d)
+    let q1: u32 = 0x8000_0000u32 / nc
+    let r1: u32 = 0x8000_0000u32 - w_u32_mul(q1, nc)
+    let q2: u32 = 0x7FFF_FFFFu32 / d
+    let r2: u32 = 0x7FFF_FFFFu32 - w_u32_mul(q2, d)
+    loop {
+        p += 1
+        if r1 >= nc - r1 {
+            q1 = w_u32_add(w_u32_mul(2u32, q1), 1u32)
+            r1 = w_u32_sub(w_u32_mul(2u32, r1), nc)
+        } else {
+            q1 = w_u32_mul(2u32, q1)
+            r1 = w_u32_mul(2u32, r1)
+        }
+        if r2 + 1u32 >= d - r2 {
+            if q2 >= 0x7FFF_FFFFu32 { do_add = true }
+            q2 = w_u32_add(w_u32_mul(2u32, q2), 1u32)
+            r2 = w_u32_sub(w_u32_add(w_u32_mul(2u32, r2), 1u32), d)
+        } else {
+            if q2 >= 0x8000_0000u32 { do_add = true }
+            q2 = w_u32_mul(2u32, q2)
+            r2 = w_u32_add(w_u32_mul(2u32, r2), 1u32)
+        }
+        let delta: u32 = d - 1u32 - r2
+        if !(p < 64 && (q1 < delta || (q1 == delta && r1 == 0u32))) {
+            break
+        }
+    }
+    (w_u32_add(q2, 1u32), do_add, p - 32)
+}
+
+pub fn magic_s32(d: i32) -> (i32, i32) {
+    let two31: u32 = 0x8000_0000u32
+    let p: i32 = 31
+    let du = d.to_u32()
+    let ad: u32 = if d < 0 { w_u32_neg(du) } else { du }
+    let t: u32 = w_u32_add(two31, du >> 31)
+    let anc: u32 = w_u32_sub(t - 1u32, t % ad)
+    let q1: u32 = two31 / anc
+    let r1: u32 = two31 - w_u32_mul(q1, anc)
+    let q2: u32 = two31 / ad
+    let r2: u32 = two31 - w_u32_mul(q2, ad)
+    loop {
+        p += 1
+        q1 = w_u32_mul(2u32, q1)
+        r1 = w_u32_mul(2u32, r1)
+        if r1 >= anc {
+            q1 = w_u32_add(q1, 1u32)
+            r1 = w_u32_sub(r1, anc)
+        }
+        q2 = w_u32_mul(2u32, q2)
+        r2 = w_u32_mul(2u32, r2)
+        if r2 >= ad {
+            q2 = w_u32_add(q2, 1u32)
+            r2 = w_u32_sub(r2, ad)
+        }
+        let delta: u32 = ad - r2
+        if !(q1 < delta || (q1 == delta && r1 == 0u32)) {
+            break
+        }
+    }
+    let m = w_u32_add(q2, 1u32)
+    let mul_by = (if d < 0 { w_u32_neg(m) } else { m }).to_i32()
+    (mul_by, p - 32)
+}
+
+priv fn lower_div_rem_const_func(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 3 { return false }
+    // Quick scan: only lower zero-local `!do_add` `i32.div_u(x, const d)` (5 pure trap-free ops,
+    // 0 extra locals -> LICM-hoistable & faster without defeating V8/Cranelift's native SMULL/MSUB
+    // codegen or adding +2 register-pressure locals on `div_s`/`rem_s`/`rem_u`!).
+    let has_cand = for i in 1..n {
+        if code[i] == Instr.I32DivU && code[i - 1] is Instr.I32Const { v: d } {
+            let du = d.to_u32()
+            if du >= 3u32 && (du & (du - 1u32)) != 0u32 {
+                break true
+            }
+        }
+    } else { false }
+    if !has_cand { return false }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 24)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && code[i + 1] == Instr.I32DivU && code[i] is Instr.I32Const { v: d } {
+            let du = d.to_u32()
+            if du >= 3u32 && (du & (du - 1u32)) != 0u32 {
+                let (mul_by, do_add, sh) = magic_u32(du)
+                if !do_add {
+                    out.push(Instr.I64ExtendI32U)
+                    out.push(Instr.I64Const { v: mul_by.to_u64().to_i64() })
+                    out.push(Instr.I64Mul)
+                    out.push(Instr.I64Const { v: (32 + sh).to_i64() })
+                    out.push(Instr.I64ShrU)
+                    out.push(Instr.I32WrapI64)
+                    changed = true
+                    i += 2
+                    continue
+                }
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
 pub fn run_precompute_and_peephole(mut m: Module, level: OptLevel) -> bool {
     let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let any_changed = false
     for f in mut m.funcs {
         if peephole_func(mut f, size_mode) {
+            any_changed = true
+        }
+        if speed_mode && lower_div_rem_const_func(mut f) {
             any_changed = true
         }
     }

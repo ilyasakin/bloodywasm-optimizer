@@ -20,10 +20,10 @@
  *      `wasmtime` v52.0.0 (`wasmtime run --invoke`) for multi-engine soundness!
  *
  * Usage:
- *   node scripts/fuzz-wasm-smith.mjs                           # 6,500 attempts (~6,050+ valid modules, default)
+ *   node scripts/fuzz-wasm-smith.mjs                           # 7,000 attempts (~6,520+ valid modules, default)
  *   node scripts/fuzz-wasm-smith.mjs --count 500 --seed 1337   # quick 500-module smoke
- *   node scripts/fuzz-wasm-smith.mjs --count 6500 --jobs 8
- *   node scripts/fuzz-wasm-smith.mjs --profiles O3,Oz-converge,Oz-wire,O3-tailcall
+ *   node scripts/fuzz-wasm-smith.mjs --count 7000 --jobs 8
+ *   node scripts/fuzz-wasm-smith.mjs --profiles O3,Oz-converge,O3-tnh,Oz-wire,O3-tailcall
  *   node scripts/fuzz-wasm-smith.mjs --wasmtime-every 25       # cross-check 1 in 25 in wasmtime
  *   node scripts/fuzz-wasm-smith.mjs --simd                    # include SIMD128 modules too
  */
@@ -41,23 +41,23 @@ const defaultCliBin = join(repoRoot, 'dist', 'bloodywasm-optimizer');
 
 function parseArgs(argv) {
   const opts = {
-    count: 6500,
+    count: 7000,
     seed: 20260401,
     jobs: Math.min(8, Math.max(1, cpus().length)),
     fuel: 300,
     cliBin: defaultCliBin,
-    profiles: ['O3', 'Oz-converge'],
+    profiles: ['O3', 'Oz-converge', 'O3-tnh'],
     simd: false,
     refTypes: false,
     tailCall: false,
-    wasmtimeEvery: 50, // cross-check 1 in 50 modules in wasmtime (~120+ modules on 6500 run)
+    wasmtimeEvery: 50, // cross-check 1 in 50 modules in wasmtime (~130+ modules on 7000 run)
     maxFailures: 20,
     saveReproDir: null,
   };
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--count' && i + 1 < argv.length) opts.count = Math.max(1, Number(argv[++i]) || 6500);
+    if (a === '--count' && i + 1 < argv.length) opts.count = Math.max(1, Number(argv[++i]) || 7000);
     else if (a === '--seed' && i + 1 < argv.length) opts.seed = Number(argv[++i]) >>> 0;
     else if ((a === '--jobs' || a === '-j') && i + 1 < argv.length) opts.jobs = Math.max(1, Number(argv[++i]) || 4);
     else if (a === '--fuel' && i + 1 < argv.length) opts.fuel = Math.max(50, Number(argv[++i]) || 300);
@@ -99,6 +99,7 @@ function profileToFlags(profile) {
     case 'O1': return ['-O1'];
     case 'O2': return ['-O2'];
     case 'O3': return ['-O3'];
+    case 'O3-tnh': return ['-O3', '--traps-never-happen'];
     case 'Os': return ['-Os'];
     case 'Oz': return ['-Oz'];
     case 'Oz-converge': return ['-Oz', '--converge'];
@@ -745,7 +746,7 @@ async function main() {
         }
 
         const optBytes = readFileSync(optPath);
-        if (profile === opts.profiles[opts.profiles.length - 1]) {
+        if (profile === 'Oz-converge' || (profile === opts.profiles[opts.profiles.length - 1] && !opts.profiles.includes('Oz-converge'))) {
           optTotalBytes += optBytes.length;
         }
 
@@ -769,28 +770,35 @@ async function main() {
         }
         valPassed++;
 
-        // V8 exact-bit differential execution
-        const optV8 = executeModuleInV8(optBytes, sigs, modSeed);
-        v8Calls += origV8.calls.length;
-        const diff = diffV8Runs(origV8, optV8);
-        if (diff) {
-          if (failures.length < opts.maxFailures) {
-            failures.push({
-              idx,
-              seed: modSeed,
-              profile,
-              stage: 'v8-diff',
-              detail: diff,
-            });
-            if (opts.saveReproDir) {
-              writeFileSync(join(opts.saveReproDir, `repro_${idx}_${profile}_orig.wasm`), origBytes);
-              writeFileSync(join(opts.saveReproDir, `repro_${idx}_${profile}_opt.wasm`), optBytes);
+        // V8 exact-bit differential execution:
+        // - Sound profiles: full exact differential comparison (including traps!)
+        // - Opt-in `O3-tnh` (--traps-never-happen): always validated above; differentially checked
+        //   on every module whose original execution had ZERO traps (exact non-trapping semantics!).
+        const isTnhProfile = profile === 'O3-tnh';
+        const origHadAnyTrap = origV8.initTrap || origV8.calls.some((c) => c.trapped);
+        if (!isTnhProfile || !origHadAnyTrap) {
+          const optV8 = executeModuleInV8(optBytes, sigs, modSeed);
+          v8Calls += origV8.calls.length;
+          const diff = diffV8Runs(origV8, optV8);
+          if (diff) {
+            if (failures.length < opts.maxFailures) {
+              failures.push({
+                idx,
+                seed: modSeed,
+                profile,
+                stage: 'v8-diff',
+                detail: diff,
+              });
+              if (opts.saveReproDir) {
+                writeFileSync(join(opts.saveReproDir, `repro_${idx}_${profile}_orig.wasm`), origBytes);
+                writeFileSync(join(opts.saveReproDir, `repro_${idx}_${profile}_opt.wasm`), optBytes);
+              }
             }
           }
         }
 
-        // Optional Wasmtime v52.0.0 cross-engine check
-        if (opts.wasmtimeEvery > 0 && idx % opts.wasmtimeEvery === 0 && !origV8.initTrap) {
+        // Optional Wasmtime v52.0.0 cross-engine check (Sound profiles only)
+        if (!isTnhProfile && opts.wasmtimeEvery > 0 && idx % opts.wasmtimeEvery === 0 && !origV8.initTrap) {
           const wt = await crossCheckWasmtime(origPath, optPath, sigs);
           if (wt.checked) {
             wtChecked++;

@@ -199,8 +199,11 @@ priv fn run_one_iteration(
         return (any_changed, cur_bytes)
     }
 
-    // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Inlining, Post-cleanup, ICF, Outlining, Tail-Call
+    // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Hot-Cold Splitting (-O2/-O3), Inlining, Post-cleanup, ICF, Outlining, Tail-Call
     let ch_dae = finish_pass(m, mut passes, "dae", pass_dae(mut m), rec, mut any_changed, mut cur_bytes)
+    if speed_mode {
+        let _ = finish_pass(m, mut passes, "hot-cold-split", pass_hot_cold_split(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+    }
     let ch_inl = finish_pass(m, mut passes, "inlining", pass_inlining(mut m, lvl), rec, mut any_changed, mut cur_bytes)
     let inlined_or_dae = ch_dae || ch_inl
 
@@ -348,14 +351,13 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
     }
 
     // Final layout passes run ONCE after convergence stabilizes:
+    //   reorder-funcs-globals + wire-cluster (BOLT HFSort/C3 in -O2/-O3; hybrid C3 <128 + SimHash >=128 + cold-tail in -Os/-Oz)
     let lvl = options.level
     let rec = options.record_passes
     if lvl != OptLevel.O0 && lvl != OptLevel.O1 {
         let dummy_any = false
         let _ = finish_pass(m, mut passes, "reorder-funcs-globals", pass_reorder_funcs_globals(mut m), rec, mut dummy_any, mut cur_bytes)
-        if options.optimize_for_wire || lvl == OptLevel.Os || lvl == OptLevel.Oz {
-            let _ = finish_pass(m, mut passes, "wire-cluster", pass_wire_cluster(mut m, options), rec, mut dummy_any, mut cur_bytes)
-        }
+        let _ = finish_pass(m, mut passes, "wire-cluster", pass_wire_cluster(mut m, options), rec, mut dummy_any, mut cur_bytes)
     }
 
     let funcs_after = m.funcs.len().to_u32()

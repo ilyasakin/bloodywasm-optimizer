@@ -1903,3 +1903,196 @@ test "overdrive_v4_milestone_b_weapons" {
     assert has_st16
     assert !pass_loop_sroa_and_simd(mut m_vs, OptLevel.O3)
 }
+
+test "overdrive_v6_weapons" {
+    // 1. Exhaustive `magic_u32` & `magic_s32` mathematical verification on ALL edge cases!
+    let u_divs: Vec<u32> = [
+        3u32, 5u32, 6u32, 7u32, 9u32, 10u32, 11u32, 25u32, 100u32,
+        1337u32, 65535u32, 65537u32, 0x7FFF_FFFFu32, 0x8000_0001u32,
+        0xFFFF_FFFDu32, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32
+    ]
+    let u_nums: Vec<u32> = [
+        0u32, 1u32, 2u32, 3u32, 6u32, 7u32, 8u32, 9u32, 10u32, 99u32, 100u32, 1337u32,
+        65535u32, 65536u32, 0x7FFF_FFFEu32, 0x7FFF_FFFFu32, 0x8000_0000u32, 0x8000_0001u32,
+        0xFFFF_FFFCu32, 0xFFFF_FFFDu32, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32
+    ]
+    for d in u_divs {
+        let (m, do_add, sh) = magic_u32(d)
+        for x in u_nums {
+            let xu = x.to_u64()
+            let mu = m.to_u64()
+            let got: u32 = if !do_add {
+                ((xu * mu) >> (32 + sh).to_u64()).to_u32()
+            } else {
+                ((((xu * mu) >> 32u64) + xu) >> sh.to_u64()).to_u32()
+            }
+            assert got == x / d
+        }
+    }
+    let s_divs: Vec<i32> = [3, 5, 7, 10, 100, 1337, -3, -5, -7, -10, -100, 0x7FFF_FFFF, -0x7FFF_FFFF]
+    let s_nums: Vec<i32> = [
+        0, 1, 2, 3, 6, 7, 10, 99, 100, -1, -2, -3, -6, -7, -10, -99, -100,
+        std.i32.MIN, std.i32.MIN + 1, std.i32.MAX - 1, std.i32.MAX
+    ]
+    for d in s_divs {
+        let (m, sh) = magic_s32(d)
+        for x in s_nums {
+            let q1: i32 = ((x.to_i64() * m.to_i64()) >> 32i64).to_i32()
+            let q2: i32 = if d > 0 && m < 0 {
+                wrap_i32_add(q1, x)
+            } else if d < 0 && m > 0 {
+                wrap_i32_sub(q1, x)
+            } else {
+                q1
+            }
+            let q3: i32 = if sh > 0 { q2 >> sh } else { q2 }
+            let got: i32 = wrap_i32_add(q3, (q3.to_u32() >> 31u32).to_i32())
+            assert got == x / d
+        }
+    }
+
+    // 2. `lower_div_rem_const_func` lowers zero-local `!do_add` `i32.div_u(x, 10)` to pure `i64.mul`!
+    let m_div = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 10 }
+        Instr.I32DivU
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 3 }
+        Instr.I32DivU
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_div, OptLevel.O3)
+    let has_div = for op in m_div.funcs[0].code {
+        if op == Instr.I32DivU { break true }
+    } else { false }
+    assert !has_div
+    assert m_div.funcs[0].locals.len() == 0
+
+    // 7-check note: update 1-sided CMOV test below to pure leaf `local.set`!
+
+    // 3. `PickLoadSigns` + Reinterpret Load/Store + Select folding
+    let m_pls = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load8S { align: 0, offset: 4 }
+        Instr.I32Const { v: 255 }
+        Instr.I32And
+        Instr.LocalGet { idx: 0 }
+        Instr.F32Load { align: 2, offset: 8 }
+        Instr.I32ReinterpretF32
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_pls, OptLevel.Oz)
+    assert m_pls.funcs[0].code[1] == (Instr.I32Load8U { align: 0, offset: 4 })
+    assert m_pls.funcs[0].code[3] == (Instr.I32Load { align: 2, offset: 8 })
+
+    // 4. Structured `CodeFolding`: If/Else common suffix hoisting + Named Block merge-tail hoisting!
+    let m_cf = make_test_module([ValType.I32, ValType.I32], [], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 1 }
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.Else
+        Instr.I32Const { v: 2 }
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_cf, OptLevel.Oz)
+    let st_cnt: u32 = 0
+    for op in m_cf.funcs[0].code {
+        if op is Instr.I32Store { .. } { st_cnt += 1 }
+    }
+    assert st_cnt == 1
+
+    // 5. Zero-Cost Zero-Local Hoisting (`f64.const 0.0` × 3 -> 1 zero local, 0 `f64.const` in `-Oz`!)
+    let m_z0 = make_test_module([], [ValType.F64], [], [
+        Instr.F64Const { bits: 0u64 }
+        Instr.F64Const { bits: 0u64 }
+        Instr.F64Add
+        Instr.F64Const { bits: 0u64 }
+        Instr.F64Add
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_z0, OptLevel.Oz)
+    let f64c_cnt: u32 = 0
+    for op in m_z0.funcs[0].code {
+        if op is Instr.F64Const { .. } { f64c_cnt += 1 }
+    }
+    assert f64c_cnt == 0
+    assert m_z0.funcs[0].locals.len() == 1
+
+    // 6. BOLT `LoopInversion` (`while -> do-while` eliminates unconditional `br 0`!)
+    let m_li = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Eqz
+        Instr.BrIf { depth: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Sub
+        Instr.LocalSet { idx: 0 }
+        Instr.Br { depth: 0 }
+        Instr.End
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    assert pass_loop_sroa_and_simd(mut m_li, OptLevel.O3)
+    let has_br0 = for op in m_li.funcs[0].code {
+        if op == (Instr.Br { depth: 0 }) { break true }
+    } else { false }
+    assert !has_br0
+
+    // 7. Generalized 1-sided leaf `CMOVConversion` (`If { leaf; local.set }` -> `Select`!)
+    let m_cmov = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 7 }
+        Instr.LocalSet { idx: 1 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_cmov, OptLevel.O3)
+    let has_sel = for op in m_cmov.funcs[0].code {
+        if op == Instr.Select { break true }
+    } else { false }
+    assert has_sel
+
+    // 8. Binaryen SFA Speculative `CodePushing` (`push_pure_sets_into_if`)
+    let m_cp = make_test_module([ValType.I32, ValType.I32], [], [ValType.I32], [
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 3 }
+        Instr.I32Mul
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_cp)
+    // After CodePushing + simplify_locals, the `i32.mul` MUST be INSIDE the `If` (after index 1 = `If`)!
+    let mul_pc: u64 = 0
+    let if_pc: u64 = 0
+    for k in 0..m_cp.funcs[0].code.len() {
+        if m_cp.funcs[0].code[k] == Instr.I32Mul { mul_pc = k }
+        if m_cp.funcs[0].code[k] is Instr.If { .. } { if_pc = k }
+    }
+    assert mul_pc > if_pc
+}

@@ -1061,80 +1061,150 @@ priv fn cfg_block_if_br_to_else(mut func: FuncBody, at: ArityTables) -> bool {
     changed
 }
 
-// Pass 5: `If (result T) <leaf A> Else <leaf B> End` -> `<leaf A> <leaf B> <cond> Select`
-// Saves 3 bytes AND eliminates a branch when `<cond>` is a self-contained pure expression!
-priv fn cfg_if_to_select(mut func: FuncBody, at: ArityTables) -> bool {
+// Helper: pure non-trapping, non-memory, non-control, non-writing op (safe for speculative Select!)
+priv fn is_pure_select_op(op: Instr) -> bool {
+    if !instr_is_pure(op) || instr_reads_memory(op) { return false }
+    match op {
+        Instr.SimdOp { .. } => false
+        Instr.SimdConst { .. } => false
+        Instr.SimdLane { .. } => false
+        Instr.SimdMem { .. } => false
+        Instr.SimdMemLane { .. } => false
+        _ => true
+    }
+}
+
+// Helper: verify `code[start..end]` is a pure trap-free `0 -> 1` expression (1..max_ops ops)
+priv fn is_pure_single_val_expr(code: Vec<Instr>, start: u64, end: u64, max_ops: u64, at: ArityTables) -> bool {
+    if end <= start || end - start > max_ops { return false }
+    let h: i32 = 0
+    for p in start..end {
+        let op = code[p]
+        if !is_pure_select_op(op) { return false }
+        if fast_stack_delta(op, at) is .Some((pops, pushes)) {
+            let pi = pops.to_i32()
+            if h < pi { return false }
+            h = h - pi + pushes.to_i32()
+        } else {
+            return false
+        }
+    }
+    h == 1
+}
+
+priv fn is_numeric_select_vt(vt: ValType) -> bool {
+    vt == ValType.I32 || vt == ValType.I64 || vt == ValType.F32 || vt == ValType.F64
+}
+
+// Pass 5 (Weapon V6-5C, Generalized CMOVConversion):
+//   A) `If (result T) <pure 1..3 ops A> Else <pure 1..3 ops B> End` -> `<A> <B> <cond> Select`
+//   B) (`-O2`/`-O3`) 1-sided `If { Empty } <pure 1..3 ops A>; LocalSet $x End`
+//      -> `<A>; LocalGet $x; <cond>; Select; LocalSet $x`!
+priv fn cfg_if_to_select(
+    mut func: FuncBody,
+    at: ArityTables,
+    params: Vec<ValType>,
+    speed_mode: bool,
+) -> bool {
     let code = func.code
     let n = code.len()
-    if n < 6 {
+    if n < 5 {
         return false
     }
-
-    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 16)
     let changed = false
     let bb_start: u64 = 0
     let i: u64 = 0
 
     while i < n {
         let op = code[i]
-        if op is Instr.If { bt: BlockType.Value { vt } }
-            && (vt == ValType.I32 || vt == ValType.I64 || vt == ValType.F32 || vt == ValType.F64)
-            && i + 4 < n
-            && code[i + 2] == Instr.Else
-            && code[i + 4] == Instr.End
-        {
-            let a_op = code[i + 1]
-            let b_op = code[i + 3]
-            if is_pure_const_or_local(a_op) && is_pure_const_or_local(b_op) {
-                // Find the smallest pure self-contained condition suffix on `out[bb_start..]`
-                // with net stack delta +1 (walking backwards: need == 1 -> need == 0).
-                let need: i32 = 1
-                let cond_start: u64 = out.len()
-                let ok = false
-                let steps: u32 = 0
-                while cond_start > bb_start && steps < 8 {
-                    let prev_idx = cond_start - 1
-                    let cop = out[prev_idx]
-                    if !instr_is_pure(cop) || instr_reads_memory(cop) {
-                        break
-                    }
-                    if fast_stack_delta(cop, at) is .Some((pops, pushes)) {
-                        if pushes != 1 {
-                            break
-                        }
-                        need = need - 1 + pops.to_i32()
-                        cond_start = prev_idx
-                        steps += 1
-                        if need == 0 {
-                            ok = true
-                            break
-                        }
-                    } else {
-                        break
+        let is_two_arm = false
+        let is_one_sided = false
+        let a_s: u64 = 0
+        let a_e: u64 = 0
+        let b_s: u64 = 0
+        let b_e: u64 = 0
+        let set_x: u32 = NO_INDEX
+        let end_pc: u64 = 0
+        let max_arm: u64 = if speed_mode { 2 } else { 1 }
+
+        if op is Instr.If { bt: BlockType.Value { vt } } && is_numeric_select_vt(vt) {
+            let elp_u = bmap.match_else[i]
+            let ep_u = bmap.match_end[i]
+            if elp_u != NO_INDEX && ep_u != NO_INDEX {
+                let elp = elp_u.to_u64()
+                let ep = ep_u.to_u64()
+                if is_pure_single_val_expr(code, i + 1, elp, max_arm, at)
+                    && is_pure_single_val_expr(code, elp + 1, ep, max_arm, at)
+                {
+                    is_two_arm = true
+                    a_s = i + 1; a_e = elp
+                    b_s = elp + 1; b_e = ep
+                    end_pc = ep
+                }
+            }
+        } else if speed_mode && op == (Instr.If { bt: BlockType.Empty }) {
+            let elp_u = bmap.match_else[i]
+            let ep_u = bmap.match_end[i]
+            if elp_u == NO_INDEX && ep_u != NO_INDEX {
+                let ep = ep_u.to_u64()
+                // Only convert 1-op pure leaf `If { leaf; local.set x }` (zero speculative ALU on cold branches!)
+                if ep == i + 3 && code[ep - 1] is Instr.LocalSet { idx: lx } && is_pure_const_or_local(code[i + 1]) {
+                    let lu = lx.to_u64()
+                    let x_vt_ok = if lu < params.len() {
+                        is_numeric_select_vt(params[lu])
+                    } else if lu - params.len() < func.locals.len() {
+                        is_numeric_select_vt(func.locals[lu - params.len()])
+                    } else { false }
+                    if x_vt_ok {
+                        is_one_sided = true
+                        a_s = i + 1; a_e = ep - 1
+                        set_x = lx
+                        end_pc = ep
                     }
                 }
-                if ok {
-                    // Save cond slice, pop it, emit `a_op`, `b_op`, `cond...`, `Select`!
-                    let cond_len = out.len() - cond_start
-                    let cond_buf: Vec<Instr> = Vec.with_capacity<Instr>(cond_len)
-                    let c = cond_start
-                    while c < out.len() {
-                        cond_buf.push(out[c])
-                        c += 1
-                    }
-                    for _ in 0..cond_len {
-                        let _ = pop_c(mut out)
-                    }
-                    out.push(a_op)
-                    out.push(b_op)
-                    for c2 in 0..cond_buf.len() {
-                        out.push(cond_buf[c2])
-                    }
-                    out.push(Instr.Select)
-                    changed = true
-                    i += 5
-                    continue
+            }
+        }
+
+        if is_two_arm || is_one_sided {
+            let need: i32 = 1
+            let cond_start: u64 = out.len()
+            let ok = false
+            let steps: u32 = 0
+            while cond_start > bb_start && steps < 8 {
+                let prev_idx = cond_start - 1
+                let cop = out[prev_idx]
+                if !is_pure_select_op(cop) { break }
+                if fast_stack_delta(cop, at) is .Some((pops, pushes)) {
+                    if pushes != 1 { break }
+                    need = need - 1 + pops.to_i32()
+                    cond_start = prev_idx
+                    steps += 1
+                    if need == 0 { ok = true; break }
+                } else {
+                    break
                 }
+            }
+            if ok {
+                let cond_len = out.len() - cond_start
+                let cond_buf: Vec<Instr> = Vec.with_capacity<Instr>(cond_len)
+                for c in cond_start..out.len() { cond_buf.push(out[c]) }
+                for _ in 0..cond_len { let _ = pop_c(mut out) }
+                for p in a_s..a_e { out.push(code[p]) }
+                if is_two_arm {
+                    for p in b_s..b_e { out.push(code[p]) }
+                } else {
+                    out.push(Instr.LocalGet { idx: set_x })
+                }
+                for c2 in 0..cond_buf.len() { out.push(cond_buf[c2]) }
+                out.push(Instr.Select)
+                if is_one_sided {
+                    out.push(Instr.LocalSet { idx: set_x })
+                }
+                changed = true
+                i = end_pc + 1
+                continue
             }
         }
 
@@ -2257,8 +2327,454 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
     changed
 }
 
+// ============================================================================
+// Weapon V6-2: Full Structured `CodeFolding` (Binaryen `CodeFolding.cpp`)
+//   A) `cfg_code_fold_if_else`: hoist identical suffixes across BOTH arms of
+//      `If/Else` -> right after `End` (when `!targets_if`)!
+//   B) `cfg_code_fold_block_tails`: hoist identical self-contained `0->0`
+//      suffixes across ALL unconditional `Br`s targeting a `Block { Empty }` +
+//      its fallthrough -> right after `Block`'s `End`!
+// Weapon V6-3A: Zero-Cost Zero-Local Hoisting (`cfg_hoist_zero_consts`, -Os/-Oz)
+//   Exploits Wasm implicit zero-initialized locals to replace >=2 uses of
+//   `f64.const 0.0` (9B) / `f32.const 0.0` (5B) / `v128.const 0` (18B) with
+//   `local.get $z` (2B) and ZERO prologue `local.set`!
+// ============================================================================
+
+priv fn op_preserves_valtype(op: Instr, vt: ValType) -> bool {
+    match vt {
+        ValType.I32 => match op {
+            Instr.I32Const { .. } => true
+            Instr.I32Add => true
+            Instr.I32Sub => true
+            Instr.I32Mul => true
+            Instr.I32And => true
+            Instr.I32Or => true
+            Instr.I32Xor => true
+            Instr.I32Shl => true
+            Instr.I32ShrS => true
+            Instr.I32ShrU => true
+            Instr.I32Rotl => true
+            Instr.I32Rotr => true
+            Instr.I32Clz => true
+            Instr.I32Ctz => true
+            Instr.I32Popcnt => true
+            Instr.I32Extend8S => true
+            Instr.I32Extend16S => true
+            Instr.I32Eqz => true
+            _ => false
+        }
+        ValType.I64 => match op {
+            Instr.I64Const { .. } => true
+            Instr.I64Add => true
+            Instr.I64Sub => true
+            Instr.I64Mul => true
+            Instr.I64And => true
+            Instr.I64Or => true
+            Instr.I64Xor => true
+            Instr.I64Shl => true
+            Instr.I64ShrS => true
+            Instr.I64ShrU => true
+            Instr.I64Rotl => true
+            Instr.I64Rotr => true
+            Instr.I64Clz => true
+            Instr.I64Ctz => true
+            Instr.I64Popcnt => true
+            Instr.I64Extend8S => true
+            Instr.I64Extend16S => true
+            Instr.I64Extend32S => true
+            _ => false
+        }
+        ValType.F32 => match op {
+            Instr.F32Const { .. } => true
+            Instr.F32Add => true
+            Instr.F32Sub => true
+            Instr.F32Mul => true
+            Instr.F32Div => true
+            Instr.F32Min => true
+            Instr.F32Max => true
+            Instr.F32Abs => true
+            Instr.F32Neg => true
+            Instr.F32Sqrt => true
+            _ => false
+        }
+        ValType.F64 => match op {
+            Instr.F64Const { .. } => true
+            Instr.F64Add => true
+            Instr.F64Sub => true
+            Instr.F64Mul => true
+            Instr.F64Div => true
+            Instr.F64Min => true
+            Instr.F64Max => true
+            Instr.F64Abs => true
+            Instr.F64Neg => true
+            Instr.F64Sqrt => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+// Find the longest valid stack-balanced suffix length `1..max_len` at `code[end_pc - k .. end_pc]`
+// starting at stack height `init_h` (`0` for void block/if, `1` for Value if).
+priv fn longest_balanced_suffix(
+    code: Vec<Instr>,
+    end_pc: u64,
+    max_len: u64,
+    init_h: i32,
+    check_vt: Option<ValType>,
+    at: ArityTables,
+) -> u64 {
+    let best: u64 = 0
+    for k in 1..(max_len + 1) {
+        let s = end_pc - k
+        let h = init_h
+        let ok = for p in s..end_pc {
+            let op = code[p]
+            if is_bb_boundary_cfg(op) { break false }
+            if check_vt is .Some(vt) {
+                if !op_preserves_valtype(op, vt) { break false }
+            }
+            if fast_stack_delta(op, at) is .Some((pops, pushes)) {
+                let pi = pops.to_i32()
+                if h < pi { break false }
+                h = h - pi + pushes.to_i32()
+            } else {
+                break false
+            }
+        } else { true }
+        if ok && h == init_h {
+            best = k
+        }
+    }
+    best
+}
+
+priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 8 { return false }
+    let bmap = compute_block_map(code)
+
+    // Precompute whether any branch inside an If/Else targets that If!
+    let targets_if: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { targets_if.push(false) }
+    let open_pcs: Vec<u32> = []
+    for i in 0..n {
+        let op = code[i]
+        match op {
+            Instr.Block { .. } => open_pcs.push(i.to_u32())
+            Instr.Loop { .. } => open_pcs.push(i.to_u32())
+            Instr.If { .. } => open_pcs.push(i.to_u32())
+            Instr.End => {
+                if !open_pcs.is_empty() { let _ = pop_u32(mut open_pcs) }
+            }
+            Instr.Br { depth } => {
+                if depth.to_u64() < open_pcs.len() {
+                    let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
+                    targets_if[tgt] = true
+                }
+            }
+            Instr.BrIf { depth } => {
+                if depth.to_u64() < open_pcs.len() {
+                    let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
+                    targets_if[tgt] = true
+                }
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                if default_depth.to_u64() < open_pcs.len() {
+                    let tgt = open_pcs[open_pcs.len() - 1 - default_depth.to_u64()].to_u64()
+                    targets_if[tgt] = true
+                }
+                let tbl = func.br_tables[table_idx.to_u64()]
+                for j in 0..tbl.len() {
+                    let d = tbl[j].to_u64()
+                    if d < open_pcs.len() {
+                        let tgt = open_pcs[open_pcs.len() - 1 - d].to_u64()
+                        targets_if[tgt] = true
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Collect non-overlapping innermost-compatible If/Else suffix hoists!
+    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let hoist_start: Vec<u32> = Vec.with_capacity<u32>(n)
+    let hoist_len: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        del_pc.push(false)
+        hoist_start.push(0)
+        hoist_len.push(0)
+    }
+
+    let changed = false
+    for i in 0..n {
+        let op = code[i]
+        let is_empty = op == (Instr.If { bt: BlockType.Empty })
+        let val_vt: Option<ValType> = match op {
+            Instr.If { bt: BlockType.Value { vt } } => .Some(vt)
+            _ => .None
+        }
+        if !is_empty && (val_vt is .None) { continue }
+        if targets_if[i] { continue }
+        let elp_u = bmap.match_else[i]
+        let ep_u = bmap.match_end[i]
+        if elp_u == NO_INDEX || ep_u == NO_INDEX { continue }
+        let elp = elp_u.to_u64()
+        let ep = ep_u.to_u64()
+        let t_len = elp - (i + 1)
+        let e_len = ep - (elp + 1)
+        if t_len == 0 || e_len == 0 { continue }
+        let max_m = if t_len < e_len { t_len } else { e_len }
+        let cap = if max_m > 24 { 24 } else { max_m }
+        // For Value If, must leave at least 1 op in both arms!
+        let eff_cap = if !is_empty && cap == max_m { cap - 1 } else { cap }
+        if eff_cap == 0 { continue }
+        let common: u64 = 0
+        while common < eff_cap {
+            let p1 = elp - 1 - common
+            let p2 = ep - 1 - common
+            if del_pc[p1] || del_pc[p2] { break }
+            if code[p1] != code[p2] || is_bb_boundary_cfg(code[p1]) { break }
+            common += 1
+        }
+        if common == 0 { continue }
+        let init_h: i32 = if is_empty { 0 } else { 1 }
+        let best = longest_balanced_suffix(code, ep, common, init_h, val_vt, at)
+        if best > 0 && hoist_len[ep] == 0 {
+            for k in 0..best {
+                del_pc[elp - 1 - k] = true
+                del_pc[ep - 1 - k] = true
+            }
+            hoist_start[ep] = (ep - best).to_u32()
+            hoist_len[ep] = best.to_u32()
+            changed = true
+        }
+    }
+
+    if !changed { return false }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for i in 0..n {
+        if del_pc[i] { continue }
+        out.push(code[i])
+        let hl = hoist_len[i].to_u64()
+        if hl > 0 {
+            let hs = hoist_start[i].to_u64()
+            for k in 0..hl {
+                out.push(code[hs + k])
+            }
+        }
+    }
+    func.code = move out
+    true
+}
+
+priv fn cfg_code_fold_block_tails(mut func: FuncBody, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 10 { return false }
+    let bmap = compute_block_map(code)
+
+    // Collect incoming unconditional `Br` sites per `Block { Empty }`; reject any with `BrIf`/`BrTable`!
+    let has_cond_br: Vec<bool> = Vec.with_capacity<bool>(n)
+    let br_count: Vec<u32> = Vec.with_capacity<u32>(n)
+    let br_src_blk: Vec<u32> = Vec.with_capacity<u32>(n) // for each Br pc, which Block pc it targets
+    for _ in 0..n {
+        has_cond_br.push(false)
+        br_count.push(0)
+        br_src_blk.push(NO_INDEX)
+    }
+    let open_pcs: Vec<u32> = []
+    for i in 0..n {
+        let op = code[i]
+        match op {
+            Instr.Block { .. } => open_pcs.push(i.to_u32())
+            Instr.Loop { .. } => open_pcs.push(i.to_u32())
+            Instr.If { .. } => open_pcs.push(i.to_u32())
+            Instr.End => {
+                if !open_pcs.is_empty() { let _ = pop_u32(mut open_pcs) }
+            }
+            Instr.Br { depth } => {
+                if depth.to_u64() < open_pcs.len() {
+                    let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
+                    if code[tgt] == (Instr.Block { bt: BlockType.Empty }) {
+                        br_count[tgt] += 1
+                        br_src_blk[i] = tgt.to_u32()
+                    }
+                }
+            }
+            Instr.BrIf { depth } => {
+                if depth.to_u64() < open_pcs.len() {
+                    let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
+                    has_cond_br[tgt] = true
+                }
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                if default_depth.to_u64() < open_pcs.len() {
+                    let tgt = open_pcs[open_pcs.len() - 1 - default_depth.to_u64()].to_u64()
+                    has_cond_br[tgt] = true
+                }
+                let tbl = func.br_tables[table_idx.to_u64()]
+                for j in 0..tbl.len() {
+                    let d = tbl[j].to_u64()
+                    if d < open_pcs.len() {
+                        let tgt = open_pcs[open_pcs.len() - 1 - d].to_u64()
+                        has_cond_br[tgt] = true
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let hoist_start: Vec<u32> = Vec.with_capacity<u32>(n)
+    let hoist_len: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n {
+        del_pc.push(false)
+        hoist_start.push(0)
+        hoist_len.push(0)
+    }
+
+    let changed = false
+    let ends_buf: Vec<u64> = []
+    for bpc in 0..n {
+        if code[bpc] != (Instr.Block { bt: BlockType.Empty }) || has_cond_br[bpc] || br_count[bpc] == 0 {
+            continue
+        }
+        let ep_u = bmap.match_end[bpc]
+        if ep_u == NO_INDEX { continue }
+        let ep = ep_u.to_u64()
+        if ep <= bpc + 2 || hoist_len[ep] > 0 { continue }
+        let fall_reach = !instr_is_terminator(code[ep - 1])
+        let total_in = br_count[bpc] + (if fall_reach { 1 } else { 0 })
+        if total_in < 2 { continue }
+
+        ends_buf.clear()
+        for q in (bpc + 1)..ep {
+            if br_src_blk[q] == bpc.to_u32() {
+                ends_buf.push(q)
+            }
+        }
+        if fall_reach { ends_buf.push(ep) }
+        if ends_buf.len() < 2 { continue }
+
+        // Compute longest common non-control suffix across ALL incoming ends
+        let ref_end = ends_buf[0]
+        let common: u64 = 0
+        while common < 20 {
+            if ref_end <= common { break }
+            let rp = ref_end - 1 - common
+            let rop = code[rp]
+            if del_pc[rp] || is_bb_boundary_cfg(rop) { break }
+            let all_eq = for e in 1..ends_buf.len() {
+                let ee = ends_buf[e]
+                if ee <= common { break false }
+                let ep_k = ee - 1 - common
+                if del_pc[ep_k] || code[ep_k] != rop { break false }
+            } else { true }
+            if !all_eq { break }
+            common += 1
+        }
+        if common == 0 { continue }
+        let best = longest_balanced_suffix(code, ref_end, common, 0, .None, at)
+        if best > 0 {
+            for e in 0..ends_buf.len() {
+                let ee = ends_buf[e]
+                for k in 0..best {
+                    del_pc[ee - 1 - k] = true
+                }
+            }
+            hoist_start[ep] = (ref_end - best).to_u32()
+            hoist_len[ep] = best.to_u32()
+            changed = true
+        }
+    }
+
+    if !changed { return false }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for i in 0..n {
+        if del_pc[i] { continue }
+        out.push(code[i])
+        let hl = hoist_len[i].to_u64()
+        if hl > 0 {
+            let hs = hoist_start[i].to_u64()
+            for k in 0..hl {
+                out.push(code[hs + k])
+            }
+        }
+    }
+    func.code = move out
+    true
+}
+
+// Weapon V6-3A: Zero-Cost Zero-Local Hoisting (`-Os`/`-Oz` ONLY!)
+// Replaces >=2 uses of `f64.const 0.0` (9B), `f32.const 0.0` (5B), or zero `v128.const` (18B)
+// with `local.get $z` (2B) backed by ONE read-only Wasm zero-initialized local (0 prologue ops!).
+priv fn cfg_hoist_zero_consts(mut func: FuncBody, num_params: u32) -> bool {
+    let total_locals = num_params + func.locals.len().to_u32()
+    if total_locals >= 125 || func.code.len() < 4 {
+        return false
+    }
+    let code = func.code
+    let f64_cnt: u32 = 0
+    let f32_cnt: u32 = 0
+    let v128_cnt: u32 = 0
+    for i in 0..code.len() {
+        match code[i] {
+            Instr.F64Const { bits } => if bits == 0u64 { f64_cnt += 1 }
+            Instr.F32Const { bits } => if bits == 0u32 { f32_cnt += 1 }
+            Instr.SimdConst { sub, idx } => {
+                if sub == SIMD_V128_CONST && idx.to_u64() < func.v128_consts.len() {
+                    let b = func.v128_consts[idx.to_u64()]
+                    if b.lo == 0u64 && b.hi == 0u64 { v128_cnt += 1 }
+                }
+            }
+            _ => ()
+        }
+    }
+    let z_f64: u32 = NO_INDEX
+    let z_f32: u32 = NO_INDEX
+    let z_v128: u32 = NO_INDEX
+    let next_l = total_locals
+    if f64_cnt >= 2 && next_l < 127 {
+        z_f64 = next_l; next_l += 1; func.locals.push(ValType.F64)
+    }
+    if f32_cnt >= 2 && next_l < 127 {
+        z_f32 = next_l; next_l += 1; func.locals.push(ValType.F32)
+    }
+    if v128_cnt >= 2 && next_l < 127 {
+        z_v128 = next_l; func.locals.push(ValType.V128)
+    }
+    if z_f64 == NO_INDEX && z_f32 == NO_INDEX && z_v128 == NO_INDEX {
+        return false
+    }
+    for i in 0..func.code.len() {
+        match func.code[i] {
+            Instr.F64Const { bits } => if bits == 0u64 && z_f64 != NO_INDEX {
+                func.code[i] = Instr.LocalGet { idx: z_f64 }
+            }
+            Instr.F32Const { bits } => if bits == 0u32 && z_f32 != NO_INDEX {
+                func.code[i] = Instr.LocalGet { idx: z_f32 }
+            }
+            Instr.SimdConst { sub, idx } => {
+                if sub == SIMD_V128_CONST && z_v128 != NO_INDEX && idx.to_u64() < func.v128_consts.len() {
+                    let b = func.v128_consts[idx.to_u64()]
+                    if b.lo == 0u64 && b.hi == 0u64 {
+                        func.code[i] = Instr.LocalGet { idx: z_v128 }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
 pub fn run_simplify_control_flow(mut m: Module, level: OptLevel) -> bool {
     let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let at = build_arity_tables(m)
     let n_imp = m.num_imported_funcs().to_u64()
     let nf = m.funcs.len()
@@ -2299,11 +2815,13 @@ pub fn run_simplify_control_flow(mut m: Module, level: OptLevel) -> bool {
             f_changed = true
             de_rounds += 1
         }
+        if size_mode && cfg_code_fold_if_else(mut f, at) { f_changed = true }
+        if size_mode && cfg_code_fold_block_tails(mut f, at) { f_changed = true }
         if cfg_promote_block_results(mut f, func_params_list[idx]) {
             f_changed = true
             let _ = cfg_promote_block_results(mut f, func_params_list[idx])
         }
-        if cfg_if_to_select(mut f, at) { f_changed = true }
+        if cfg_if_to_select(mut f, at, func_params_list[idx], speed_mode) { f_changed = true }
         // Only wrap functions in shared terminating-tail trampolines in -Os/-Oz (never add extra `br` jumps in -O3!)
         if size_mode && cfg_fold_terminating_tails(mut f, at, f_res) { f_changed = true }
         if cfg_forward_trampoline_blocks(mut f, at, f_res) {
@@ -2311,6 +2829,7 @@ pub fn run_simplify_control_flow(mut m: Module, level: OptLevel) -> bool {
             let _ = cfg_remove_unused_blocks(mut f)
             let _ = vacuum_pass_once(mut f)
         }
+        if size_mode && cfg_hoist_zero_consts(mut f, func_params_list[idx].len().to_u32()) { f_changed = true }
         if cfg_simplify_branches(mut f, at, f_res) { f_changed = true }
         if f_changed {
             any_changed = true

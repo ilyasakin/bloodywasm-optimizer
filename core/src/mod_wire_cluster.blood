@@ -205,7 +205,237 @@ priv fn wire_distance(a: WireSig, b: WireSig, idx_a: u32, idx_b: u32) -> u32 {
     dist
 }
 
+// ============================================================================
+// Weapon V6-7b: Meta BOLT HFSort/C3 Call-Chain Function Layout (-O2/-O3)
+//               + Hybrid SimHash + Cold-Tail Wire Layout (-Os/-Oz)
+//
+// Static loop-depth-weighted call graph (edge_weight = 1 << min(loop_depth, 4)):
+//   - Detects cold noreturn trap / split functions (ends in Unreachable, no Return)
+//     and parks them strictly at the module's cold tail!
+//   - In `-O2`/`-O3`: runs Meta BOLT HFSort/C3 greedy call-chain clustering
+//     (MinArcProbability = 0.1, CallerDegradeFactor = 8, MaxClusterSize = 32 KiB)
+//     to pack hot caller -> callee chains adjacent for L1 I-cache locality!
+//   - In `-Os`/`-Oz`: preserves < 128 1-byte LEB128 hot prefix, clusters >= 128
+//     with boundary-only SimHash, and groups cold tail functions together!
+// ============================================================================
+
+priv fn wire_detect_cold_funcs(m: Module) -> Vec<bool> {
+    let n = m.funcs.len()
+    let cold: Vec<bool> = Vec.with_capacity<bool>(n)
+    for di in 0..n {
+        let code = m.funcs[di].code
+        let clen = code.len()
+        if clen < 2 || code[clen - 1] != Instr.End || code[clen - 2] != Instr.Unreachable {
+            cold.push(false)
+            continue
+        }
+        let has_ret = for pc in 0..(clen - 1) {
+            if code[pc] == Instr.Return { break true }
+        } else {
+            false
+        }
+        cold.push(!has_ret)
+    }
+    cold
+}
+
+priv fn apply_def_func_permutation(mut m: Module, perm: Vec<u32>) -> bool {
+    let n_funcs = m.funcs.len()
+    let is_ident = for i in 0..n_funcs {
+        if perm[i] != i.to_u32() { break false }
+    } else {
+        true
+    }
+    if is_ident { return false }
+
+    let num_imp = m.num_imported_funcs()
+    let total_f = num_imp.to_u64() + n_funcs
+    let func_map: Vec<u32> = Vec.with_capacity<u32>(total_f)
+    for i in 0..num_imp { func_map.push(i) }
+    for _ in 0..n_funcs { func_map.push(0) }
+
+    let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs)
+    for new_pos in 0..n_funcs {
+        let old_def = perm[new_pos].to_u64()
+        func_map[num_imp.to_u64() + old_def] = num_imp + new_pos.to_u32()
+        new_funcs.push(clone_func_body(m.funcs[old_def]))
+    }
+    m.funcs = move new_funcs
+    remap_func_indices(mut m, func_map)
+    true
+}
+
+priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
+    let n_funcs = m.funcs.len()
+    if n_funcs <= 2 { return false }
+    let num_imp = m.num_imported_funcs()
+    let is_cold = wire_detect_cold_funcs(m)
+
+    // Static loop-depth-weighted call graph:
+    // Record best predecessor (max weighted edge src -> dst) & total incoming weight per dst!
+    let sizes: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let best_pred: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let best_pred_w: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    for di in 0..n_funcs {
+        let sz = m.funcs[di].code.len() * 2 + 8
+        sizes.push(if sz < 8 { 8 } else { sz })
+        let base_s: u64 = if m.is_func_exported(num_imp + di.to_u32()) { 16 } else { 1 }
+        samples.push(if is_cold[di] { 0 } else { base_s })
+        best_pred.push(NO_INDEX)
+        best_pred_w.push(0)
+    }
+
+    // Per-caller weighted edge aggregation (small temporary map per caller)
+    let loop_stk: Vec<bool> = []
+    let cal_dsts: Vec<u32> = []
+    let cal_wts: Vec<u64> = []
+    for src in 0..n_funcs {
+        if is_cold[src] { continue }
+        let code = m.funcs[src].code
+        loop_stk.clear()
+        cal_dsts.clear()
+        cal_wts.clear()
+        let ld: u32 = 0
+        for pc in 0..code.len() {
+            match code[pc] {
+                Instr.Block { .. } => loop_stk.push(false)
+                Instr.If { .. } => loop_stk.push(false)
+                Instr.Loop { .. } => { loop_stk.push(true); ld += 1 }
+                Instr.End => {
+                    if !loop_stk.is_empty() {
+                        let wl = loop_stk.pop() catch { NotFound {} => false }
+                        if wl && ld > 0 { ld -= 1 }
+                    }
+                }
+                Instr.Call { func_idx } => {
+                    if func_idx >= num_imp {
+                        let dst = (func_idx - num_imp).to_u64()
+                        if dst < n_funcs && dst != src && !is_cold[dst] {
+                            let sh: u32 = if ld > 4 { 4 } else { ld }
+                            let w = 1u64 << sh.to_u64()
+                            samples[dst] = samples[dst] + w
+                            let found = for ei in 0..cal_dsts.len() {
+                                if cal_dsts[ei] == dst.to_u32() {
+                                    cal_wts[ei] = cal_wts[ei] + w
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !found && cal_dsts.len() < 64 {
+                                cal_dsts.push(dst.to_u32())
+                                cal_wts.push(w)
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        for ei in 0..cal_dsts.len() {
+            let dst = cal_dsts[ei].to_u64()
+            let w = cal_wts[ei]
+            if w > best_pred_w[dst] {
+                best_pred_w[dst] = w
+                best_pred[dst] = src.to_u32()
+            }
+        }
+    }
+
+    // Collect active (non-cold) functions and sort descending by density = (samples * 4096) / size
+    let active_ids: Vec<u32> = []
+    let active_dens: Vec<u64> = []
+    let cold_ids: Vec<u32> = []
+    for di in 0..n_funcs {
+        if is_cold[di] {
+            cold_ids.push(di.to_u32())
+        } else {
+            active_ids.push(di.to_u32())
+            active_dens.push((samples[di] * 4096u64) / sizes[di])
+        }
+    }
+
+    let sorted_ord = sort_indices_desc_u64(active_dens)
+
+    // Initialize 1 cluster per active function
+    let c_owner: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let c_samples: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let c_size: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let c_alive: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+    let c_members: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_funcs)
+    for di in 0..n_funcs {
+        c_owner.push(di.to_u32())
+        c_samples.push(samples[di])
+        c_size.push(sizes[di])
+        c_alive.push(!is_cold[di])
+        let v: Vec<u32> = if is_cold[di] { [] } else { [di.to_u32()] }
+        c_members.push(move v)
+    }
+
+    // BOLT HFSort/C3 merge loop: MinArcProbability = 0.1, CallerDegradeFactor = 8, MaxClusterSize = 32768
+    for oi in 0..sorted_ord.len() {
+        let fid = active_ids[sorted_ord[oi].to_u64()].to_u64()
+        let pred = best_pred[fid]
+        if pred == NO_INDEX { continue }
+        let w = best_pred_w[fid]
+        if w * 10u64 < samples[fid] { continue }
+
+        let cid = c_owner[fid].to_u64()
+        let pid = c_owner[pred.to_u64()].to_u64()
+        if cid == pid || !c_alive[cid] || !c_alive[pid] { continue }
+
+        let new_sz = c_size[pid] + c_size[cid]
+        if new_sz > 32768u64 { continue }
+        let new_samp = c_samples[pid] + c_samples[cid]
+        // Check CallerDegradeFactor = 8: (pred_s / pred_sz) <= 8 * (new_s / new_sz)
+        if c_samples[pid] * new_sz > new_samp * c_size[pid] * 8u64 {
+            continue
+        }
+
+        // Merge cluster `cid` onto the end of `pid`!
+        let mems = c_members[cid].clone()
+        for mi in 0..mems.len() {
+            let mf = mems[mi]
+            c_owner[mf.to_u64()] = pid.to_u32()
+            c_members[pid].push(mf)
+        }
+        c_size[pid] = new_sz
+        c_samples[pid] = new_samp
+        c_alive[cid] = false
+    }
+
+    // Sort surviving clusters descending by cluster density, then append cold tail!
+    let live_cids: Vec<u32> = []
+    let live_dens: Vec<u64> = []
+    for di in 0..n_funcs {
+        if c_alive[di] {
+            live_cids.push(di.to_u32())
+            live_dens.push((c_samples[di] * 4096u64) / c_size[di])
+        }
+    }
+    let c_ord = sort_indices_desc_u64(live_dens)
+
+    let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    for ci in 0..c_ord.len() {
+        let cid = live_cids[c_ord[ci].to_u64()].to_u64()
+        for mi in 0..c_members[cid].len() {
+            perm.push(c_members[cid][mi])
+        }
+    }
+    for ci in 0..cold_ids.len() {
+        perm.push(cold_ids[ci])
+    }
+
+    apply_def_func_permutation(mut m, perm)
+}
+
 pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
+    // Speed levels (-O2 / -O3): Meta BOLT HFSort/C3 call-chain layout + cold-tail placement!
+    if (opts.level == OptLevel.O2 || opts.level == OptLevel.O3) && !opts.optimize_for_wire {
+        return run_hfsort_c3_layout(mut m)
+    }
+
     let run_wire = opts.optimize_for_wire || opts.level == OptLevel.Os || opts.level == OptLevel.Oz
     if !run_wire {
         return false
@@ -214,7 +444,6 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     let n_funcs = m.funcs.len()
     let num_imp = m.num_imported_funcs()
     // ALWAYS protect the 0..127 1-byte LEB128 hot prefix when total functions > 128!
-    // (When total <= 128 under --optimize-for-wire, all indices are already 1 byte.)
     let cluster_start: u64 = if num_imp.to_u64() + n_funcs > 128 && num_imp < 128 {
         (128u32 - num_imp).to_u64()
     } else if opts.optimize_for_wire {
@@ -227,88 +456,66 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
         return false
     }
     let m_len = n_funcs - cluster_start
+    let is_cold = wire_detect_cold_funcs(m)
 
-    // Compute 64-bit SimHash + call-graph signature for each function in [cluster_start..n_funcs)
-    let sigs: Vec<WireSig> = Vec.with_capacity<WireSig>(m_len)
+    // Partition [cluster_start..n_funcs) into warm functions (SimHash clustered) + cold tail (grouped together!)
+    let warm_rel: Vec<u64> = []
+    let cold_rel: Vec<u64> = []
     for i in 0..m_len {
-        sigs.push(compute_wire_sig(m.funcs[cluster_start + i], num_imp, n_funcs))
+        if is_cold[cluster_start + i] { cold_rel.push(i) } else { warm_rel.push(i) }
     }
 
-    // Locality-preserving SimHash greedy chain over [0..m_len):
-    // Pull a non-adjacent function forward ONLY when it has strong structural similarity
-    // (Hamming distance <= 14 out of 64 bits or direct call-graph link); otherwise follow
-    // the next unvisited function in original LLVM order to preserve module locality!
-    let visited: Vec<bool> = Vec.with_capacity<bool>(m_len)
-    for _ in 0..m_len { visited.push(false) }
+    let w_len = warm_rel.len()
     let chain: Vec<u32> = Vec.with_capacity<u32>(m_len)
-
-    let cur: u64 = 0
-    visited[0] = true
-    chain.push(0)
-    let next_unvisited: u64 = 1
-    // Boundary-only near-clone SimHash clustering:
-    // NEVER break apart two adjacent functions that are already similar in LLVM order (nat_dist < 16)!
-    // Promoted the verified -1,043 B Brotli-11 `<= 6` bit boundary clustering into default -Os/-Oz!
-    let sim_thresh: u32 = if opts.optimize_for_wire { 8 } else { 6 }
-    let boundary_min: u32 = if opts.optimize_for_wire { 18 } else { 16 }
-
-    for _ in 1..m_len {
-        while next_unvisited < m_len && visited[next_unvisited] {
-            next_unvisited += 1
+    if w_len > 0 {
+        let sigs: Vec<WireSig> = Vec.with_capacity<WireSig>(w_len)
+        for i in 0..w_len {
+            sigs.push(compute_wire_sig(m.funcs[cluster_start + warm_rel[i]], num_imp, n_funcs))
         }
-        if next_unvisited >= m_len { break }
+        let visited: Vec<bool> = Vec.with_capacity<bool>(w_len)
+        for _ in 0..w_len { visited.push(false) }
 
-        let cur_sig = sigs[cur]
-        let cur_def = (cluster_start + cur).to_u32()
-        let nat_dist = wire_distance(cur_sig, sigs[next_unvisited], cur_def, (cluster_start + next_unvisited).to_u32())
-        let best_i = next_unvisited
-        let best_dist = nat_dist
+        let cur: u64 = 0
+        visited[0] = true
+        chain.push(warm_rel[0].to_u32())
+        let next_unvisited: u64 = 1
+        let sim_thresh: u32 = if opts.optimize_for_wire { 8 } else { 6 }
+        let boundary_min: u32 = if opts.optimize_for_wire { 18 } else { 16 }
 
-        if nat_dist >= boundary_min {
-            for cand in next_unvisited..m_len {
-                if visited[cand] { continue }
-                let d = wire_distance(cur_sig, sigs[cand], cur_def, (cluster_start + cand).to_u32())
-                if d <= sim_thresh && d < best_dist {
-                    best_dist = d
-                    best_i = cand
-                    if d == 0 { break }
+        for _ in 1..w_len {
+            while next_unvisited < w_len && visited[next_unvisited] {
+                next_unvisited += 1
+            }
+            if next_unvisited >= w_len { break }
+
+            let cur_sig = sigs[cur]
+            let cur_def = (cluster_start + warm_rel[cur]).to_u32()
+            let nat_dist = wire_distance(cur_sig, sigs[next_unvisited], cur_def, (cluster_start + warm_rel[next_unvisited]).to_u32())
+            let best_i = next_unvisited
+            let best_dist = nat_dist
+
+            if nat_dist >= boundary_min {
+                for cand in next_unvisited..w_len {
+                    if visited[cand] { continue }
+                    let d = wire_distance(cur_sig, sigs[cand], cur_def, (cluster_start + warm_rel[cand]).to_u32())
+                    if d <= sim_thresh && d < best_dist {
+                        best_dist = d
+                        best_i = cand
+                        if d == 0 { break }
+                    }
                 }
             }
+            visited[best_i] = true
+            chain.push(warm_rel[best_i].to_u32())
+            cur = best_i
         }
-        visited[best_i] = true
-        chain.push(best_i.to_u32())
-        cur = best_i
+    }
+    for ci in 0..cold_rel.len() {
+        chain.push(cold_rel[ci].to_u32())
     }
 
-    // Check if order actually changed
-    let is_ident = for i in 0..m_len {
-        if chain[i] != i.to_u32() { break false }
-    } else {
-        true
-    }
-    if is_ident {
-        return false
-    }
-
-    // Build full func remap table preserving [0..num_imp) and [num_imp..num_imp+cluster_start)
-    let total_f = num_imp.to_u64() + n_funcs
-    let func_map: Vec<u32> = Vec.with_capacity<u32>(total_f)
-    for i in 0..num_imp { func_map.push(i) }
-    for i in 0..cluster_start { func_map.push(num_imp + i.to_u32()) }
-    for _ in 0..m_len { func_map.push(0) }
-
-    let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs)
-    for i in 0..cluster_start {
-        new_funcs.push(clone_func_body(m.funcs[i]))
-    }
-    for new_pos in 0..m_len {
-        let old_rel = chain[new_pos].to_u64()
-        let old_def = cluster_start + old_rel
-        func_map[num_imp.to_u64() + old_def] = num_imp + (cluster_start + new_pos).to_u32()
-        new_funcs.push(clone_func_body(m.funcs[old_def]))
-    }
-
-    m.funcs = move new_funcs
-    remap_func_indices(mut m, func_map)
-    true
+    let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    for i in 0..cluster_start { perm.push(i.to_u32()) }
+    for i in 0..m_len { perm.push((cluster_start + chain[i].to_u64()).to_u32()) }
+    apply_def_func_permutation(mut m, perm)
 }
