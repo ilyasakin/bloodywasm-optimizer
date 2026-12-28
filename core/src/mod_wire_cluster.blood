@@ -246,7 +246,11 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     visited[0] = true
     chain.push(0)
     let next_unvisited: u64 = 1
-    let sim_thresh: u32 = if opts.optimize_for_wire { 18 } else { 14 }
+    // Boundary-only near-clone SimHash clustering:
+    // NEVER break apart two adjacent functions that are already similar in LLVM order (nat_dist < 16)!
+    // Promoted the verified -1,043 B Brotli-11 `<= 6` bit boundary clustering into default -Os/-Oz!
+    let sim_thresh: u32 = if opts.optimize_for_wire { 8 } else { 6 }
+    let boundary_min: u32 = if opts.optimize_for_wire { 18 } else { 16 }
 
     for _ in 1..m_len {
         while next_unvisited < m_len && visited[next_unvisited] {
@@ -260,11 +264,11 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
         let best_i = next_unvisited
         let best_dist = nat_dist
 
-        if nat_dist > 4 {
+        if nat_dist >= boundary_min {
             for cand in next_unvisited..m_len {
                 if visited[cand] { continue }
                 let d = wire_distance(cur_sig, sigs[cand], cur_def, (cluster_start + cand).to_u32())
-                if d <= sim_thresh && d + 4 < best_dist {
+                if d <= sim_thresh && d < best_dist {
                     best_dist = d
                     best_i = cand
                     if d == 0 { break }

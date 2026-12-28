@@ -20,10 +20,16 @@ namespace bloodywasm_opt
 //     effects, and trap behavior even in unreachable/polymorphic regions!
 // ============================================================================
 
-priv const OUTLINE_MIN_LEN: u64 = 12
-priv const OUTLINE_MAX_LEN: u64 = 40
+// Arity-tiered entropy-aware outlining thresholds:
+//   - 0/1-param outlines emit only 2..4 B per site (`[local.get]; call $h`) -> near-0
+//     Brotli-11 entropy overhead -> allow down to 8 ops & >= 18 B savings (up to 160 helpers)!
+//   - 2..4-param outlines emit 6..10 B per site -> require >= 14 ops & >= 52 B savings
+//     so they NEVER fragment Brotli-11 LZ77 windows!
+priv const OUTLINE_MIN_LEN_LOW_ARITY: u64 = 8
+priv const OUTLINE_MIN_LEN_HIGH_ARITY: u64 = 14
+priv const OUTLINE_MAX_LEN: u64 = 48
 priv const OUTLINE_MAX_PARAMS: u64 = 4
-priv const OUTLINE_MAX_CANDS: u64 = 100000
+priv const OUTLINE_MAX_CANDS: u64 = 140000
 
 @derive(Copy)
 priv struct OutlineCand {
@@ -657,11 +663,11 @@ priv fn run_outline_round(mut m: Module) -> bool {
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        if clen < OUTLINE_MIN_LEN + 1 { continue }
+        if clen < OUTLINE_MIN_LEN_LOW_ARITY + 1 { continue }
         let body_len = clen - 1
 
         let s: u64 = 0
-        while s + OUTLINE_MIN_LEN <= body_len && cands.len() < OUTLINE_MAX_CANDS {
+        while s + OUTLINE_MIN_LEN_LOW_ARITY <= body_len && cands.len() < OUTLINE_MAX_CANDS {
             if !is_outline_start_op(code[s]) {
                 s += 1
                 continue
@@ -685,24 +691,26 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 end_pc += 1
 
                 let wlen = end_pc - s
-                if wlen >= OUTLINE_MIN_LEN && (stk.len() == 0 || stk.len() == 1) {
+                let np = lmap_vt.len()
+                let min_len = if np <= 1 { OUTLINE_MIN_LEN_LOW_ARITY } else { OUTLINE_MIN_LEN_HIGH_ARITY }
+                if wlen >= min_len && (stk.len() == 0 || stk.len() == 1) {
                     // Mix exact param count, param ValTypes, and return ValType into final hash
                     let fh = fnv_mix_u64(h, wlen)
-                    fh = fnv_mix_u64(fh, lmap_vt.len())
-                    for pi in 0..lmap_vt.len() {
+                    fh = fnv_mix_u64(fh, np)
+                    for pi in 0..np {
                         fh = fnv_mix_u64(fh, val_type_byte(lmap_vt[pi]).to_u64())
                     }
                     let has_ret = stk.len() == 1
                     let ret_vt = if has_ret { stk[0] } else { ValType.I32 }
                     fh = fnv_mix_u64(fh, if has_ret { 100u64 + val_type_byte(ret_vt).to_u64() } else { 0u64 })
                     // Minimum raw_bytes to ever be profitable: n_params*2 + 3 + 4 = n_params*2 + 7
-                    if raw_b.to_u64() > lmap_vt.len() * 2 + 6 {
+                    if raw_b.to_u64() > np * 2 + 6 {
                         cands.push(OutlineCand {
                             hash: fh
                             func_di: fi.to_u32()
                             start: s.to_u32()
                             end: end_pc.to_u32()
-                            n_params: lmap_vt.len().to_u8()
+                            n_params: np.to_u8()
                             has_ret
                             ret_vt
                             raw_bytes: raw_b
@@ -776,11 +784,18 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 }
 
                 let k = non_ov.len()
-                if k < 2 { continue }
+                // Brotli-optimal frequency gate: require >= 4 occurrences so we NEVER spawn
+                // noisy 2-3x helpers whose Function-section + call-index entropy hurts Brotli-11!
+                if k < 4 { continue }
                 let raw_b = rep.raw_bytes.to_u64()
                 let site_b = rep.n_params.to_u64() * 2 + call_sz
                 let helper_b = raw_b + 7
-                if k * raw_b > k * site_b + helper_b + 44 {
+                let min_sav: u64 = if rep.n_params <= 1 {
+                    if k >= 5 { 36 } else { 48 }
+                } else {
+                    116
+                }
+                if k * raw_b > k * site_b + helper_b + min_sav {
                     let net = k * raw_b - (k * site_b + helper_b)
                     groups.push(OutlineGroup {
                         net_savings: net
@@ -816,7 +831,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
     for _ in 0..n_funcs { per_func_sites.push([]) }
 
     let extracted: u32 = 0
-    let max_helpers: u32 = 48
+    let max_helpers: u32 = 72
 
     for gi_pos in 0..g_order.len() {
         if extracted >= max_helpers { break }
@@ -839,14 +854,22 @@ priv fn run_outline_round(mut m: Module) -> bool {
             }
         }
         let k = avail.len()
-        if k < 2 { continue }
+        if k < 4 { continue }
 
         let helper_idx = num_imp + m.funcs.len().to_u32()
         let actual_call_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
         let raw_b = rep.raw_bytes.to_u64()
         let site_b = rep.n_params.to_u64() * 2 + actual_call_sz
         let helper_b = raw_b + 7
-        if k * raw_b <= k * site_b + helper_b + 40 {
+        let min_sav2: u64 = if extracted >= 48 {
+            // Beyond top 48 helpers, only allow very high-ROI outlines (zero Brotli penalty!)
+            if rep.n_params <= 1 { 80 } else { 160 }
+        } else if rep.n_params <= 1 {
+            if k >= 5 { 34 } else { 44 }
+        } else {
+            110
+        }
+        if k * raw_b <= k * site_b + helper_b + min_sav2 {
             continue
         }
 

@@ -938,3 +938,322 @@ test "fn_tailcall return_call lowering and flag gating" {
     assert m.funcs[0].code.len() == 5
     assert m.funcs[0].code[3] == (Instr.ReturnCall { func_idx: 0 })
 }
+
+test "fn_peephole bitfield masks rotate idiom and load sinking" {
+    // 1. Hardware rotate idiom: `(x << 7) | (x >>_u 25)` -> `i32.rotl(x, 7)`
+    let m_rot = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 7 }
+        Instr.I32Shl
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 25 }
+        Instr.I32ShrU
+        Instr.I32Or
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_rot, OptLevel.O3)
+    assert m_rot.funcs[0].code.len() == 4
+    assert m_rot.funcs[0].code[1] == (Instr.I32Const { v: 7 })
+    assert m_rot.funcs[0].code[2] == Instr.I32Rotl
+
+    // 2. Redundant mask after load8_u + shift-mask + store8 mask
+    let m_mask = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load8U { align: 0, offset: 0 }
+        Instr.I32Const { v: 255 }
+        Instr.I32And
+        Instr.I32Const { v: 255 }
+        Instr.I32And
+        Instr.I32Store8 { align: 0, offset: 0 }
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_mask, OptLevel.O3)
+    assert m_mask.funcs[0].code.len() == 5
+
+    // 3. Load sinking across pure store address: `local.get 0; i32.load; local.set 2; local.get 1; local.get 2; i32.store`
+    let m_lsink = make_test_module([ValType.I32, ValType.I32], [], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load { align: 2, offset: 0 }
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_lsink)
+    assert pass_coalesce_and_reorder_locals(mut m_lsink)
+    assert m_lsink.funcs[0].locals.len() == 0
+
+    // 4. Load-past-load sinking: `load1; local.set 2; load2; local.get 2; i32.add` -> `load2; load1; i32.add`!
+    let m_l2 = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load { align: 2, offset: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load { align: 2, offset: 4 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_l2)
+    assert pass_coalesce_and_reorder_locals(mut m_l2)
+    assert m_l2.funcs[0].locals.len() == 0
+
+    // 5. Cross-If/Else definite-init coalescing (`must_init` bitmask):
+    //    local 1 used early [1..2], local 2 written in BOTH then & else arms and read after `end` ->
+    //    NEVER reads uninitialized, so local 1 & local 2 coalesce into 1 local!
+    let m_mi = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 10 }
+        Instr.LocalSet { idx: 2 }
+        Instr.Else
+        Instr.I32Const { v: 20 }
+        Instr.LocalSet { idx: 2 }
+        Instr.End
+        Instr.LocalGet { idx: 2 }
+        Instr.End
+    ])
+    assert pass_coalesce_and_reorder_locals(mut m_mi)
+    assert m_mi.funcs[0].locals.len() == 1
+
+    // 6. Soundness guard for `must_init`: local 2 written ONLY in `then` arm (no `else`) ->
+    //    may read uninitialized 0 after `end`, so MUST NOT coalesce with local 1!
+    let m_mi_bad = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 10 }
+        Instr.LocalSet { idx: 2 }
+        Instr.End
+        Instr.LocalGet { idx: 2 }
+        Instr.End
+    ])
+    let _ = pass_coalesce_and_reorder_locals(mut m_mi_bad)
+    assert m_mi_bad.funcs[0].locals.len() == 2
+
+    // 7. Loop at pc == 0 with uninit-read local 1 carried across back-edge MUST NOT coalesce with local 2!
+    let m_loop0 = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 1 }
+        Instr.I32Const { v: 9 }
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 2 }
+        Instr.Drop
+        Instr.LocalGet { idx: 0 }
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    let _ = pass_coalesce_and_reorder_locals(mut m_loop0)
+    assert m_loop0.funcs[0].locals.len() == 2
+
+    // 8. Step 2b copy-chain soundness: `local 2 = param 0; local 1 = local 2; return local 1`
+    //    (where `u=1 < su=2`) MUST NOT delete `local.set 2` while rewriting `local.get 1` to `local.get 2`!
+    let m_chain = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalSet { idx: 2 }
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 2 }
+        Instr.LocalSet { idx: 1 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    let _ = pass_simplify_locals(mut m_chain)
+    // After 2 sub-passes of simplify_locals, local 1 & 2 both simplify cleanly to `local.get 0` (never reading uninit local 2)!
+    let reads_uninit_2 = false
+    let writes_2 = false
+    for op in m_chain.funcs[0].code {
+        if op == (Instr.LocalSet { idx: 2 }) || op == (Instr.LocalTee { idx: 2 }) { writes_2 = true }
+        if op == (Instr.LocalGet { idx: 2 }) && !writes_2 { reads_uninit_2 = true }
+    }
+    assert !reads_uninit_2
+
+    // 9. Full-function `may_written` zero-init elimination inside `If`/`Else` (NOT inside loop!):
+    let m_z = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.Else
+        Instr.I32Const { v: 7 }
+        Instr.LocalSet { idx: 1 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_z)
+    // The `i32.const 0; local.set 1` in `then` arm MUST be deleted while `7; local.set 1` stays!
+    let has_zero_const = false
+    for op in m_z.funcs[0].code {
+        if op == (Instr.I32Const { v: 0 }) { has_zero_const = true }
+    }
+    assert !has_zero_const
+
+    // 10. Soundness guard for `may_written` inside a `Loop`: local 1 IS written non-zero in the loop,
+    //     so `i32.const 0; local.set 1` inside the loop MUST NOT be deleted!
+    let m_z_lp = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.I32Const { v: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 9 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.BrIf { depth: 1 }
+        Instr.End
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    let _ = pass_simplify_locals(mut m_z_lp)
+    let kept_zero = false
+    for op in m_z_lp.funcs[0].code {
+        if op == (Instr.I32Const { v: 0 }) { kept_zero = true }
+    }
+    assert kept_zero
+
+    // 11. Backward local liveness DSE: `local.set 1` right before `return` (even though local 1 IS read elsewhere!) -> `drop`!
+    let m_dse = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 42 }
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.Return
+        Instr.End
+        Instr.I32Const { v: 99 }
+        Instr.LocalSet { idx: 1 }
+        Instr.I32Const { v: 5 }
+        Instr.Return
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_dse)
+    assert pass_vacuum_dce(mut m_dse)
+    // Dead `99; local.set 1` before `5; return` MUST be completely eliminated!
+    let has_99 = false
+    for op in m_dse.funcs[0].code {
+        if op == (Instr.I32Const { v: 99 }) { has_99 = true }
+    }
+    assert !has_99
+
+    // 12. Dead-`else` unwrapping: `if { return 1 } else { return 2 } end` -> `if { return 1 } end; return 2` (0 `else`!)
+    let m_de = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.I32Const { v: 1 }
+        Instr.Return
+        Instr.Else
+        Instr.I32Const { v: 2 }
+        Instr.Return
+        Instr.End
+        Instr.Unreachable
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_de, OptLevel.O3)
+    let has_else = false
+    for op in m_de.funcs[0].code {
+        if op == Instr.Else { has_else = true }
+    }
+    assert !has_else
+
+    // 13. Dead-after-get Pattern 3 sinking on REUSED local (write_cnt == 2, read_cnt == 2)!
+    let m_reuse = make_test_module([ValType.I32, ValType.I32], [], [ValType.I32], [
+        // First use of local 2
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Store { align: 2, offset: 0 }
+        // Second use of SAME local 2 (overwrites local 2 -> dead after first get AND dead after second get!)
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 2 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 2 }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Store { align: 2, offset: 4 }
+        Instr.End
+    ])
+    assert pass_simplify_locals(mut m_reuse)
+    assert pass_coalesce_and_reorder_locals(mut m_reuse)
+    assert m_reuse.funcs[0].locals.len() == 0
+
+    // 14. Same-target dead-`else` unwrapping: `block { if (c) { br_if 0; nop } else { unreachable } end; end }`
+    //     MUST unwrap even when `then` branches to `If` because enclosing void `block` ends at `ep + 1`!
+    let m_st = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.BrIf { depth: 0 }
+        Instr.Nop
+        Instr.Else
+        Instr.Unreachable
+        Instr.End
+        Instr.End
+        Instr.End
+    ])
+    assert pass_simplify_control_flow(mut m_st, OptLevel.Oz)
+    let st_has_else = false
+    for op in m_st.funcs[0].code {
+        if op == Instr.Else { st_has_else = true }
+    }
+    assert !st_has_else
+
+    // 15. Canonical signed/unsigned comparison peepholes:
+    //     `i64.const 1; i64.ge_s` -> `i64.const 0; i64.gt_s` and `i32.const 1; i32.ge_u; if` -> `if`!
+    let m_cmp = make_test_module([ValType.I64, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 1 }
+        Instr.I32GeU
+        Instr.If { bt: BlockType.Empty }
+        Instr.Nop
+        Instr.End
+        Instr.LocalGet { idx: 0 }
+        Instr.I64Const { v: 1 }
+        Instr.I64GeS
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_cmp, OptLevel.Oz)
+    let has_gt_s = false
+    let has_ge_u = false
+    for op in m_cmp.funcs[0].code {
+        if op == Instr.I64GtS { has_gt_s = true }
+        if op == Instr.I32GeU { has_ge_u = true }
+    }
+    assert has_gt_s
+    assert !has_ge_u
+
+    // 16. Pure const-on-RHS canonicalization:
+    //     (a) `i32.const 0; local.get 0; i32.eq` -> `local.get 0; i32.eqz`!
+    //     (b) `i32.const 5; local.get 1; i32.lt_s` -> `local.get 1; i32.const 5; i32.gt_s`!
+    let m_canon = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.I32Const { v: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Eq
+        Instr.I32Const { v: 5 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32LtS
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_precompute_and_peephole(mut m_canon, OptLevel.Oz)
+    assert m_canon.funcs[0].code[0] == (Instr.LocalGet { idx: 0 })
+    assert m_canon.funcs[0].code[1] == Instr.I32Eqz
+    assert m_canon.funcs[0].code[2] == (Instr.LocalGet { idx: 1 })
+    assert m_canon.funcs[0].code[3] == (Instr.I32Const { v: 5 })
+    assert m_canon.funcs[0].code[4] == Instr.I32GtS
+}

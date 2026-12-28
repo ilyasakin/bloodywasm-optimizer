@@ -467,20 +467,24 @@ priv fn make_outline_test_body(a: u32, b: u32, tail: i32) -> Vec<Instr> {
 test "mod weapon4 cross-function outlining extracts repeated local-parameterized sequence" {
     let m = empty_test_module()
     m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] })
-    // 4 functions containing the exact same 17-op pattern using different local indices!
+    // 6 functions containing the exact same 17-op pattern using different local indices!
     m.funcs.push(make_func(0, [], make_outline_test_body(0, 1, 1)))
     m.funcs.push(make_func(0, [], make_outline_test_body(1, 0, 2)))
     m.funcs.push(make_func(0, [], make_outline_test_body(0, 1, 3)))
     m.funcs.push(make_func(0, [], make_outline_test_body(1, 0, 4)))
+    m.funcs.push(make_func(0, [], make_outline_test_body(0, 1, 5)))
+    m.funcs.push(make_func(0, [], make_outline_test_body(1, 0, 6)))
     m.exports.push(ExportEntry { name: "f0", kind: ExportKind.Func, index: 0 })
     m.exports.push(ExportEntry { name: "f1", kind: ExportKind.Func, index: 1 })
     m.exports.push(ExportEntry { name: "f2", kind: ExportKind.Func, index: 2 })
     m.exports.push(ExportEntry { name: "f3", kind: ExportKind.Func, index: 3 })
+    m.exports.push(ExportEntry { name: "f4", kind: ExportKind.Func, index: 4 })
+    m.exports.push(ExportEntry { name: "f5", kind: ExportKind.Func, index: 5 })
 
     let before = measure_module_bytes(m)
     let ch = pass_cross_func_outlining(mut m, OptLevel.Oz)
     assert ch
-    assert m.funcs.len() == 5
+    assert m.funcs.len() == 7
     let after = measure_module_bytes(m)
     assert after < before
 }
@@ -503,4 +507,71 @@ test "mod weapon5 wire clustering groups similar functions under optimize_for_wi
     // A1 and A2 should now be adjacent (indices 0 and 1)!
     assert m.funcs[0].code[2] == Instr.I32Add
     assert m.funcs[1].code[2] == Instr.I32Add
+}
+
+test "mod inlining O3 treats cold panic trap calls as effective-leaf and never inlines trap handler" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [], results: [] })                       // 1
+    // func 0: cold panic trap handler (ends in Unreachable, no Return)
+    m.funcs.push(make_func(1, [], [Instr.Unreachable, Instr.End]))
+    // func 1: 18-op multi-caller Blood helper containing a cold trap branch (`call 0; unreachable`)
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 0 }, Instr.I32LtS,
+        Instr.If { bt: BlockType.Empty },
+        Instr.Call { func_idx: 0 }, Instr.Unreachable,
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+        Instr.I32Const { v: 2 }, Instr.I32Mul,
+        Instr.I32Const { v: 3 }, Instr.I32Add,
+        Instr.I32Const { v: 4 }, Instr.I32Xor,
+        Instr.I32Const { v: 5 }, Instr.I32Add,
+        Instr.End
+    ]))
+    // func 2 & func 3: two callers of func 1 (making func 1 multi-caller!)
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 1 }, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    m.exports.push(ExportEntry { name: "c1", kind: ExportKind.Func, index: 2 })
+    m.exports.push(ExportEntry { name: "c2", kind: ExportKind.Func, index: 3 })
+
+    let ch = pass_inlining(mut m, OptLevel.O3)
+    assert ch
+    // func 1 must be inlined into BOTH callers and removed by DCE, while trap handler (func 0) stays out-of-line!
+    assert m.funcs.len() == 3
+}
+
+test "mod inlining O3 reuses ScratchPool locals across sequential sites with sound zero-init" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // func 0: multi-caller helper with 1 non-def-init local (reads local 1 before setting it)
+    m.funcs.push(make_func(0, [ValType.I32], [
+        Instr.LocalGet { idx: 1 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Add,
+        Instr.LocalTee { idx: 1 },
+        Instr.End
+    ]))
+    // func 1: caller invoking func 0 three times sequentially
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 },
+        Instr.Call { func_idx: 0 },
+        Instr.Call { func_idx: 0 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_inlining(mut m, OptLevel.O3)
+    assert ch
+    assert m.funcs.len() == 1
+    // Reusing ScratchPool across 3 sequential sites allocates at most 2 locals (not 6!)
+    assert m.funcs[0].locals.len() <= 2
+    // Site 1 substitutes param 0 & allocates fresh L1; Site 2 reuses L1 for param 0 & allocates fresh L2;
+    // Site 3 reuses L1 for param 0 & L2 for callee local 1 -> MUST emit 1 zero-init (`I32Const { v: 0 }`)!
+    let zero_inits: u32 = 0
+    for pc in 0..m.funcs[0].code.len() {
+        if m.funcs[0].code[pc] == (Instr.I32Const { v: 0 }) {
+            zero_inits += 1
+        }
+    }
+    assert zero_inits == 1
 }

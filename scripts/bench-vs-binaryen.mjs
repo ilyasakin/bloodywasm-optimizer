@@ -348,15 +348,15 @@ function runIsolatedV8Bench(name, wasmPath) {
       import { BloodkitWasm, runOnce } from 'file:///Users/ilyasakin/development/bloodkit/sdk/js/lib/index.js';
       const wasm = await BloodkitWasm.load(readFileSync(process.env.WASM_PATH));
       const script = "seq 1 2000 | awk '{s+=$1; if($1%7==0) c++} END {print s, c}'";
-      for (let i = 0; i < 10; i++) await runOnce({ script }, { wasm });
+      for (let i = 0; i < 30; i++) await runOnce({ script }, { wasm });
       const times = []; let res;
       for (let r = 0; r < 5; r++) {
         const t0 = performance.now();
-        for (let i = 0; i < 10; i++) res = await runOnce({ script }, { wasm });
+        for (let i = 0; i < 20; i++) res = await runOnce({ script }, { wasm });
         times.push(performance.now() - t0);
       }
       times.sort((a, b) => a - b);
-      console.log(JSON.stringify({ ms: times[2], checksum: \`\${res.exit_code}:\${res.stdout.trim()}\`, unit: '10 shell pipes (med/5)' }));
+      console.log(JSON.stringify({ ms: times[2], checksum: \`\${res.exit_code}:\${res.stdout.trim()}\`, unit: '20 shell pipes (med/5)' }));
     `,
   }[name];
 

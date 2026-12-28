@@ -14,6 +14,40 @@ priv fn pop_u32_l(mut v: Vec<u32>) -> u32 {
     v.pop() catch { NotFound {} => 0 }
 }
 
+priv fn is_readonly_load(op: Instr) -> bool {
+    instr_reads_memory(op) && !instr_writes_memory(op)
+        && !(op is Instr.MemorySize { .. })
+        && !(op is Instr.MemoryCopy { .. })
+        && !(op is Instr.SimdMemLane { .. })
+}
+
+priv fn pop_u64_l(mut v: Vec<u64>) -> u64 {
+    v.pop() catch { NotFound {} => 0 }
+}
+
+priv fn pop_bool_l(mut v: Vec<bool>) -> bool {
+    v.pop() catch { NotFound {} => false }
+}
+
+@overflow(wrap)
+priv fn bit_u64(shift: u64) -> u64 {
+    1u64 << shift
+}
+
+priv fn bit256_get(w0: u64, w1: u64, w2: u64, w3: u64, li: u64) -> bool {
+    if li < 64 {
+        (w0 & bit_u64(li)) != 0
+    } else if li < 128 {
+        (w1 & bit_u64(li - 64)) != 0
+    } else if li < 192 {
+        (w2 & bit_u64(li - 128)) != 0
+    } else if li < 256 {
+        (w3 & bit_u64(li - 192)) != 0
+    } else {
+        true
+    }
+}
+
 priv fn is_zero_const(op: Instr) -> bool {
     match op {
         Instr.I32Const { v } => v == 0
@@ -87,53 +121,304 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
     let changed = false
 
     // ----------------------------------------------------------------------
-    // Step 1: Remove redundant zero-init of non-param locals in entry prefix
+    // Step 1: Full-function 256-bit `may_written` redundant zero-init elimination!
+    // In Wasm, all non-param locals start at 0. Tracks across Block/If/Else/Loop
+    // which non-param locals `0..255` MAY currently be non-zero, deleting EVERY
+    // proven-redundant `0_const; local.set $x` and `0_const; local.tee $x`!
     // ----------------------------------------------------------------------
     {
         let code = func.code
         let n = code.len()
-        let written: Vec<bool> = Vec.with_capacity<bool>(total_locals.to_u64())
-        for _ in 0..total_locals {
-            written.push(false)
+        let np = num_params.to_u64()
+        let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+        // Pre-pass: compute non-zero writes inside each `Loop` in O(N)!
+        let loop_w0: Vec<u64> = Vec.with_capacity<u64>(n)
+        let loop_w1: Vec<u64> = Vec.with_capacity<u64>(n)
+        let loop_w2: Vec<u64> = Vec.with_capacity<u64>(n)
+        let loop_w3: Vec<u64> = Vec.with_capacity<u64>(n)
+        for _ in 0..n {
+            loop_w0.push(0)
+            loop_w1.push(0)
+            loop_w2.push(0)
+            loop_w3.push(0)
         }
+        let open_is_loop1: Vec<bool> = []
+        let open_loop_pcs: Vec<u64> = []
+        for i in 0..n {
+            match code[i] {
+                Instr.Loop { .. } => {
+                    open_is_loop1.push(true)
+                    open_loop_pcs.push(i)
+                }
+                Instr.Block { .. } => { open_is_loop1.push(false) }
+                Instr.If { .. } => { open_is_loop1.push(false) }
+                Instr.End => {
+                    if !open_is_loop1.is_empty() {
+                        if pop_bool_l(mut open_is_loop1) && !open_loop_pcs.is_empty() {
+                            let child_pc = pop_u64_l(mut open_loop_pcs)
+                            if !open_loop_pcs.is_empty() {
+                                let par_pc = open_loop_pcs[open_loop_pcs.len() - 1]
+                                loop_w0[par_pc] = loop_w0[par_pc] | loop_w0[child_pc]
+                                loop_w1[par_pc] = loop_w1[par_pc] | loop_w1[child_pc]
+                                loop_w2[par_pc] = loop_w2[par_pc] | loop_w2[child_pc]
+                                loop_w3[par_pc] = loop_w3[par_pc] | loop_w3[child_pc]
+                            }
+                        }
+                    }
+                }
+                Instr.LocalSet { idx } => {
+                    if !open_loop_pcs.is_empty() && idx >= num_params && idx < total_locals {
+                        let is_z_prev = i > 0 && is_zero_const(code[i - 1])
+                        if !is_z_prev {
+                            let li = idx.to_u64() - np
+                            let cur_lp = open_loop_pcs[open_loop_pcs.len() - 1]
+                            if li < 64 { loop_w0[cur_lp] = loop_w0[cur_lp] | bit_u64(li) }
+                            else if li < 128 { loop_w1[cur_lp] = loop_w1[cur_lp] | bit_u64(li - 64) }
+                            else if li < 192 { loop_w2[cur_lp] = loop_w2[cur_lp] | bit_u64(li - 128) }
+                            else if li < 256 { loop_w3[cur_lp] = loop_w3[cur_lp] | bit_u64(li - 192) }
+                        }
+                    }
+                }
+                Instr.LocalTee { idx } => {
+                    if !open_loop_pcs.is_empty() && idx >= num_params && idx < total_locals {
+                        let is_z_prev = i > 0 && is_zero_const(code[i - 1])
+                        if !is_z_prev {
+                            let li = idx.to_u64() - np
+                            let cur_lp = open_loop_pcs[open_loop_pcs.len() - 1]
+                            if li < 64 { loop_w0[cur_lp] = loop_w0[cur_lp] | bit_u64(li) }
+                            else if li < 128 { loop_w1[cur_lp] = loop_w1[cur_lp] | bit_u64(li - 64) }
+                            else if li < 192 { loop_w2[cur_lp] = loop_w2[cur_lp] | bit_u64(li - 128) }
+                            else if li < 256 { loop_w3[cur_lp] = loop_w3[cur_lp] | bit_u64(li - 192) }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        // Forward `may_written` dataflow pass
+        let mw0: u64 = 0
+        let mw1: u64 = 0
+        let mw2: u64 = 0
+        let mw3: u64 = 0
+        let cur_reach = true
+        let fk_st: Vec<u32> = []
+        let fhe_st: Vec<bool> = []
+        let fer_st: Vec<bool> = []
+        let fe0_st: Vec<u64> = []
+        let fe1_st: Vec<u64> = []
+        let fe2_st: Vec<u64> = []
+        let fe3_st: Vec<u64> = []
+        let fx0_st: Vec<u64> = []
+        let fx1_st: Vec<u64> = []
+        let fx2_st: Vec<u64> = []
+        let fx3_st: Vec<u64> = []
+        let fhx_st: Vec<bool> = []
+
         let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
-        let in_entry = true
+        let bb_start: u64 = 0
         let step1_changed = false
 
         for i in 0..n {
             let op = code[i]
-            if in_entry {
-                if is_control_op(op) {
-                    in_entry = false
+            match op {
+                Instr.Block { .. } => {
+                    fk_st.push(0); fhe_st.push(false); fer_st.push(cur_reach)
+                    fe0_st.push(mw0); fe1_st.push(mw1); fe2_st.push(mw2); fe3_st.push(mw3)
+                    fx0_st.push(0); fx1_st.push(0); fx2_st.push(0); fx3_st.push(0); fhx_st.push(false)
                     out.push(op)
-                    continue
+                    bb_start = out.len()
                 }
-                if op is Instr.LocalSet { idx } {
-                    if idx >= num_params && idx < total_locals && !written[idx.to_u64()]
-                        && !out.is_empty() && is_zero_const(out[out.len() - 1])
-                    {
-                        let _ = pop_l(mut out)
-                        step1_changed = true
-                        continue
+                Instr.Loop { .. } => {
+                    if cur_reach {
+                        mw0 = mw0 | loop_w0[i]
+                        mw1 = mw1 | loop_w1[i]
+                        mw2 = mw2 | loop_w2[i]
+                        mw3 = mw3 | loop_w3[i]
                     }
-                    if idx < total_locals { written[idx.to_u64()] = true }
+                    fk_st.push(1); fhe_st.push(false); fer_st.push(cur_reach)
+                    fe0_st.push(mw0); fe1_st.push(mw1); fe2_st.push(mw2); fe3_st.push(mw3)
+                    fx0_st.push(0); fx1_st.push(0); fx2_st.push(0); fx3_st.push(0); fhx_st.push(false)
                     out.push(op)
-                    continue
+                    bb_start = out.len()
                 }
-                if op is Instr.LocalTee { idx } {
-                    if idx >= num_params && idx < total_locals && !written[idx.to_u64()]
-                        && !out.is_empty() && is_zero_const(out[out.len() - 1])
-                    {
-                        // Keep the zero const on stack, drop the redundant tee!
-                        step1_changed = true
-                        continue
-                    }
-                    if idx < total_locals { written[idx.to_u64()] = true }
+                Instr.If { .. } => {
+                    fk_st.push(2); fhe_st.push(false); fer_st.push(cur_reach)
+                    fe0_st.push(mw0); fe1_st.push(mw1); fe2_st.push(mw2); fe3_st.push(mw3)
+                    fx0_st.push(0); fx1_st.push(0); fx2_st.push(0); fx3_st.push(0); fhx_st.push(false)
                     out.push(op)
-                    continue
+                    bb_start = out.len()
+                }
+                Instr.Else => {
+                    if !fk_st.is_empty() {
+                        let ti = fk_st.len() - 1
+                        if cur_reach {
+                            fx0_st[ti] = fx0_st[ti] | mw0
+                            fx1_st[ti] = fx1_st[ti] | mw1
+                            fx2_st[ti] = fx2_st[ti] | mw2
+                            fx3_st[ti] = fx3_st[ti] | mw3
+                            fhx_st[ti] = true
+                        }
+                        fhe_st[ti] = true
+                        mw0 = fe0_st[ti]; mw1 = fe1_st[ti]; mw2 = fe2_st[ti]; mw3 = fe3_st[ti]
+                        cur_reach = fer_st[ti]
+                    }
+                    out.push(op)
+                    bb_start = out.len()
+                }
+                Instr.End => {
+                    if !fk_st.is_empty() {
+                        let ti = fk_st.len() - 1
+                        if cur_reach {
+                            fx0_st[ti] = fx0_st[ti] | mw0
+                            fx1_st[ti] = fx1_st[ti] | mw1
+                            fx2_st[ti] = fx2_st[ti] | mw2
+                            fx3_st[ti] = fx3_st[ti] | mw3
+                            fhx_st[ti] = true
+                        }
+                        let fk = pop_u32_l(mut fk_st)
+                        let fhe = pop_bool_l(mut fhe_st)
+                        let er = pop_bool_l(mut fer_st)
+                        let e0 = pop_u64_l(mut fe0_st); let e1 = pop_u64_l(mut fe1_st)
+                        let e2 = pop_u64_l(mut fe2_st); let e3 = pop_u64_l(mut fe3_st)
+                        let x0 = pop_u64_l(mut fx0_st); let x1 = pop_u64_l(mut fx1_st)
+                        let x2 = pop_u64_l(mut fx2_st); let x3 = pop_u64_l(mut fx3_st)
+                        let hx = pop_bool_l(mut fhx_st)
+                        if fk == 2 && !fhe && er {
+                            x0 = x0 | e0; x1 = x1 | e1; x2 = x2 | e2; x3 = x3 | e3
+                            hx = true
+                        }
+                        cur_reach = hx
+                        if hx {
+                            mw0 = x0; mw1 = x1; mw2 = x2; mw3 = x3
+                        } else {
+                            mw0 = 0; mw1 = 0; mw2 = 0; mw3 = 0
+                        }
+                    }
+                    out.push(op)
+                    bb_start = out.len()
+                }
+                Instr.Br { depth } => {
+                    if cur_reach {
+                        let k = fk_st.len()
+                        if depth.to_u64() < k {
+                            let t = k - 1 - depth.to_u64()
+                            if fk_st[t] != 1 {
+                                fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
+                                fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
+                                fhx_st[t] = true
+                            }
+                        }
+                    }
+                    cur_reach = false
+                    out.push(op)
+                    bb_start = out.len()
+                }
+                Instr.BrIf { depth } => {
+                    if cur_reach {
+                        let k = fk_st.len()
+                        if depth.to_u64() < k {
+                            let t = k - 1 - depth.to_u64()
+                            if fk_st[t] != 1 {
+                                fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
+                                fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
+                                fhx_st[t] = true
+                            }
+                        }
+                    }
+                    out.push(op)
+                    bb_start = out.len()
+                }
+                Instr.BrTable { table_idx, default_depth } => {
+                    if cur_reach {
+                        let k = fk_st.len()
+                        if default_depth.to_u64() < k {
+                            let t = k - 1 - default_depth.to_u64()
+                            if fk_st[t] != 1 {
+                                fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
+                                fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
+                                fhx_st[t] = true
+                            }
+                        }
+                        let ti = table_idx.to_u64()
+                        if ti < func.br_tables.len() {
+                            let tbl = func.br_tables[ti]
+                            for j in 0..tbl.len() {
+                                let d = tbl[j]
+                                if d.to_u64() < k {
+                                    let t = k - 1 - d.to_u64()
+                                    if fk_st[t] != 1 {
+                                        fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
+                                        fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
+                                        fhx_st[t] = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur_reach = false
+                    out.push(op)
+                    bb_start = out.len()
+                }
+                Instr.Return => { cur_reach = false; out.push(op); bb_start = out.len() }
+                Instr.ReturnCall { .. } => { cur_reach = false; out.push(op); bb_start = out.len() }
+                Instr.ReturnCallIndirect { .. } => { cur_reach = false; out.push(op); bb_start = out.len() }
+                Instr.Unreachable => { cur_reach = false; out.push(op); bb_start = out.len() }
+                Instr.LocalSet { idx } => {
+                    if cur_reach && idx >= num_params && idx < total_locals {
+                        let li = idx.to_u64() - np
+                        let is_z = out.len() > bb_start && is_zero_const(out[out.len() - 1])
+                        if li < 256 {
+                            if is_z && !bit256_get(mw0, mw1, mw2, mw3, li) {
+                                let _ = pop_l(mut out)
+                                step1_changed = true
+                                continue
+                            }
+                            if is_z {
+                                if li < 64 { mw0 = mw0 & (all_ones ^ bit_u64(li)) }
+                                else if li < 128 { mw1 = mw1 & (all_ones ^ bit_u64(li - 64)) }
+                                else if li < 192 { mw2 = mw2 & (all_ones ^ bit_u64(li - 128)) }
+                                else { mw3 = mw3 & (all_ones ^ bit_u64(li - 192)) }
+                            } else {
+                                if li < 64 { mw0 = mw0 | bit_u64(li) }
+                                else if li < 128 { mw1 = mw1 | bit_u64(li - 64) }
+                                else if li < 192 { mw2 = mw2 | bit_u64(li - 128) }
+                                else { mw3 = mw3 | bit_u64(li - 192) }
+                            }
+                        }
+                    }
+                    out.push(op)
+                }
+                Instr.LocalTee { idx } => {
+                    if cur_reach && idx >= num_params && idx < total_locals {
+                        let li = idx.to_u64() - np
+                        let is_z = out.len() > bb_start && is_zero_const(out[out.len() - 1])
+                        if li < 256 {
+                            if is_z && !bit256_get(mw0, mw1, mw2, mw3, li) {
+                                // Keep the 0 const on stack, drop the redundant tee!
+                                step1_changed = true
+                                continue
+                            }
+                            if is_z {
+                                if li < 64 { mw0 = mw0 & (all_ones ^ bit_u64(li)) }
+                                else if li < 128 { mw1 = mw1 & (all_ones ^ bit_u64(li - 64)) }
+                                else if li < 192 { mw2 = mw2 & (all_ones ^ bit_u64(li - 128)) }
+                                else { mw3 = mw3 & (all_ones ^ bit_u64(li - 192)) }
+                            } else {
+                                if li < 64 { mw0 = mw0 | bit_u64(li) }
+                                else if li < 128 { mw1 = mw1 | bit_u64(li - 64) }
+                                else if li < 192 { mw2 = mw2 | bit_u64(li - 128) }
+                                else { mw3 = mw3 | bit_u64(li - 192) }
+                            }
+                        }
+                    }
+                    out.push(op)
+                }
+                _ => {
+                    out.push(op)
                 }
             }
-            out.push(op)
         }
         if step1_changed {
             func.code = move out
@@ -340,6 +625,10 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
         let bmap = compute_block_map(code)
         let reg_end_stack: Vec<u32> = [(n - 1).to_u32()]
+        let def_in_loop: Vec<bool> = Vec.with_capacity<bool>(tl)
+        for _ in 0..tl { def_in_loop.push(false) }
+        let loop_depth: u32 = 0
+        let open_is_loop: Vec<bool> = []
 
         for i in 0..n {
             let op = code[i]
@@ -348,16 +637,20 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 Instr.Block { .. } => {
                     let ep = bmap.match_end[i]
                     reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+                    open_is_loop.push(false)
                 }
                 Instr.Loop { .. } => {
                     let ep = bmap.match_end[i]
                     reg_end_stack.push(if ep != NO_INDEX { ep } else { (n - 1).to_u32() })
+                    open_is_loop.push(true)
+                    loop_depth += 1
                 }
                 Instr.If { .. } => {
                     let elp = bmap.match_else[i]
                     let ep = bmap.match_end[i]
                     let te = if elp != NO_INDEX { elp } else if ep != NO_INDEX { ep } else { (n - 1).to_u32() }
                     reg_end_stack.push(te)
+                    open_is_loop.push(false)
                 }
                 Instr.Else => {
                     if reg_end_stack.len() > 1 { let _ = pop_u32_l(mut reg_end_stack) }
@@ -366,6 +659,11 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 }
                 Instr.End => {
                     if reg_end_stack.len() > 1 { let _ = pop_u32_l(mut reg_end_stack) }
+                    if !open_is_loop.is_empty() {
+                        if pop_bool_l(mut open_is_loop) && loop_depth > 0 {
+                            loop_depth -= 1
+                        }
+                    }
                 }
                 Instr.LocalGet { idx } => {
                     let u = idx.to_u64()
@@ -381,6 +679,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         w_cnt[u] += 1
                         def_pc[u] = pc
                         def_reg_end[u] = reg_end_stack[reg_end_stack.len() - 1]
+                        if loop_depth > 0 { def_in_loop[u] = true }
                     }
                 }
                 Instr.LocalTee { idx } => {
@@ -388,6 +687,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     if u < tl {
                         w_cnt[u] += 1
                         def_pc[u] = NO_INDEX
+                        if loop_depth > 0 { def_in_loop[u] = true }
                     }
                 }
                 _ => ()
@@ -395,22 +695,31 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         }
 
         let prop_active: Vec<bool> = Vec.with_capacity<bool>(tl)
+        let is_prop_target: Vec<bool> = Vec.with_capacity<bool>(tl)
         let prop_val: Vec<Instr> = Vec.with_capacity<Instr>(tl)
         for _ in 0..tl {
             prop_active.push(false)
+            is_prop_target.push(false)
             prop_val.push(Instr.Nop)
         }
         let any_prop = false
         let u = num_params.to_u64()
         while u < tl {
-            if w_cnt[u] == 1 && r_cnt[u] >= 1 && def_pc[u] != NO_INDEX && def_pc[u] >= 1 {
+            if !is_prop_target[u] && w_cnt[u] == 1 && r_cnt[u] >= 1 && def_pc[u] != NO_INDEX && def_pc[u] >= 1 {
                 let sp = def_pc[u]
                 if first_r[u] != NO_INDEX && first_r[u] > sp && last_r[u] < def_reg_end[u] {
                     let prev = code[sp.to_u64() - 1]
                     let can_prop = false
+                    let target_su: u64 = tl
                     if prev is Instr.LocalGet { idx: src } && src.to_u64() < tl && src.to_u64() != u {
-                        if w_cnt[src.to_u64()] == 0 {
+                        let su = src.to_u64()
+                        // Read-only param (`w_cnt == 0`) OR single-def non-loop local written strictly before `sp`!
+                        if w_cnt[su] == 0 {
                             can_prop = true
+                            target_su = su
+                        } else if w_cnt[su] == 1 && !def_in_loop[su] && def_pc[su] != NO_INDEX && def_pc[su] < sp && !prop_active[su] {
+                            can_prop = true
+                            target_su = su
                         }
                     } else if is_small_const(prev) {
                         can_prop = true
@@ -420,6 +729,9 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     if can_prop {
                         prop_active[u] = true
                         prop_val[u] = prev
+                        if target_su < tl {
+                            is_prop_target[target_su] = true
+                        }
                         any_prop = true
                     }
                 }
@@ -451,6 +763,280 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             }
             func.code = move out
             changed = true
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // Step 2c: Exact Single-Pass O(N) 128-bit Backward Local Liveness DSE!
+    // Replaces any dead `LocalSet $x` (where `$x` cannot be read before exit
+    // or overwrite along ANY path) with `Drop`, deletes dead `LocalTee $x`,
+    // and records `dead_after_get[pc]` for Step 3 single-def sinking even on
+    // coalesced / reused locals and parameters!
+    // ----------------------------------------------------------------------
+    let dead_after_get: Vec<bool> = []
+    let has_dead_after = false
+    {
+        let code = func.code
+        let n = code.len()
+        if n >= 3 {
+            let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
+            let end_to_open: Vec<u32> = Vec.with_capacity<u32>(n)
+            let open_has_else: Vec<bool> = Vec.with_capacity<bool>(n)
+            let loop_r_lo: Vec<u64> = Vec.with_capacity<u64>(n)
+            let loop_r_hi: Vec<u64> = Vec.with_capacity<u64>(n)
+            let dag: Vec<bool> = Vec.with_capacity<bool>(n)
+            for _ in 0..n {
+                end_to_open.push(NO_INDEX)
+                open_has_else.push(false)
+                loop_r_lo.push(0)
+                loop_r_hi.push(0)
+                dag.push(false)
+            }
+            let open_pcs: Vec<u32> = []
+            let open_is_lp: Vec<bool> = []
+            let open_lps: Vec<u64> = []
+            for i in 0..(n - 1) {
+                match code[i] {
+                    Instr.Block { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(false) }
+                    Instr.Loop { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(true); open_lps.push(i) }
+                    Instr.If { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(false) }
+                    Instr.Else => {
+                        if !open_pcs.is_empty() {
+                            open_has_else[open_pcs[open_pcs.len() - 1].to_u64()] = true
+                        }
+                    }
+                    Instr.End => {
+                        if !open_pcs.is_empty() {
+                            let opc = pop_u32_l(mut open_pcs)
+                            end_to_open[i] = opc
+                            if pop_bool_l(mut open_is_lp) && !open_lps.is_empty() {
+                                let clp = pop_u64_l(mut open_lps)
+                                if !open_lps.is_empty() {
+                                    let plp = open_lps[open_lps.len() - 1]
+                                    loop_r_lo[plp] = loop_r_lo[plp] | loop_r_lo[clp]
+                                    loop_r_hi[plp] = loop_r_hi[plp] | loop_r_hi[clp]
+                                }
+                            }
+                        }
+                    }
+                    Instr.LocalGet { idx } => {
+                        if !open_lps.is_empty() && idx < 128 {
+                            let clp = open_lps[open_lps.len() - 1]
+                            if idx < 64 { loop_r_lo[clp] = loop_r_lo[clp] | bit_u64(idx.to_u64()) }
+                            else { loop_r_hi[clp] = loop_r_hi[clp] | bit_u64((idx - 64).to_u64()) }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+
+            let action: Vec<u8> = Vec.with_capacity<u8>(n) // 0=keep, 1=to_drop, 2=delete_tee
+            for _ in 0..n { action.push(0) }
+            let any_dead = false
+
+            let live_lo: u64 = 0
+            let live_hi: u64 = 0
+            let b_kind: Vec<u32> = []
+            let b_he: Vec<bool> = []
+            let b_end_lo: Vec<u64> = []
+            let b_end_hi: Vec<u64> = []
+            let b_else_lo: Vec<u64> = []
+            let b_else_hi: Vec<u64> = []
+            let b_tgt_lo: Vec<u64> = []
+            let b_tgt_hi: Vec<u64> = []
+            let b_uni_lo: Vec<u64> = []
+            let b_uni_hi: Vec<u64> = []
+
+            let rev = n - 1
+            while rev > 0 {
+                rev -= 1
+                let op = code[rev]
+                match op {
+                    Instr.End => {
+                        let opc = end_to_open[rev]
+                        let pu_lo = if !b_uni_lo.is_empty() { b_uni_lo[b_uni_lo.len() - 1] } else { 0u64 }
+                        let pu_hi = if !b_uni_hi.is_empty() { b_uni_hi[b_uni_hi.len() - 1] } else { 0u64 }
+                        let kd: u32 = 0
+                        let he = false
+                        let t_lo = live_lo
+                        let t_hi = live_hi
+                        if opc != NO_INDEX {
+                            let ou = opc.to_u64()
+                            he = open_has_else[ou]
+                            match code[ou] {
+                                Instr.Loop { .. } => {
+                                    kd = 1
+                                    t_lo = pu_lo | live_lo | loop_r_lo[ou]
+                                    t_hi = pu_hi | live_hi | loop_r_hi[ou]
+                                }
+                                Instr.If { .. } => { kd = 2 }
+                                _ => { kd = 0 }
+                            }
+                        }
+                        b_kind.push(kd)
+                        b_he.push(he)
+                        b_end_lo.push(live_lo); b_end_hi.push(live_hi)
+                        b_else_lo.push(live_lo); b_else_hi.push(live_hi)
+                        b_tgt_lo.push(t_lo); b_tgt_hi.push(t_hi)
+                        b_uni_lo.push(pu_lo | t_lo); b_uni_hi.push(pu_hi | t_hi)
+                    }
+                    Instr.Else => {
+                        if !b_kind.is_empty() {
+                            let ti = b_kind.len() - 1
+                            b_else_lo[ti] = live_lo
+                            b_else_hi[ti] = live_hi
+                            live_lo = b_end_lo[ti]
+                            live_hi = b_end_hi[ti]
+                        }
+                    }
+                    Instr.Block { .. } => {
+                        if !b_kind.is_empty() {
+                            let _ = pop_u32_l(mut b_kind); let _ = pop_bool_l(mut b_he)
+                            let _ = pop_u64_l(mut b_end_lo); let _ = pop_u64_l(mut b_end_hi)
+                            let _ = pop_u64_l(mut b_else_lo); let _ = pop_u64_l(mut b_else_hi)
+                            let _ = pop_u64_l(mut b_tgt_lo); let _ = pop_u64_l(mut b_tgt_hi)
+                            let _ = pop_u64_l(mut b_uni_lo); let _ = pop_u64_l(mut b_uni_hi)
+                        }
+                    }
+                    Instr.Loop { .. } => {
+                        if !b_kind.is_empty() {
+                            let _ = pop_u32_l(mut b_kind); let _ = pop_bool_l(mut b_he)
+                            let _ = pop_u64_l(mut b_end_lo); let _ = pop_u64_l(mut b_end_hi)
+                            let _ = pop_u64_l(mut b_else_lo); let _ = pop_u64_l(mut b_else_hi)
+                            let _ = pop_u64_l(mut b_tgt_lo); let _ = pop_u64_l(mut b_tgt_hi)
+                            let _ = pop_u64_l(mut b_uni_lo); let _ = pop_u64_l(mut b_uni_hi)
+                        }
+                    }
+                    Instr.If { .. } => {
+                        if !b_kind.is_empty() {
+                            let _ = pop_u32_l(mut b_kind)
+                            let he = pop_bool_l(mut b_he)
+                            let end_lo = pop_u64_l(mut b_end_lo); let end_hi = pop_u64_l(mut b_end_hi)
+                            let els_lo = pop_u64_l(mut b_else_lo); let els_hi = pop_u64_l(mut b_else_hi)
+                            let _ = pop_u64_l(mut b_tgt_lo); let _ = pop_u64_l(mut b_tgt_hi)
+                            let _ = pop_u64_l(mut b_uni_lo); let _ = pop_u64_l(mut b_uni_hi)
+                            if he {
+                                live_lo = live_lo | els_lo
+                                live_hi = live_hi | els_hi
+                            } else {
+                                live_lo = live_lo | end_lo
+                                live_hi = live_hi | end_hi
+                            }
+                        }
+                    }
+                    Instr.Return => { live_lo = 0; live_hi = 0 }
+                    Instr.ReturnCall { .. } => { live_lo = 0; live_hi = 0 }
+                    Instr.ReturnCallIndirect { .. } => { live_lo = 0; live_hi = 0 }
+                    Instr.Unreachable => { live_lo = 0; live_hi = 0 }
+                    Instr.Br { depth } => {
+                        let k = b_kind.len()
+                        if depth.to_u64() < k {
+                            let t = k - 1 - depth.to_u64()
+                            live_lo = b_tgt_lo[t]
+                            live_hi = b_tgt_hi[t]
+                        } else {
+                            live_lo = 0
+                            live_hi = 0
+                        }
+                    }
+                    Instr.BrIf { depth } => {
+                        let k = b_kind.len()
+                        if depth.to_u64() < k {
+                            let t = k - 1 - depth.to_u64()
+                            live_lo = live_lo | b_tgt_lo[t]
+                            live_hi = live_hi | b_tgt_hi[t]
+                        }
+                    }
+                    Instr.BrTable { table_idx, default_depth } => {
+                        let k = b_kind.len()
+                        let nlo: u64 = 0
+                        let nhi: u64 = 0
+                        if default_depth.to_u64() < k {
+                            let t = k - 1 - default_depth.to_u64()
+                            nlo = nlo | b_tgt_lo[t]
+                            nhi = nhi | b_tgt_hi[t]
+                        }
+                        let ti = table_idx.to_u64()
+                        if ti < func.br_tables.len() {
+                            let tbl = func.br_tables[ti]
+                            for j in 0..tbl.len() {
+                                let d = tbl[j]
+                                if d.to_u64() < k {
+                                    let t = k - 1 - d.to_u64()
+                                    nlo = nlo | b_tgt_lo[t]
+                                    nhi = nhi | b_tgt_hi[t]
+                                }
+                            }
+                        }
+                        live_lo = nlo
+                        live_hi = nhi
+                    }
+                    Instr.LocalSet { idx } => {
+                        if idx < 128 {
+                            let is_live = if idx < 64 {
+                                (live_lo & bit_u64(idx.to_u64())) != 0
+                            } else {
+                                (live_hi & bit_u64((idx - 64).to_u64())) != 0
+                            }
+                            if !is_live {
+                                action[rev] = 1
+                                any_dead = true
+                            }
+                            if idx < 64 { live_lo = live_lo & (all_ones ^ bit_u64(idx.to_u64())) }
+                            else { live_hi = live_hi & (all_ones ^ bit_u64((idx - 64).to_u64())) }
+                        }
+                    }
+                    Instr.LocalTee { idx } => {
+                        if idx < 128 {
+                            let is_live = if idx < 64 {
+                                (live_lo & bit_u64(idx.to_u64())) != 0
+                            } else {
+                                (live_hi & bit_u64((idx - 64).to_u64())) != 0
+                            }
+                            if !is_live {
+                                action[rev] = 2
+                                any_dead = true
+                            }
+                            if idx < 64 { live_lo = live_lo & (all_ones ^ bit_u64(idx.to_u64())) }
+                            else { live_hi = live_hi & (all_ones ^ bit_u64((idx - 64).to_u64())) }
+                        }
+                    }
+                    Instr.LocalGet { idx } => {
+                        if idx < 128 {
+                            let is_live_after = if idx < 64 {
+                                (live_lo & bit_u64(idx.to_u64())) != 0
+                            } else {
+                                (live_hi & bit_u64((idx - 64).to_u64())) != 0
+                            }
+                            if !is_live_after {
+                                dag[rev] = true
+                            }
+                            if idx < 64 { live_lo = live_lo | bit_u64(idx.to_u64()) }
+                            else { live_hi = live_hi | bit_u64((idx - 64).to_u64()) }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+
+            if any_dead {
+                let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+                for i in 0..n {
+                    let act = action[i]
+                    if act == 2 {
+                        continue
+                    } else if act == 1 {
+                        out.push(Instr.Drop)
+                    } else {
+                        out.push(code[i])
+                    }
+                }
+                func.code = move out
+                changed = true
+            } else {
+                dead_after_get = move dag
+                has_dead_after = true
+            }
         }
     }
 
@@ -678,7 +1264,8 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     k += 1
                 }
                 if found_k > 0 {
-                    if !single_use {
+                    let is_last_use = single_use || (has_dead_after && dead_after_get[found_k])
+                    if !is_last_use {
                         out.push(Instr.LocalTee { idx: x })
                     }
                     let p = i + 1
@@ -697,25 +1284,25 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 }
             }
 
-            // Pattern 3: Pure expression sinking (`<pure_expr (1..4 ops)>; LocalSet $x; <no-conflict gap>; LocalGet $x`
-            // -> `<gap>; <pure_expr>`) when `read_cnt[x] == 1 && write_cnt[x] == 1`!
-            // Eliminates `local.set $x` + `local.get $x` (-4 B + frees local!) even when `<gap>`
-            // pushes an outer store address or computes unrelated values before `local.get $x`!
+            // Pattern 3: Pure expression sinking (`<pure_expr (1..10 ops)>; LocalSet $x; <no-conflict gap>; LocalGet $x`
+            // -> `<gap>; <pure_expr>`) AND sound load sinking (`<base_leaf>; <load>; LocalSet $x; <pure/load gap>; LocalGet $x`
+            // -> `<gap>; <base_leaf>; <load>`) whenever `$x` is single-use OR proven dead after `LocalGet $x`!
+            // Works on coalesced locals, loop-reused temps, AND parameters!
             if op is Instr.LocalSet { idx: x }
-                && x >= num_params
                 && x.to_u64() < tl
-                && read_cnt[x.to_u64()] == 1
-                && write_cnt[x.to_u64()] == 1
                 && out.len() > bb_out_start
+                && ((x >= num_params && read_cnt[x.to_u64()] == 1 && write_cnt[x.to_u64()] == 1) || (has_dead_after && x < 128))
             {
-                // Find smallest self-contained pure non-memory-reading expr suffix on `out[bb_out_start..]`
+                let global_single = x >= num_params && read_cnt[x.to_u64()] == 1 && write_cnt[x.to_u64()] == 1
+                // First check pure non-memory-reading expr suffix (1..10 ops)
                 let need: i32 = 1
                 let expr_start = out.len()
                 let expr_ok = false
+                let is_load_sink = false
                 let steps: u32 = 0
                 let reads_global = false
                 let read_locals: Vec<u32> = []
-                while expr_start > bb_out_start && steps < 4 {
+                while expr_start > bb_out_start && steps < 10 {
                     let prev_idx = expr_start - 1
                     let eop = out[prev_idx]
                     if !instr_is_pure(eop) || instr_reads_memory(eop) {
@@ -739,17 +1326,46 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         break
                     }
                 }
+                // Second check: 2-op `<base_leaf>; <scalar/v128 Load>` sinking across pure non-trapping/load gap!
+                if !expr_ok && out.len() >= bb_out_start + 2 {
+                    let top_e = out[out.len() - 1]
+                    let base_e = out[out.len() - 2]
+                    let is_safe_load = instr_reads_memory(top_e) && !instr_writes_memory(top_e)
+                        && !(top_e is Instr.MemorySize { .. })
+                        && !(top_e is Instr.MemoryCopy { .. })
+                        && !(top_e is Instr.SimdMemLane { .. })
+                    if is_safe_load && ((base_e is Instr.LocalGet { .. }) || (base_e is Instr.I32Const { .. })) {
+                        expr_start = out.len() - 2
+                        expr_ok = true
+                        is_load_sink = true
+                        read_locals.clear()
+                        reads_global = false
+                        if base_e is Instr.LocalGet { idx: bidx } {
+                            read_locals.push(bidx)
+                        }
+                    }
+                }
                 if expr_ok {
-                    let limit = if i + 16 < n { i + 16 } else { n }
+                    let limit = if i + 24 < n { i + 24 } else { n }
                     let found: u64 = 0
                     let k = i + 1
                     while k < limit {
                         let ck = code[k]
                         if ck == (Instr.LocalGet { idx: x }) {
-                            found = k
+                            if global_single || (has_dead_after && dead_after_get[k]) {
+                                found = k
+                            }
                             break
                         }
-                        if is_control_op(ck) { break }
+                        if dead_at[k] || is_control_op(ck) { break }
+                        if ck == (Instr.LocalSet { idx: x }) || ck == (Instr.LocalTee { idx: x }) { break }
+                        // For load sinking: gap MUST be strictly pure non-trapping OR read-only loads
+                        // (zero stores, calls, local writes, div/rem/trunc — 100% identical trap & memory semantics!)
+                        if is_load_sink {
+                            if !(instr_is_pure(ck) || is_readonly_load(ck)) {
+                                break
+                            }
+                        }
                         // Check no conflict with locals/globals read by `expr`
                         let conflict = false
                         if ck is Instr.LocalSet { idx: widx } {
@@ -964,28 +1580,239 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
         }
     }
 
-    // Step 2: Compute exact sound live intervals `[live_start, live_end]`
+    // Step 2: Exact O(N) 128-bit forward `must_init` dataflow analysis over structured Wasm!
+    // Tracks which non-param locals `0..127` are GUARANTEED written on EVERY control-flow path
+    // reaching any `LocalGet`. If a local NEVER reads uninitialized (`!reads_uninit[li]`), its
+    // live range starts at `first_use[li]` (even across `Block`/`If`/`Else` joins!) instead of `0`!
+    let reads_uninit: Vec<bool> = Vec.with_capacity<bool>(n_non_params)
+    for li in 0..n_non_params {
+        // Conservatively treat locals >= 128 via single-region dominance fallback
+        reads_uninit.push(li >= 128)
+    }
+
+    let cur_lo: u64 = 0
+    let cur_hi: u64 = 0
+    let cur_reach = true
+    let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+    // Parallel stacks for open structured frames (0=Block, 1=Loop, 2=If)
+    let f_kind: Vec<u32> = []
+    let f_has_else: Vec<bool> = []
+    let f_entry_reach: Vec<bool> = []
+    let f_entry_lo: Vec<u64> = []
+    let f_entry_hi: Vec<u64> = []
+    let f_end_lo: Vec<u64> = []
+    let f_end_hi: Vec<u64> = []
+    let f_has_end: Vec<bool> = []
+
+    for i in 0..n {
+        let op = code[i]
+        match op {
+            Instr.Block { .. } => {
+                f_kind.push(0)
+                f_has_else.push(false)
+                f_entry_reach.push(cur_reach)
+                f_entry_lo.push(cur_lo)
+                f_entry_hi.push(cur_hi)
+                f_end_lo.push(all_ones)
+                f_end_hi.push(all_ones)
+                f_has_end.push(false)
+            }
+            Instr.Loop { .. } => {
+                f_kind.push(1)
+                f_has_else.push(false)
+                f_entry_reach.push(cur_reach)
+                f_entry_lo.push(cur_lo)
+                f_entry_hi.push(cur_hi)
+                f_end_lo.push(all_ones)
+                f_end_hi.push(all_ones)
+                f_has_end.push(false)
+            }
+            Instr.If { .. } => {
+                f_kind.push(2)
+                f_has_else.push(false)
+                f_entry_reach.push(cur_reach)
+                f_entry_lo.push(cur_lo)
+                f_entry_hi.push(cur_hi)
+                f_end_lo.push(all_ones)
+                f_end_hi.push(all_ones)
+                f_has_end.push(false)
+            }
+            Instr.Else => {
+                if !f_kind.is_empty() {
+                    let ti = f_kind.len() - 1
+                    if cur_reach {
+                        f_end_lo[ti] = f_end_lo[ti] & cur_lo
+                        f_end_hi[ti] = f_end_hi[ti] & cur_hi
+                        f_has_end[ti] = true
+                    }
+                    f_has_else[ti] = true
+                    cur_lo = f_entry_lo[ti]
+                    cur_hi = f_entry_hi[ti]
+                    cur_reach = f_entry_reach[ti]
+                }
+            }
+            Instr.End => {
+                if !f_kind.is_empty() {
+                    let ti = f_kind.len() - 1
+                    if cur_reach {
+                        f_end_lo[ti] = f_end_lo[ti] & cur_lo
+                        f_end_hi[ti] = f_end_hi[ti] & cur_hi
+                        f_has_end[ti] = true
+                    }
+                    let fk = pop_u32_l(mut f_kind)
+                    let fhe = pop_bool_l(mut f_has_else)
+                    let er = pop_bool_l(mut f_entry_reach)
+                    let elo = pop_u64_l(mut f_entry_lo)
+                    let ehi = pop_u64_l(mut f_entry_hi)
+                    let xlo = pop_u64_l(mut f_end_lo)
+                    let xhi = pop_u64_l(mut f_end_hi)
+                    let hx = pop_bool_l(mut f_has_end)
+                    if fk == 2 && !fhe && er {
+                        xlo = xlo & elo
+                        xhi = xhi & ehi
+                        hx = true
+                    }
+                    cur_reach = hx
+                    if hx {
+                        cur_lo = xlo
+                        cur_hi = xhi
+                    } else {
+                        cur_lo = 0
+                        cur_hi = 0
+                    }
+                }
+            }
+            Instr.Br { depth } => {
+                if cur_reach {
+                    let k = f_kind.len()
+                    if depth.to_u64() < k {
+                        let t = k - 1 - depth.to_u64()
+                        if f_kind[t] != 1 {
+                            f_end_lo[t] = f_end_lo[t] & cur_lo
+                            f_end_hi[t] = f_end_hi[t] & cur_hi
+                            f_has_end[t] = true
+                        }
+                    }
+                }
+                cur_reach = false
+            }
+            Instr.BrIf { depth } => {
+                if cur_reach {
+                    let k = f_kind.len()
+                    if depth.to_u64() < k {
+                        let t = k - 1 - depth.to_u64()
+                        if f_kind[t] != 1 {
+                            f_end_lo[t] = f_end_lo[t] & cur_lo
+                            f_end_hi[t] = f_end_hi[t] & cur_hi
+                            f_has_end[t] = true
+                        }
+                    }
+                }
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                if cur_reach {
+                    let k = f_kind.len()
+                    if default_depth.to_u64() < k {
+                        let t = k - 1 - default_depth.to_u64()
+                        if f_kind[t] != 1 {
+                            f_end_lo[t] = f_end_lo[t] & cur_lo
+                            f_end_hi[t] = f_end_hi[t] & cur_hi
+                            f_has_end[t] = true
+                        }
+                    }
+                    let ti = table_idx.to_u64()
+                    if ti < func.br_tables.len() {
+                        let tbl = func.br_tables[ti]
+                        for j in 0..tbl.len() {
+                            let d = tbl[j]
+                            if d.to_u64() < k {
+                                let t = k - 1 - d.to_u64()
+                                if f_kind[t] != 1 {
+                                    f_end_lo[t] = f_end_lo[t] & cur_lo
+                                    f_end_hi[t] = f_end_hi[t] & cur_hi
+                                    f_has_end[t] = true
+                                }
+                            }
+                        }
+                    }
+                }
+                cur_reach = false
+            }
+            Instr.Return => { cur_reach = false }
+            Instr.ReturnCall { .. } => { cur_reach = false }
+            Instr.ReturnCallIndirect { .. } => { cur_reach = false }
+            Instr.Unreachable => { cur_reach = false }
+            Instr.LocalSet { idx } => {
+                if cur_reach && idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < 64 {
+                        cur_lo = cur_lo | bit_u64(li)
+                    } else if li < 128 {
+                        cur_hi = cur_hi | bit_u64(li - 64)
+                    }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                if cur_reach && idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < 64 {
+                        cur_lo = cur_lo | bit_u64(li)
+                    } else if li < 128 {
+                        cur_hi = cur_hi | bit_u64(li - 64)
+                    }
+                }
+            }
+            Instr.LocalGet { idx } => {
+                if cur_reach && idx >= num_params {
+                    let li = idx.to_u64() - np
+                    if li < n_non_params {
+                        if li < 64 {
+                            if (cur_lo & bit_u64(li)) == 0 {
+                                reads_uninit[li] = true
+                            }
+                        } else if li < 128 {
+                            if (cur_hi & bit_u64(li - 64)) == 0 {
+                                reads_uninit[li] = true
+                            }
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Compute exact sound live intervals `[live_start, live_end]`
     let live_start: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
     let live_end: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
+    let from_entry: Vec<bool> = Vec.with_capacity<bool>(n_non_params)
     for li in 0..n_non_params {
         if ref_count[li] == 0 {
             live_start.push(NO_INDEX)
             live_end.push(0)
-        } else if first_is_def[li] && last_use[li] < first_reg_end[li] {
-            // Theorem: `first_use[li]` strictly dominates EVERY use of `li`!
+            from_entry.push(false)
+        } else if !reads_uninit[li] {
+            // Proven initialized on EVERY control-flow path before ANY read!
             live_start.push(first_use[li])
             live_end.push(last_use[li])
+            from_entry.push(false)
+        } else if first_is_def[li] && last_use[li] < first_reg_end[li] {
+            live_start.push(first_use[li])
+            live_end.push(last_use[li])
+            from_entry.push(false)
         } else {
-            // May rely on implicit zero-init or cross-branch def -> live from entry 0!
+            // May rely on implicit zero-init -> live from before pc 0!
             live_start.push(0)
             live_end.push(last_use[li])
+            from_entry.push(true)
         }
     }
 
     // Step 3: Loop back-edge liveness extension in O(N * loop_depth)!
     // For any use of local `li` inside an open `Loop [ls, le)`:
-    // if `live_start[li] < ls`, `li` is carried into the loop and stays live
-    // across every back-edge until `le`!
+    // if `from_entry[li] || live_start[li] < ls`, `li` is carried into the loop and stays live
+    // across every back-edge until `le` (handles `Loop` at `pc == 0` too)!
     let loop_starts: Vec<u32> = []
     let loop_ends: Vec<u32> = []
     let block_is_loop: Vec<bool> = []
@@ -1014,8 +1841,9 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
                     let li = idx.to_u64() - np
                     if li < n_non_params {
                         let ls_val = live_start[li]
+                        let fe = from_entry[li]
                         for d in 0..loop_starts.len() {
-                            if ls_val < loop_starts[d] {
+                            if fe || ls_val < loop_starts[d] {
                                 if loop_ends[d] > live_end[li] {
                                     live_end[li] = loop_ends[d]
                                 }
@@ -1030,8 +1858,9 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
                     let li = idx.to_u64() - np
                     if li < n_non_params {
                         let ls_val = live_start[li]
+                        let fe = from_entry[li]
                         for d in 0..loop_starts.len() {
-                            if ls_val < loop_starts[d] {
+                            if fe || ls_val < loop_starts[d] {
                                 if loop_ends[d] > live_end[li] {
                                     live_end[li] = loop_ends[d]
                                 }
@@ -1046,8 +1875,9 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
                     let li = idx.to_u64() - np
                     if li < n_non_params {
                         let ls_val = live_start[li]
+                        let fe = from_entry[li]
                         for d in 0..loop_starts.len() {
-                            if ls_val < loop_starts[d] {
+                            if fe || ls_val < loop_starts[d] {
                                 if loop_ends[d] > live_end[li] {
                                     live_end[li] = loop_ends[d]
                                 }

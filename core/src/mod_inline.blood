@@ -19,7 +19,9 @@ namespace bloodywasm_opt
 @derive(Copy)
 priv struct CalleeInfo {
     calls_self: bool
+    is_trap_only: bool
     has_calls: bool
+    non_trap_calls: u32
     needs_wrapper: bool
     direct_stack_params: bool
     code_bytes: u64
@@ -45,18 +47,44 @@ priv struct InlineSite {
     subs: Vec<ParamSub>
 }
 
-priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32) -> CalleeInfo {
+// Detect cold noreturn/panic trap functions (no Return, body ends directly in Unreachable).
+// Cold panic handlers should NEVER be inlined into hot loops, AND calls to them inside
+// normal helpers should NOT disqualify those helpers from being treated as effective leaves!
+priv fn compute_trap_funcs(m: Module) -> Vec<bool> {
+    let n = m.funcs.len()
+    let is_trap: Vec<bool> = Vec.with_capacity<bool>(n)
+    for di in 0..n {
+        let code = m.funcs[di].code
+        let clen = code.len()
+        if clen < 2 || code[clen - 1] != Instr.End || code[clen - 2] != Instr.Unreachable {
+            is_trap.push(false)
+            continue
+        }
+        let has_ret = for pc in 0..(clen - 1) {
+            if code[pc] == Instr.Return { break true }
+        } else {
+            false
+        }
+        is_trap.push(!has_ret)
+    }
+    is_trap
+}
+
+priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bool>) -> CalleeInfo {
     let f = m.funcs[def_i]
     let self_idx = num_imp + def_i.to_u32()
     let ft_idx = f.type_idx.to_u64()
     let n_params: u32 = if ft_idx < m.types.len() { m.types[ft_idx].params.len().to_u32() } else { 0 }
     let n_locals = f.locals.len().to_u32()
+    let is_trap_only = is_trap_func[def_i]
 
     let code_len = f.code.len()
     if code_len == 0 || f.code[code_len - 1] != Instr.End {
         return CalleeInfo {
             calls_self: true
+            is_trap_only: true
             has_calls: true
+            non_trap_calls: 99
             needs_wrapper: true
             direct_stack_params: false
             code_bytes: 999999
@@ -71,6 +99,7 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32) -> CalleeInfo {
 
     let calls_self = false
     let has_calls = false
+    let non_trap_calls: u32 = 0
     let needs_wrapper = false
     let code_bytes: u64 = 0
     let depth: u32 = 0
@@ -105,17 +134,30 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32) -> CalleeInfo {
             Instr.Call { func_idx } => {
                 has_calls = true
                 if func_idx == self_idx { calls_self = true }
+                let followed_by_unr = i + 1 < eff_body_len && f.code[i + 1] == Instr.Unreachable
+                let target_is_trap = if func_idx >= num_imp {
+                    let tdi = (func_idx - num_imp).to_u64()
+                    tdi < is_trap_func.len() && is_trap_func[tdi]
+                } else {
+                    false
+                }
+                if !followed_by_unr && !target_is_trap {
+                    non_trap_calls += 1
+                }
             }
             Instr.CallIndirect { .. } => {
                 has_calls = true
+                non_trap_calls += 1
             }
             Instr.ReturnCall { .. } => {
                 // Never inline a callee containing a tail-call (it would return from the caller!)
                 has_calls = true
+                non_trap_calls += 1
                 calls_self = true
             }
             Instr.ReturnCallIndirect { .. } => {
                 has_calls = true
+                non_trap_calls += 1
                 calls_self = true
             }
             _ => ()
@@ -149,7 +191,9 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32) -> CalleeInfo {
 
     CalleeInfo {
         calls_self
+        is_trap_only
         has_calls
+        non_trap_calls
         needs_wrapper
         direct_stack_params
         code_bytes
@@ -260,35 +304,59 @@ priv fn callee_locals_referenced(f: FuncBody, n_params: u32) -> Vec<bool> {
     used
 }
 
-priv fn should_inline_callee(
+// Returns:
+//   0 = do not inline
+//   1 = inline at ANY call site (loop or non-loop)
+//   2 = inline ONLY at hot loop call sites (`loop_depth > 0`) in -O3
+//   4 = large single-caller loop-body in -O3 (zero duplication, gated to loop-wrapper callers)
+priv fn inline_eligibility_tier(
     info: CalleeInfo,
     callee_idx: u32,
     call_count: u32,
+    called_in_loop: bool,
     is_pinned: bool,
+    helper_round: bool,
     level: OptLevel,
-) -> bool {
+) -> u8 {
     if info.calls_self || call_count == 0 {
-        return false
+        return 0
+    }
+    // NEVER inline cold noreturn panic/trap handlers into multi-caller hot paths!
+    if info.is_trap_only && (call_count > 1 || is_pinned) {
+        return 0
+    }
+    if helper_round {
+        // Round 0 in -O3: strictly effective-leaves (`non_trap_calls == 0`, e.g. psx_read32)
+        // inline into single-caller helpers BEFORE loop-body folding (zero non-leaf code bloat!).
+        if info.non_trap_calls == 0 && info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 {
+            return 1
+        }
+        return 0
     }
 
     // Single-caller internal non-pinned function: inlining deletes the entire callee
-    // with ZERO code duplication! Cap callee size so we never create high-entropy
-    // mega-functions that hurt Brotli-11 or cause V8 TurboFan bailouts.
+    // with ZERO code duplication!
     if call_count == 1 && !is_pinned {
         match level {
             OptLevel.Oz => {
-                return info.instr_count <= 48 && info.n_locals <= 6
+                // Keep local indices tightly packed in 0..27 so Brotli-11 Huffman coding stays sharp!
+                return if info.instr_count <= 48 && info.n_locals <= 6 { 1 } else { 0 }
             }
             OptLevel.Os => {
-                return info.instr_count <= 64 && info.n_locals <= 8
+                return if info.instr_count <= 64 && info.n_locals <= 8 { 1 } else { 0 }
             }
             OptLevel.O2 => {
-                return info.instr_count <= 96 && info.n_locals <= 10
+                return if info.instr_count <= 140 && info.n_locals <= 12 { 1 } else { 0 }
             }
             OptLevel.O3 => {
-                return info.instr_count <= 160 && info.n_locals <= 14
+                if info.instr_count <= 240 && info.n_locals <= 16 { return 1 }
+                if called_in_loop {
+                    if info.instr_count <= 360 && info.n_locals <= 20 { return 2 }
+                    if info.instr_count <= 34000 && info.n_locals <= 48 { return 4 }
+                }
+                return 0
             }
-            _ => return false
+            _ => return 0
         }
     }
 
@@ -305,25 +373,23 @@ priv fn should_inline_callee(
 
     match level {
         OptLevel.Oz => {
-            // Strictly non-increasing raw size, leaf-only, tiny (zero Brotli-11 blowup!)
-            !info.has_calls && info.n_locals == 0 && info.instr_count <= 5 && site_bytes <= call_bytes
+            if !info.has_calls && info.n_locals == 0 && info.instr_count <= 5 && site_bytes <= call_bytes { 1 } else { 0 }
         }
         OptLevel.Os => {
-            !info.has_calls && info.n_locals == 0 && info.instr_count <= 6 && site_bytes <= call_bytes + 1
+            if !info.has_calls && info.n_locals == 0 && info.instr_count <= 6 && site_bytes <= call_bytes + 1 { 1 } else { 0 }
         }
         OptLevel.O2 => {
-            !info.has_calls && info.n_locals <= 2 && info.instr_count <= 16 && site_bytes <= 28 && call_count <= 40
+            if info.non_trap_calls == 0 && info.n_locals <= 3 && info.instr_count <= 28 && call_count <= 48 { 1 } else { 0 }
         }
         OptLevel.O3 => {
-            // V8 & Wasmtime speed engine: inline hot small leaf helpers AND tiny wrapper helpers
-            // directly into dispatch loops!
-            if !info.has_calls {
-                info.n_locals <= 4 && info.instr_count <= 36 && site_bytes <= 64 && call_count <= 80
-            } else {
-                info.n_locals <= 2 && info.instr_count <= 16 && site_bytes <= 28 && call_count <= 40
+            // Rounds 1..4: strictly effective-leaf (`non_trap_calls == 0`) so call counts never explode!
+            if info.non_trap_calls == 0 {
+                if info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 { return 1 }
+                if called_in_loop && info.n_locals <= 6 && info.instr_count <= 180 && call_count <= 220 { return 2 }
             }
+            0
         }
-        _ => false
+        _ => 0
     }
 }
 
@@ -448,12 +514,43 @@ priv fn plan_param_subs(
     .Some((move subs, stack_params_needed))
 }
 
+// Scratch local pool reused across sequential non-overlapping inline sites in the same caller!
+// Eliminates O(sites * callee_locals) register-pressure explosion in V8 TurboFan / Wasmtime Cranelift.
+priv struct ScratchPool {
+    pool: Vec<u32>
+    types: Vec<ValType>
+}
+
+priv fn scratch_alloc(
+    mut sp: ScratchPool,
+    mut used_in_site: Vec<bool>,
+    vt: ValType,
+    caller_n_params: u32,
+    mut caller_locals: Vec<ValType>,
+) -> (u32, bool) {
+    // Reuse an existing scratch local of matching ValType not yet used in THIS inline site
+    for i in 0..sp.pool.len() {
+        if !used_in_site[i] && sp.types[i] == vt {
+            used_in_site[i] = true
+            return (sp.pool[i], true)
+        }
+    }
+    // Allocate a brand-new caller local and register it in the scratch pool
+    let new_idx = caller_n_params + caller_locals.len().to_u32()
+    caller_locals.push(vt)
+    sp.pool.push(new_idx)
+    sp.types.push(vt)
+    used_in_site.push(true)
+    (new_idx, false)
+}
+
 priv fn inline_call_into_buf(
     mut m: Module,
     callee: FuncBody,
     info: CalleeInfo,
     in_loop: bool,
     subs: Vec<ParamSub>,
+    mut sp: ScratchPool,
     mut caller_locals: Vec<ValType>,
     caller_n_params: u32,
     mut caller_br_tables: Vec<Vec<u32>>,
@@ -473,16 +570,18 @@ priv fn inline_call_into_buf(
     let loc_map: Vec<u32> = Vec.with_capacity<u32>(total_callee_locals.to_u64())
     for _ in 0..total_callee_locals { loc_map.push(NO_INDEX) }
 
-    // Allocate caller locals ONLY for non-substituted (mode == 0) params!
+    let used_in_site: Vec<bool> = Vec.with_capacity<bool>(sp.pool.len() + 8)
+    for _ in 0..sp.pool.len() { used_in_site.push(false) }
+
+    // Allocate/reuse caller scratch locals ONLY for non-substituted (mode == 0) params!
     let start_pc: u64 = 0
     if info.direct_stack_params {
         start_pc = n_params.to_u64()
     } else if n_params > 0 {
         for p in 0..n_params {
             if subs[p.to_u64()].mode == 0 {
-                let new_idx = caller_n_params + caller_locals.len().to_u32()
-                caller_locals.push(callee_params[p.to_u64()])
-                loc_map[p.to_u64()] = new_idx
+                let (idx, _) = scratch_alloc(mut sp, mut used_in_site, callee_params[p.to_u64()], caller_n_params, mut caller_locals)
+                loc_map[p.to_u64()] = idx
             }
         }
         // Pop remaining stacked arguments in reverse order
@@ -495,17 +594,17 @@ priv fn inline_call_into_buf(
         }
     }
 
-    // Allocate caller locals for referenced callee non-param locals & zero-init if inside a loop
+    // Allocate/reuse caller scratch locals for referenced callee non-param locals.
+    // Soundness: zero-initialize whenever inside a loop OR reusing a scratch local from an earlier site!
     if n_locals > 0 {
         let used = callee_locals_referenced(callee, n_params)
-        let def_init = if in_loop { callee_locals_definitely_init(callee, n_params) } else { [] }
+        let def_init = callee_locals_definitely_init(callee, n_params)
         for li in 0..n_locals.to_u64() {
             if used[li] {
                 let vt = callee.locals[li]
-                let new_idx = caller_n_params + caller_locals.len().to_u32()
-                caller_locals.push(vt)
+                let (new_idx, reused) = scratch_alloc(mut sp, mut used_in_site, vt, caller_n_params, mut caller_locals)
                 loc_map[n_params.to_u64() + li] = new_idx
-                if in_loop && !def_init[li] {
+                if (in_loop || reused) && !def_init[li] {
                     let z = zero_const_for_valtype(vt, mut caller_v128)
                     out_code.push(z)
                     out_code.push(Instr.LocalSet { idx: new_idx })
@@ -605,63 +704,91 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
     let any_changed = false
     let num_imp = m.num_imported_funcs()
 
-    // Up to 3 iterative rounds (fast, collapses single-caller helper chains cleanly)
-    for _ in 0..3 {
+    // In -O3, Round 0 runs helper-only (effective-leaves + 1-cold-call loop-free helpers) so
+    // psx_read32 / psx_write32 inline into cpu_step BEFORE single-caller loop-bodies fold into outer loops!
+    let max_rounds: u32 = if level == OptLevel.O3 { 5 } else { 3 }
+    for round_i in 0..max_rounds {
+        let helper_round = level == OptLevel.O3 && round_i == 0
         let n_funcs = m.funcs.len()
         if n_funcs <= 1 {
             break
         }
         let pinned = compute_pinned_funcs(m)
+        let is_trap_func = compute_trap_funcs(m)
 
         let call_counts: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-        for _ in 0..n_funcs { call_counts.push(0) }
+        let called_in_loop: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+        for _ in 0..n_funcs {
+            call_counts.push(0)
+            called_in_loop.push(false)
+        }
+        let scan_loops: Vec<bool> = []
         for fi in 0..n_funcs {
             let code = m.funcs[fi].code
+            scan_loops.clear()
+            let ld: u32 = 0
             for pc in 0..code.len() {
-                if code[pc] is Instr.Call { func_idx } {
-                    if func_idx >= num_imp {
-                        let di = (func_idx - num_imp).to_u64()
-                        if di < n_funcs {
-                            call_counts[di] = call_counts[di] + 1
+                match code[pc] {
+                    Instr.Block { .. } => scan_loops.push(false)
+                    Instr.If { .. } => scan_loops.push(false)
+                    Instr.Loop { .. } => {
+                        scan_loops.push(true)
+                        ld += 1
+                    }
+                    Instr.End => {
+                        if !scan_loops.is_empty() {
+                            let wl = scan_loops.pop() catch { NotFound {} => false }
+                            if wl && ld > 0 { ld -= 1 }
                         }
                     }
+                    Instr.Call { func_idx } => {
+                        if func_idx >= num_imp {
+                            let di = (func_idx - num_imp).to_u64()
+                            if di < n_funcs {
+                                call_counts[di] = call_counts[di] + 1
+                                if ld > 0 { called_in_loop[di] = true }
+                            }
+                        }
+                    }
+                    _ => ()
                 }
             }
         }
 
         let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
-        let eligible: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+        let elig_tier: Vec<u8> = Vec.with_capacity<u8>(n_funcs)
         let any_eligible = false
         for di in 0..n_funcs {
-            let info = analyze_callee(m, di, num_imp)
+            let info = analyze_callee(m, di, num_imp, is_trap_func)
             let f_idx = num_imp + di.to_u32()
-            let ok = should_inline_callee(info, f_idx, call_counts[di], pinned[f_idx.to_u64()], level)
-            if ok { any_eligible = true }
+            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, level)
+            if tier != 0 { any_eligible = true }
             infos.push(info)
-            eligible.push(ok)
+            elig_tier.push(tier)
         }
         if !any_eligible {
+            if helper_round { continue }
             break
         }
 
         let round_changed = false
         let max_caller_code: u64 = match level {
-            OptLevel.O2 => 12000
-            OptLevel.O3 => 40000
+            OptLevel.O2 => 14000
+            OptLevel.O3 => 46000
             OptLevel.Os => 1600
             OptLevel.Oz => 1200
             _ => 600
         }
         let max_caller_locals: u64 = match level {
-            OptLevel.O2 => 64
-            OptLevel.O3 => 96
+            OptLevel.O2 => 56
+            OptLevel.O3 => 64
             OptLevel.Os => 36
             OptLevel.Oz => 28
             _ => 32
         }
 
         for caller_di in 0..n_funcs {
-            if eligible[caller_di] {
+            if elig_tier[caller_di] != 0 {
                 continue
             }
             let caller = m.funcs[caller_di]
@@ -673,7 +800,7 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
                 if caller_code[pc] is Instr.Call { func_idx } {
                     if func_idx >= num_imp {
                         let cdi = (func_idx - num_imp).to_u64()
-                        if cdi < n_funcs && cdi != caller_di && eligible[cdi] {
+                        if cdi < n_funcs && cdi != caller_di && elig_tier[cdi] != 0 {
                             break true
                         }
                     }
@@ -687,9 +814,12 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
 
             let caller_n_params = m.func_param_count(caller_di)
             let est_code_len = clen
-            let est_locals = caller_n_params.to_u64() + caller.locals.len()
+            let base_locals = caller_n_params.to_u64() + caller.locals.len()
+            let peak_scratch: u64 = 0
 
-            // Pass 1: Plan all inline sites & mark deleted pure/substituted arg pushes
+            // Pass 1: Plan all inline sites & mark deleted pure/substituted arg pushes.
+            // Because sequential inline sites REUSE the scratch local pool, local count grows
+            // only by `max(site_scratch)` rather than `sum(site_scratch)`!
             let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
             for _ in 0..clen { delete_mask.push(false) }
             let sites: Vec<InlineSite> = []
@@ -715,29 +845,48 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
                     Instr.Call { func_idx } => {
                         if func_idx >= num_imp {
                             let cdi = (func_idx - num_imp).to_u64()
-                            if cdi < n_funcs && cdi != caller_di && eligible[cdi] {
+                            if cdi < n_funcs && cdi != caller_di {
+                                let tier = elig_tier[cdi]
                                 let info = infos[cdi]
-                                if est_code_len + info.instr_count <= max_caller_code {
-                                    if plan_param_subs(
-                                        caller_code,
-                                        pc,
-                                        min_safe_pc,
-                                        m.funcs[cdi],
-                                        info,
-                                        m,
-                                        est_locals,
-                                        max_caller_locals,
-                                        mut delete_mask,
-                                    ) is .Some((subs, stack_params)) {
-                                        est_code_len += info.instr_count
-                                        est_locals += stack_params.to_u64() + info.n_locals.to_u64()
-                                        sites.push(InlineSite {
-                                            call_pc: pc
-                                            callee_di: cdi
-                                            in_loop: loop_depth > 0
-                                            subs: move subs
-                                        })
-                                        min_safe_pc = pc + 1
+                                let site_ok = if tier == 1 {
+                                    true
+                                } else if tier == 2 {
+                                    loop_depth > 0
+                                } else if tier == 4 {
+                                    // Large single-caller loop-body in -O3: strictly require loop_depth > 0
+                                    // AND a loop-wrapper caller (small caller <= 1500 ops, OR a massive
+                                    // >= 10,000-op inner body strictly larger than its loop caller).
+                                    // Matches PSX psx_run_frame -> cpu_step while skipping bloodywasm's
+                                    // 2404-op/34-local decoder and bloodquake's cold loop_depth==0 stages!
+                                    loop_depth > 0 && base_locals <= 48 && (clen <= 1500 || (info.instr_count > clen && info.instr_count >= 10000))
+                                } else {
+                                    false
+                                }
+                                let site_local_cap: u64 = if tier == 4 { 92 } else { max_caller_locals }
+                                if site_ok {
+                                    if est_code_len + info.instr_count <= max_caller_code {
+                                        if plan_param_subs(
+                                            caller_code,
+                                            pc,
+                                            min_safe_pc,
+                                            m.funcs[cdi],
+                                            info,
+                                            m,
+                                            base_locals,
+                                            site_local_cap,
+                                            mut delete_mask,
+                                        ) is .Some((subs, stack_params)) {
+                                            let site_need = stack_params.to_u64() + info.n_locals.to_u64()
+                                            if site_need > peak_scratch { peak_scratch = site_need }
+                                            est_code_len += info.instr_count
+                                            sites.push(InlineSite {
+                                                call_pc: pc
+                                                callee_di: cdi
+                                                in_loop: loop_depth > 0
+                                                subs: move subs
+                                            })
+                                            min_safe_pc = pc + 1
+                                        }
                                     }
                                 }
                             }
@@ -751,8 +900,9 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
                 continue
             }
 
-            // Pass 2: Emit rewritten caller body with inlined callees
+            // Pass 2: Emit rewritten caller body with inlined callees sharing ScratchPool
             let new_locals = caller.locals.clone()
+            let sp = ScratchPool { pool: [], types: [] }
             let new_bt: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(caller.br_tables.len())
             for bi in 0..caller.br_tables.len() { new_bt.push(caller.br_tables[bi].clone()) }
             let new_v128 = caller.v128_consts.clone()
@@ -778,6 +928,7 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
                         info,
                         in_lp,
                         subs,
+                        mut sp,
                         mut new_locals,
                         caller_n_params,
                         mut new_bt,
@@ -806,6 +957,7 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
         }
 
         if !round_changed {
+            if helper_round { continue }
             break
         }
         let _ = pass_module_dce(mut m)

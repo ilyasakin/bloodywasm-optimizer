@@ -230,6 +230,13 @@ priv fn run_one_iteration(
         let ch = pass_devirt_rodata_ipsccp(mut m, lvl)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "devirt-rodata-ipsccp-post", before, cur_bytes, ch, rec)
+        // In -O3, immediately inline newly devirtualized targets before mem2reg/peephole/gvn-post
+        if ch && lvl == OptLevel.O3 {
+            let b2 = cur_bytes
+            let ch2 = pass_inlining(mut m, lvl)
+            if ch2 { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+            record_pass(mut passes, "inlining-post-devirt", b2, cur_bytes, ch2, rec)
+        }
     }
     {
         let before = cur_bytes
