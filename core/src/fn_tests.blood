@@ -1257,3 +1257,276 @@ test "fn_peephole bitfield masks rotate idiom and load sinking" {
     assert m_canon.funcs[0].code[3] == (Instr.I32Const { v: 5 })
     assert m_canon.funcs[0].code[4] == Instr.I32GtS
 }
+
+test "v3 overdrive mem2reg shrinkwrap bce load fusion branchless zbuf fill simd memchr" {
+    // 1. Cold-Branch Shadow-Stack `$sp` Shrink-Wrapping (`bloodpsx #54` / `bloodquake #205` shape):
+    //    `$frame` (local 1) is ONLY touched inside `if (param 0) { ... call 1 ... } end`!
+    //    Entry prologue & exit epilogue MUST sink INSIDE the `If` block!
+    let m_sw = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.GlobalGet { idx: 0 }
+        Instr.I32Const { v: 32 }
+        Instr.I32Sub
+        Instr.LocalTee { idx: 1 }
+        Instr.GlobalSet { idx: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.If { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 8 }
+        Instr.I32Add
+        Instr.Call { func_idx: 1 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 32 }
+        Instr.I32Add
+        Instr.GlobalSet { idx: 0 }
+        Instr.I32Const { v: 0 }
+        Instr.End
+    ])
+    m_sw.types.push(FuncType { params: [ValType.I32], results: [] })
+    m_sw.memories[0] = Limits { min: 2, max: .Some(16), shared: false, memory64: false }
+    m_sw.globals.push(GlobalDef {
+        val_type: ValType.I32
+        mutable: true
+        init: [Instr.I32Const { v: 65536 }, Instr.End]
+    })
+    m_sw.funcs.push(FuncBody {
+        type_idx: 1
+        locals: []
+        code: [
+            Instr.LocalGet { idx: 0 }
+            Instr.I32Const { v: 99 }
+            Instr.I32Store { align: 2, offset: 0 }
+            Instr.End
+        ]
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    })
+    assert pass_mem2reg(mut m_sw, OptLevel.O3)
+    // Entry instruction 0 MUST now be `LocalGet { idx: 0 }` (NOT `GlobalGet { idx: 0 }`)!
+    assert m_sw.funcs[0].code[0] == (Instr.LocalGet { idx: 0 })
+    assert m_sw.funcs[0].code[1] == (Instr.If { bt: BlockType.Empty })
+    assert m_sw.funcs[0].code[2] == (Instr.GlobalGet { idx: 0 })
+
+    // 2. 4-Byte Adjacent `i64.load8_u` Coalescing (`blooddoom #42` shape) + Idempotency:
+    let m_f4 = make_test_module([ValType.I32, ValType.I64, ValType.I64], [ValType.I64], [], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I64Load8U { align: 0, offset: 0 }
+        Instr.I64Xor
+        Instr.I64Const { v: 1099511628211 }
+        Instr.I64Mul
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Add
+        Instr.I64Load8U { align: 0, offset: 0 }
+        Instr.I64Xor
+        Instr.I64Const { v: 1099511628211 }
+        Instr.I64Mul
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 2 }
+        Instr.I32Add
+        Instr.I64Load8U { align: 0, offset: 0 }
+        Instr.I64Xor
+        Instr.I64Const { v: 1099511628211 }
+        Instr.I64Mul
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 3 }
+        Instr.I32Add
+        Instr.I64Load8U { align: 0, offset: 0 }
+        Instr.I64Xor
+        Instr.I64Const { v: 1099511628211 }
+        Instr.I64Mul
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 4 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 0 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I64Const { v: -4 }
+        Instr.I64Add
+        Instr.LocalTee { idx: 2 }
+        Instr.I64Const { v: 0 }
+        Instr.I64Ne
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    m_f4.memories[0] = Limits { min: 1, max: .None, shared: false, memory64: false }
+    assert pass_bce_and_load_store_fusion(mut m_f4, OptLevel.O3)
+    let has_load32 = for op in m_f4.funcs[0].code {
+        if op == (Instr.I64Load32U { align: 0, offset: 0 }) { break true }
+    } else { false }
+    assert has_load32
+    // Idempotency: second call MUST return false (no double-wrapping!)
+    assert !pass_bce_and_load_store_fusion(mut m_f4, OptLevel.O3)
+
+    // 3. Branchless Memory-Update If-Conversion (`bloodquake #210` Z-buffer loop shape):
+    let m_zbuf = make_test_module([ValType.I32, ValType.F32, ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalTee { idx: 3 }
+        Instr.F32Load { align: 2, offset: 0 }
+        Instr.F32Gt
+        Instr.If { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 3 }
+        Instr.LocalGet { idx: 1 }
+        Instr.F32Store { align: 2, offset: 0 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Or
+        Instr.LocalSet { idx: 2 }
+        Instr.End
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 4 }
+        Instr.I32Add
+        Instr.LocalTee { idx: 0 }
+        Instr.I32Const { v: 64 }
+        Instr.I32LtU
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.LocalGet { idx: 2 }
+        Instr.End
+    ])
+    m_zbuf.memories[0] = Limits { min: 1, max: .Some(2), shared: false, memory64: false }
+    assert pass_loop_sroa_and_simd(mut m_zbuf, OptLevel.O3)
+    let has_if_z = for op in m_zbuf.funcs[0].code {
+        if op is Instr.If { .. } { break true }
+    } else { false }
+    assert !has_if_z
+
+    // 4. Scalar Fill Loop -> `memory.fill` (`bloodpdf` 352B zero loop shape):
+    let m_fill = make_test_module([ValType.I32], [], [ValType.I32], [
+        Instr.I32Const { v: 0 }
+        Instr.LocalSet { idx: 1 }
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 352 }
+        Instr.I32Ne
+        Instr.If { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Add
+        Instr.I64Const { v: 0 }
+        Instr.I64Store { align: 3, offset: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 8 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 1 }
+        Instr.Br { depth: 1 }
+        Instr.End
+        Instr.End
+        Instr.End
+    ])
+    m_fill.memories[0] = Limits { min: 1, max: .Some(4), shared: false, memory64: false }
+    assert pass_loop_sroa_and_simd(mut m_fill, OptLevel.Oz)
+    let has_mfill = for op in m_fill.funcs[0].code {
+        if op == (Instr.MemoryFill { mem_idx: 0 }) { break true }
+    } else { false }
+    assert has_mfill
+
+    // 5. SIMD128 16-Byte `memchr` Vectorization (`bloodpdf #15` Loop `@2` shape) + Idempotency:
+    let m_mc = make_test_module([ValType.I32, ValType.I64], [ValType.I32], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Eqz
+        Instr.I32Eqz
+        Instr.If { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Const { v: 1 }
+        Instr.I64Sub
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load8U { align: 0, offset: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 0 }
+        Instr.I32Const { v: 59 }
+        Instr.I32Ne
+        Instr.BrIf { depth: 1 }
+        Instr.Br { depth: 2 }
+        Instr.End
+        Instr.End
+        Instr.I32Const { v: 0 }
+        Instr.Return
+        Instr.End
+        Instr.I32Const { v: 1 }
+        Instr.End
+    ])
+    m_mc.memories[0] = Limits { min: 1, max: .None, shared: false, memory64: false }
+    assert pass_loop_sroa_and_simd(mut m_mc, OptLevel.O3)
+    let has_bitmask = for op in m_mc.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_I8X16_BITMASK }) { break true }
+    } else { false }
+    assert has_bitmask
+    // Idempotency: second call MUST return false!
+    assert !pass_loop_sroa_and_simd(mut m_mc, OptLevel.O3)
+
+    // 6. Countdown `0x80` i64 fill loop -> `memory.fill` (`bloodywasm` shape) + idempotency:
+    let m_cdf = make_test_module([ValType.I32, ValType.I64], [], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Eqz
+        Instr.BrIf { depth: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I64Const { v: -9187201950435737472 }
+        Instr.I64Store { align: 3, offset: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Const { v: -1 }
+        Instr.I64Add
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 8 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 0 }
+        Instr.Br { depth: 0 }
+        Instr.End
+        Instr.End
+        Instr.End
+    ])
+    assert pass_loop_sroa_and_simd(mut m_cdf, OptLevel.O3)
+    let has_cdf = for op in m_cdf.funcs[0].code {
+        if op == (Instr.MemoryFill { mem_idx: 0 }) { break true }
+    } else { false }
+    assert has_cdf
+    assert !pass_loop_sroa_and_simd(mut m_cdf, OptLevel.O3)
+
+    // 7. Forward `i32` word copy loop -> `memory.copy` (`bloodpsx` shape) + idempotency:
+    let m_cp = make_test_module([ValType.I32, ValType.I32, ValType.I64], [], [], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Load { align: 2, offset: 0 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 4 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 4 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 0 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I64Const { v: -1 }
+        Instr.I64Add
+        Instr.LocalTee { idx: 2 }
+        Instr.I64Const { v: 0 }
+        Instr.I64Ne
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_loop_sroa_and_simd(mut m_cp, OptLevel.O3)
+    let has_mcp = for op in m_cp.funcs[0].code {
+        if op == (Instr.MemoryCopy { dst_mem: 0, src_mem: 0 }) { break true }
+    } else { false }
+    assert has_mcp
+    assert !pass_loop_sroa_and_simd(mut m_cp, OptLevel.O3)
+}

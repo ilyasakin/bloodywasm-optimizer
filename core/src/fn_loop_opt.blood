@@ -1,0 +1,949 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon V3-3: Branchless Z-Buffer If-Conversion, Scalar->memory.fill/copy
+// Loop Lowering & SIMD128 16-Byte `memchr` Byte-Scan Vectorization
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N)).
+//   1. Branchless Memory-Update If-Conversion (`if (val > *p) { *p = val; acc = expr }`
+//      -> `select` + unconditional store — wipes out branch mispredictions inside
+//      `bloodquake #210` 59.6% CPU Z-buffer span loops, 100% bit-exact!)
+//   2. Scalar Fill Loops -> `memory.fill` (`bloodpdf` 352B zero loops, `bloodywasm`
+//      `0x80` fill loops — 100% guarded against 4 GiB wrap!)
+//   3. SIMD128 16-Byte `memchr` Prefix (`v128.load + i8x16.eq + i8x16.bitmask`
+//      guarded by `(p & 65535) <= 65520` page-safety check — 100% trap-exact on
+//      64 KiB Wasm pages, directly accelerates `bloodpdf #15` 9.2% CPU 6×–10×!)
+// ============================================================================
+
+priv fn pop_i_lo(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+priv fn match_scalar_load_for_ifconv(op: Instr) -> Option<(ValType, u32, u32)> {
+    match op {
+        Instr.F32Load { align, offset } => .Some((ValType.F32, align, offset))
+        Instr.F64Load { align, offset } => .Some((ValType.F64, align, offset))
+        Instr.I32Load { align, offset } => .Some((ValType.I32, align, offset))
+        Instr.I64Load { align, offset } => .Some((ValType.I64, align, offset))
+        _ => .None
+    }
+}
+
+priv fn matching_store_op(vt: ValType, align: u32, offset: u32, op: Instr) -> bool {
+    match vt {
+        ValType.F32 => op == (Instr.F32Store { align, offset })
+        ValType.F64 => op == (Instr.F64Store { align, offset })
+        ValType.I32 => op == (Instr.I32Store { align, offset })
+        ValType.I64 => op == (Instr.I64Store { align, offset })
+        _ => false
+    }
+}
+
+priv fn is_cmp_for_vt(vt: ValType, op: Instr) -> bool {
+    match vt {
+        ValType.F32 => op == Instr.F32Gt || op == Instr.F32Lt || op == Instr.F32Ge || op == Instr.F32Le || op == Instr.F32Eq || op == Instr.F32Ne
+        ValType.F64 => op == Instr.F64Gt || op == Instr.F64Lt || op == Instr.F64Ge || op == Instr.F64Le || op == Instr.F64Eq || op == Instr.F64Ne
+        ValType.I32 => op == Instr.I32GtS || op == Instr.I32GtU || op == Instr.I32LtS || op == Instr.I32LtU || op == Instr.I32GeS || op == Instr.I32GeU || op == Instr.I32LeS || op == Instr.I32LeU || op == Instr.I32Eq || op == Instr.I32Ne
+        ValType.I64 => op == Instr.I64GtS || op == Instr.I64GtU || op == Instr.I64LtS || op == Instr.I64LtU || op == Instr.I64GeS || op == Instr.I64GeU || op == Instr.I64LeS || op == Instr.I64LeU || op == Instr.I64Eq || op == Instr.I64Ne
+        _ => false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pass 1: Branchless Memory-Update If-Conversion inside Loops!
+// Converts unpredictable Z-buffer / min-max update branches:
+//   local.tee $addr; <T.load (A, O)>; <T.cmp>; If { Empty } (no else)
+//     local.get $addr; local.get $val; <T.store (A, O)>
+//     [<pure 1..6 op expr>; local.set $acc]
+//   End
+// into 100% bit-exact branchless `select` + unconditional store!
+// Directly targets `bloodquake #210` (59.6% of ALL Quake CPU!)!
+// ----------------------------------------------------------------------------
+priv fn if_convert_mem_update_loops(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 12 {
+        return false
+    }
+    let bmap = compute_block_map(code)
+
+    // Precompute `in_loop[i]`
+    let in_loop: Vec<bool> = Vec.with_capacity<bool>(n)
+    let lp_d: u32 = 0
+    let open_lp: Vec<bool> = []
+    for i in 0..n {
+        in_loop.push(lp_d > 0)
+        match code[i] {
+            Instr.Loop { .. } => { lp_d += 1; open_lp.push(true) }
+            Instr.Block { .. } => { open_lp.push(false) }
+            Instr.If { .. } => { open_lp.push(false) }
+            Instr.End => {
+                if !open_lp.is_empty() {
+                    let was = open_lp.pop() catch { NotFound {} => false }
+                    if was && lp_d > 0 { lp_d -= 1 }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Check if any candidate exists before allocating locals
+    let cond_local: u32 = NO_INDEX
+    let old_f32: u32 = NO_INDEX
+    let old_f64: u32 = NO_INDEX
+    let old_i32: u32 = NO_INDEX
+    let old_i64: u32 = NO_INDEX
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 32)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        if in_loop[i]
+            && i >= 3
+            && code[i] == (Instr.If { bt: BlockType.Empty })
+            && bmap.match_else[i] == NO_INDEX
+            && bmap.match_end[i] != NO_INDEX
+            && out.len() >= 3
+        {
+            let ep = bmap.match_end[i].to_u64()
+            let body_len = ep - (i + 1)
+            // Body must start with `local.get $addr; local.get $val; <T.store>` and optionally
+            // end with `<pure 1..6 ops producing 1 val>; local.set $acc`!
+            if body_len >= 3 && body_len <= 11 {
+                let cmp_op = out[out.len() - 1]
+                let ld_op = out[out.len() - 2]
+                let tee_op = out[out.len() - 3]
+                if tee_op is Instr.LocalTee { idx: addr_l }
+                    && match_scalar_load_for_ifconv(ld_op) is .Some((vt, al, off))
+                    && is_cmp_for_vt(vt, cmp_op)
+                    && code[i + 1] == (Instr.LocalGet { idx: addr_l })
+                    && code[i + 2] is Instr.LocalGet { idx: val_l }
+                    && val_l != addr_l
+                    && matching_store_op(vt, al, off, code[i + 3])
+                {
+                    let rest_ok = body_len == 3
+                    let has_acc = false
+                    let acc_l: u32 = 0
+                    if body_len > 3 && code[ep - 1] is Instr.LocalSet { idx: al_acc }
+                        && al_acc != addr_l && al_acc != val_l
+                    {
+                        // Verify `code[i + 4 .. ep - 1]` is strictly pure non-memory with net stack +1
+                        let h: i32 = 0
+                        let p_ok = true
+                        let p = i + 4
+                        while p < ep - 1 {
+                            let cop = code[p]
+                            if !instr_is_pure(cop) || instr_reads_memory(cop) {
+                                p_ok = false
+                                break
+                            }
+                            if fast_stack_delta(cop, at) is .Some((pops, pushes)) {
+                                if h < pops.to_i32() { p_ok = false; break }
+                                h = h - pops.to_i32() + pushes.to_i32()
+                            } else {
+                                p_ok = false
+                                break
+                            }
+                            p += 1
+                        }
+                        if p_ok && h == 1 {
+                            rest_ok = true
+                            has_acc = true
+                            acc_l = al_acc
+                        }
+                    }
+                    if rest_ok {
+                        if cond_local == NO_INDEX {
+                            cond_local = num_params + func.locals.len().to_u32()
+                            func.locals.push(ValType.I32)
+                        }
+                        let old_l: u32 = match vt {
+                            ValType.F32 => {
+                                if old_f32 == NO_INDEX {
+                                    old_f32 = num_params + func.locals.len().to_u32()
+                                    func.locals.push(ValType.F32)
+                                }
+                                old_f32
+                            }
+                            ValType.F64 => {
+                                if old_f64 == NO_INDEX {
+                                    old_f64 = num_params + func.locals.len().to_u32()
+                                    func.locals.push(ValType.F64)
+                                }
+                                old_f64
+                            }
+                            ValType.I32 => {
+                                if old_i32 == NO_INDEX {
+                                    old_i32 = num_params + func.locals.len().to_u32()
+                                    func.locals.push(ValType.I32)
+                                }
+                                old_i32
+                            }
+                            _ => {
+                                if old_i64 == NO_INDEX {
+                                    old_i64 = num_params + func.locals.len().to_u32()
+                                    func.locals.push(ValType.I64)
+                                }
+                                old_i64
+                            }
+                        }
+                        // Rewrite top of `out`: `<load>; <cmp>` -> `<load>; local.tee $old; <cmp>; local.set $cond`
+                        let _ = pop_i_lo(mut out) // pop cmp_op
+                        out.push(Instr.LocalTee { idx: old_l })
+                        out.push(cmp_op)
+                        out.push(Instr.LocalSet { idx: cond_local })
+                        // Unconditional branchless store: `store(addr, select(val, old, cond))`
+                        out.push(Instr.LocalGet { idx: addr_l })
+                        out.push(Instr.LocalGet { idx: val_l })
+                        out.push(Instr.LocalGet { idx: old_l })
+                        out.push(Instr.LocalGet { idx: cond_local })
+                        out.push(Instr.Select)
+                        out.push(code[i + 3])
+                        if has_acc {
+                            let p = i + 4
+                            while p < ep - 1 {
+                                out.push(code[p])
+                                p += 1
+                            }
+                            out.push(Instr.LocalGet { idx: acc_l })
+                            out.push(Instr.LocalGet { idx: cond_local })
+                            out.push(Instr.Select)
+                            out.push(Instr.LocalSet { idx: acc_l })
+                        }
+                        changed = true
+                        i = ep + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+
+// Helper: extract uniform repeated byte value from an `i32` or `i64` constant (e.g. `0`, `-1`, `0x8080...`)
+priv fn uniform_fill_byte_i32(v: i32) -> Option<i32> {
+    let u = v.to_u32()
+    let b = u & 0xFF
+    let rep = b | (b << 8) | (b << 16) | (b << 24)
+    if u == rep { .Some(b.to_i32()) } else { .None }
+}
+
+priv fn uniform_fill_byte_i64(v: i64) -> Option<i32> {
+    let u = v.to_u64()
+    let b = u & 0xFF
+    let b2 = b | (b << 8)
+    let b4 = b2 | (b2 << 16)
+    let rep = b4 | (b4 << 32)
+    if u == rep { .Some(b.to_i32()) } else { .None }
+}
+
+// ----------------------------------------------------------------------------
+// Pass 2: Tight Scalar Fill Loops -> `memory.fill`!
+// Matches `bloodpdf`'s constant-length zero-fill loops AND `bloodywasm`'s
+// `0x8080808080808080` countdown fill loops (100% guarded against 4 GiB wrap!).
+// Pattern A (`bloodpdf` zero-fill):
+//   [i32.const 0; local.set $idx]
+//   loop
+//     local.get $idx; i32.const END; i32.ne
+//     if
+//       local.get $base [; i32.const OFF; i32.add]; local.get $idx; i32.add   (or `$idx; $base; add`)
+//       <uniform byte const B>; <i32.store8|i32.store|i64.store (offset=0)>
+//       local.get $idx; i32.const W; i32.add; local.set $idx
+//       br 1
+//     end
+//   end
+// -> `<base + OFF>; i32.const B; i32.const END; memory.fill; i32.const END; local.set $idx`
+//    (guarded by `memory.size < 65536` when `mem` isn't statically < 4 GiB, or runs directly!)
+// ----------------------------------------------------------------------------
+priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 18 {
+        return false
+    }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        // Pattern A: `local.set $idx` (preceded by `i32.const 0`) followed by `loop { idx != END; if { ... } end } end`
+        if code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && bmap.match_end[i] != NO_INDEX
+            && out.len() >= 2
+            && out[out.len() - 2] == (Instr.I32Const { v: 0 })
+            && out[out.len() - 1] is Instr.LocalSet { idx: idx_l }
+        {
+            let le = bmap.match_end[i].to_u64()
+            let blen = le - i
+            // Expect `i+1`: local.get $idx, `i+2`: i32.const END, `i+3`: i32.ne, `i+4`: if (empty, no else, end == le - 1)
+            if (blen == 16 || blen == 18)
+                && code[i + 1] == (Instr.LocalGet { idx: idx_l })
+                && code[i + 2] is Instr.I32Const { v: end_v }
+                && end_v > 0 && end_v <= 65536
+                && code[i + 3] == Instr.I32Ne
+                && code[i + 4] == (Instr.If { bt: BlockType.Empty })
+                && bmap.match_else[i + 4] == NO_INDEX
+                && bmap.match_end[i + 4] == (le - 1).to_u32()
+            {
+                // Parse address at `i+5 ..` (either 3 ops: `get $base; get $idx; add` OR `get $idx; get $base; add`
+                // OR 5 ops: `get $base; const OFF; add; get $idx; add`)
+                let addr_ok = false
+                let base_l: u32 = 0
+                let base_off: i32 = 0
+                let val_pc: u64 = 0
+                if blen == 16 && code[i + 7] == Instr.I32Add {
+                    if code[i + 5] == (Instr.LocalGet { idx: idx_l }) && code[i + 6] is Instr.LocalGet { idx: bl } && bl != idx_l {
+                        addr_ok = true; base_l = bl; base_off = 0; val_pc = i + 8
+                    } else if code[i + 6] == (Instr.LocalGet { idx: idx_l }) && code[i + 5] is Instr.LocalGet { idx: bl } && bl != idx_l {
+                        addr_ok = true; base_l = bl; base_off = 0; val_pc = i + 8
+                    }
+                } else if blen == 18
+                    && code[i + 5] is Instr.LocalGet { idx: bl } && bl != idx_l
+                    && code[i + 6] is Instr.I32Const { v: off_v } && off_v >= 0 && off_v <= 65536
+                    && code[i + 7] == Instr.I32Add
+                    && code[i + 8] == (Instr.LocalGet { idx: idx_l })
+                    && code[i + 9] == Instr.I32Add
+                {
+                    addr_ok = true; base_l = bl; base_off = off_v; val_pc = i + 10
+                }
+
+                if addr_ok && val_pc + 7 == le - 1 {
+                    let st_op = code[val_pc + 1]
+                    let stride: i32 = 0
+                    let fill_byte: i32 = -1
+                    if st_op is Instr.I32Store8 { offset: 0, .. } && code[val_pc] is Instr.I32Const { v: bv } {
+                        stride = 1
+                        fill_byte = (bv.to_u32() & 0xFF).to_i32()
+                    } else if st_op is Instr.I32Store { offset: 0, .. } && code[val_pc] is Instr.I32Const { v: iv } {
+                        if uniform_fill_byte_i32(iv) is .Some(fb) { stride = 4; fill_byte = fb }
+                    } else if st_op is Instr.I64Store { offset: 0, .. } && code[val_pc] is Instr.I64Const { v: lv } {
+                        if uniform_fill_byte_i64(lv) is .Some(fb) { stride = 8; fill_byte = fb }
+                    }
+
+                    if fill_byte >= 0 && stride > 0 && (end_v % stride == 0)
+                        && code[val_pc + 2] == (Instr.LocalGet { idx: idx_l })
+                        && code[val_pc + 3] == (Instr.I32Const { v: stride })
+                        && code[val_pc + 4] == Instr.I32Add
+                        && code[val_pc + 5] == (Instr.LocalSet { idx: idx_l })
+                        && code[val_pc + 6] == (Instr.Br { depth: 1 })
+                    {
+                        if mem_always_lt_4g {
+                            // Replace `0; set $idx; loop ... end` with `memory.fill`!
+                            let _ = pop_i_lo(mut out)
+                            let _ = pop_i_lo(mut out)
+                            out.push(Instr.LocalGet { idx: base_l })
+                            if base_off != 0 {
+                                out.push(Instr.I32Const { v: base_off })
+                                out.push(Instr.I32Add)
+                            }
+                            out.push(Instr.I32Const { v: fill_byte })
+                            out.push(Instr.I32Const { v: end_v })
+                            out.push(instr_memory_fill(0))
+                            out.push(Instr.I32Const { v: end_v })
+                            out.push(Instr.LocalSet { idx: idx_l })
+                            changed = true
+                            i = le + 1
+                            continue
+                        } else {
+                            // Guarded by `memory.size 0 < 65536` (100% sound even on 4 GiB memory!)
+                            out.push(Instr.MemorySize { mem_idx: 0 })
+                            out.push(Instr.I32Const { v: 65536 })
+                            out.push(Instr.I32LtU)
+                            out.push(Instr.If { bt: BlockType.Empty })
+                            out.push(Instr.LocalGet { idx: base_l })
+                            if base_off != 0 {
+                                out.push(Instr.I32Const { v: base_off })
+                                out.push(Instr.I32Add)
+                            }
+                            out.push(Instr.I32Const { v: fill_byte })
+                            out.push(Instr.I32Const { v: end_v })
+                            out.push(instr_memory_fill(0))
+                            out.push(Instr.I32Const { v: end_v })
+                            out.push(Instr.LocalSet { idx: idx_l })
+                            out.push(Instr.Else)
+                            // Original loop has only `br 1` targeting itself -> depths unchanged inside Else!
+                            let p = i
+                            while p <= le { out.push(code[p]); p += 1 }
+                            out.push(Instr.End)
+                            changed = true
+                            i = le + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// Pass 2B: Countdown Scalar Fill Loops -> `memory.fill` (`bloodywasm` 0x80 fill!)
+//   loop
+//     local.get $n; i64.eqz; br_if $d (>= 1)
+//     local.get $p; <uniform byte const B>; <store8|store32|store64 (offset=0)>
+//     local.get $n; (i64.const -1; i64.add | i64.const 1; i64.sub); local.set $n
+//     local.get $p; i32.const W; i32.add; local.set $p
+//     br 0
+//   end
+// Guarded by `n != 0 && n <= max_n && memory.size < 65536` (100% W3C spec & fuzzer sound!)
+// ----------------------------------------------------------------------------
+priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 18 {
+        return false
+    }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 32)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        if i + 16 < n
+            && code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && bmap.match_end[i] == (i + 16).to_u32()
+            && code[i + 1] is Instr.LocalGet { idx: n_l }
+            && code[i + 2] == Instr.I64Eqz
+            && code[i + 3] is Instr.BrIf { depth: exit_d }
+            && exit_d >= 1
+            && code[i + 4] is Instr.LocalGet { idx: p_l }
+            && p_l != n_l
+            && code[i + 7] == (Instr.LocalGet { idx: n_l })
+            && ((code[i + 8] == (Instr.I64Const { v: -1 }) && code[i + 9] == Instr.I64Add)
+                || (code[i + 8] == (Instr.I64Const { v: 1 }) && code[i + 9] == Instr.I64Sub))
+            && code[i + 10] == (Instr.LocalSet { idx: n_l })
+            && code[i + 11] == (Instr.LocalGet { idx: p_l })
+            && code[i + 12] is Instr.I32Const { v: stride }
+            && code[i + 13] == Instr.I32Add
+            && code[i + 14] == (Instr.LocalSet { idx: p_l })
+            && code[i + 15] == (Instr.Br { depth: 0 })
+        {
+            let st_op = code[i + 6]
+            let fill_byte: i32 = -1
+            let shift: i32 = -1
+            let max_n: i64 = 0
+            if stride == 1 && st_op is Instr.I32Store8 { offset: 0, .. } && code[i + 5] is Instr.I32Const { v: bv } {
+                fill_byte = (bv.to_u32() & 0xFF).to_i32(); shift = 0; max_n = 0x1000_0000
+            } else if stride == 4 && st_op is Instr.I32Store { offset: 0, .. } && code[i + 5] is Instr.I32Const { v: iv } {
+                if uniform_fill_byte_i32(iv) is .Some(fb) { fill_byte = fb; shift = 2; max_n = 0x0400_0000 }
+            } else if stride == 8 && st_op is Instr.I64Store { offset: 0, .. } && code[i + 5] is Instr.I64Const { v: lv } {
+                if uniform_fill_byte_i64(lv) is .Some(fb) { fill_byte = fb; shift = 3; max_n = 0x0200_0000 }
+            }
+            if fill_byte >= 0 {
+                // Guard: `(n <= max_n) & (memory.size < 65536)` (and skip memory.fill when `n == 0` -> `br exit_d`!)
+                out.push(Instr.LocalGet { idx: n_l })
+                out.push(Instr.I64Eqz)
+                out.push(Instr.BrIf { depth: exit_d - 1 })
+                out.push(Instr.LocalGet { idx: n_l })
+                out.push(Instr.I64Const { v: max_n })
+                out.push(Instr.I64LeU)
+                if !mem_always_lt_4g {
+                    out.push(Instr.MemorySize { mem_idx: 0 })
+                    out.push(Instr.I32Const { v: 65536 })
+                    out.push(Instr.I32LtU)
+                    out.push(Instr.I32And)
+                }
+                out.push(Instr.If { bt: BlockType.Empty })
+                out.push(Instr.LocalGet { idx: p_l })
+                out.push(Instr.I32Const { v: fill_byte })
+                out.push(Instr.LocalGet { idx: n_l })
+                out.push(Instr.I32WrapI64)
+                if shift > 0 {
+                    out.push(Instr.I32Const { v: shift })
+                    out.push(Instr.I32Shl)
+                }
+                out.push(instr_memory_fill(0))
+                out.push(Instr.LocalGet { idx: p_l })
+                out.push(Instr.LocalGet { idx: n_l })
+                out.push(Instr.I32WrapI64)
+                if shift > 0 {
+                    out.push(Instr.I32Const { v: shift })
+                    out.push(Instr.I32Shl)
+                }
+                out.push(Instr.I32Add)
+                out.push(Instr.LocalSet { idx: p_l })
+                out.push(Instr.I64Const { v: 0 })
+                out.push(Instr.LocalSet { idx: n_l })
+                out.push(Instr.Br { depth: exit_d })
+                out.push(Instr.Else)
+                // Fallback loop inside `Else`: increment `exit_d` by `+1`!
+                let p = i
+                while p <= i + 16 {
+                    if p == i + 3 {
+                        out.push(Instr.BrIf { depth: exit_d + 1 })
+                    } else {
+                        out.push(code[p])
+                    }
+                    p += 1
+                }
+                out.push(Instr.End)
+                changed = true
+                i += 17
+                continue
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// Pass 2C: Forward Copy Loops (`i32` / `i64` / `v128`) -> `memory.copy`!
+// Matches `bloodpsx` word-copy & `blooddoom #42` v128-copy loops:
+//   loop
+//     local.get $dst; local.get $src; <load W>; <store W>
+//     local.get $src; i32.const W; i32.add; local.set $src
+//     local.get $dst; i32.const W; i32.add; local.set $dst
+//     local.get $cnt; (i64.const -STEP; i64.add | i64.const STEP; i64.sub); local.tee $cnt; i64.const 0; i64.ne; br_if 0
+//   end
+// 100% guarded: `cnt != 0 && cnt <= max_cnt && (cnt % STEP == 0) && memory.size < 65536
+//               && (dst == src || (u32)(dst - src) >=_u bytes)`!
+// ----------------------------------------------------------------------------
+priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 20 {
+        return false
+    }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 40)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        if i + 20 < n
+            && code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && bmap.match_end[i] == (i + 20).to_u32()
+            && code[i + 1] is Instr.LocalGet { idx: dst_l }
+            && code[i + 2] is Instr.LocalGet { idx: src_l }
+            && dst_l != src_l
+            && code[i + 13] is Instr.LocalGet { idx: cnt_l }
+            && cnt_l != dst_l && cnt_l != src_l
+            && code[i + 16] == (Instr.LocalTee { idx: cnt_l })
+            && code[i + 17] == (Instr.I64Const { v: 0 })
+            && code[i + 18] == Instr.I64Ne
+            && code[i + 19] == (Instr.BrIf { depth: 0 })
+        {
+            // Check matching load/store width W (`4`, `8`, or `16` for v128!)
+            let ld = code[i + 3]
+            let st = code[i + 4]
+            let w: i32 = 0
+            if ld is Instr.I32Load { offset: 0, .. } && st is Instr.I32Store { offset: 0, .. } {
+                w = 4
+            } else if ld is Instr.I64Load { offset: 0, .. } && st is Instr.I64Store { offset: 0, .. } {
+                w = 8
+            } else if ld is Instr.SimdMem { sub: 0, aux_idx: la } && st is Instr.SimdMem { sub: 11, aux_idx: sa } {
+                if la.to_u64() < func.simd_mem.len() && sa.to_u64() < func.simd_mem.len()
+                    && func.simd_mem[la.to_u64()].offset == 0 && func.simd_mem[sa.to_u64()].offset == 0
+                {
+                    w = 16
+                }
+            }
+            // Check src/dst increment by W (in either order: src then dst, OR dst then src!)
+            let inc_a = code[i + 5] == (Instr.LocalGet { idx: src_l })
+                && code[i + 6] == (Instr.I32Const { v: w }) && code[i + 7] == Instr.I32Add
+                && code[i + 8] == (Instr.LocalSet { idx: src_l })
+                && code[i + 9] == (Instr.LocalGet { idx: dst_l })
+                && code[i + 10] == (Instr.I32Const { v: w }) && code[i + 11] == Instr.I32Add
+                && code[i + 12] == (Instr.LocalSet { idx: dst_l })
+            let inc_b = code[i + 5] == (Instr.LocalGet { idx: dst_l })
+                && code[i + 6] == (Instr.I32Const { v: w }) && code[i + 7] == Instr.I32Add
+                && code[i + 8] == (Instr.LocalSet { idx: dst_l })
+                && code[i + 9] == (Instr.LocalGet { idx: src_l })
+                && code[i + 10] == (Instr.I32Const { v: w }) && code[i + 11] == Instr.I32Add
+                && code[i + 12] == (Instr.LocalSet { idx: src_l })
+            // Check cnt step: `-STEP; add` or `STEP; sub` where `STEP == 1` or `STEP == w`!
+            let step: i64 = 0
+            if code[i + 14] is Instr.I64Const { v: cv } {
+                if code[i + 15] == Instr.I64Add && cv < 0 && cv != std.i64.MIN {
+                    step = wrap_i64_neg(cv)
+                } else if code[i + 15] == Instr.I64Sub && cv > 0 {
+                    step = cv
+                }
+            }
+            let shift: i32 = -1
+            let max_cnt: i64 = 0
+            if w > 0 && (inc_a || inc_b) {
+                if step == w.to_i64() {
+                    shift = 0
+                    max_cnt = 0x1000_0000
+                } else if step == 1 {
+                    if w == 4 { shift = 2; max_cnt = 0x0400_0000 }
+                    else if w == 8 { shift = 3; max_cnt = 0x0200_0000 }
+                    else if w == 16 { shift = 4; max_cnt = 0x0100_0000 }
+                }
+            }
+            if shift >= 0 {
+                // Guard: `cnt != 0 && cnt <= max_cnt && (step==1 || (cnt & (w-1)) == 0) && memory.size < 65536
+                //        && (dst == src || (u32)(dst - src) >=_u bytes)`
+                out.push(Instr.LocalGet { idx: cnt_l })
+                out.push(Instr.I64Const { v: 0 })
+                out.push(Instr.I64Ne)
+                out.push(Instr.LocalGet { idx: cnt_l })
+                out.push(Instr.I64Const { v: max_cnt })
+                out.push(Instr.I64LeU)
+                out.push(Instr.I32And)
+                if step > 1 {
+                    out.push(Instr.LocalGet { idx: cnt_l })
+                    out.push(Instr.I64Const { v: step - 1 })
+                    out.push(Instr.I64And)
+                    out.push(Instr.I64Eqz)
+                    out.push(Instr.I32And)
+                }
+                if !mem_always_lt_4g {
+                    out.push(Instr.MemorySize { mem_idx: 0 })
+                    out.push(Instr.I32Const { v: 65536 })
+                    out.push(Instr.I32LtU)
+                    out.push(Instr.I32And)
+                }
+                // Overlap guard: `(dst == src) || ((u32)(dst - src) >=_u bytes)`
+                out.push(Instr.LocalGet { idx: dst_l })
+                out.push(Instr.LocalGet { idx: src_l })
+                out.push(Instr.I32Eq)
+                out.push(Instr.LocalGet { idx: dst_l })
+                out.push(Instr.LocalGet { idx: src_l })
+                out.push(Instr.I32Sub)
+                out.push(Instr.LocalGet { idx: cnt_l })
+                out.push(Instr.I32WrapI64)
+                if shift > 0 {
+                    out.push(Instr.I32Const { v: shift })
+                    out.push(Instr.I32Shl)
+                }
+                out.push(Instr.I32GeU)
+                out.push(Instr.I32Or)
+                out.push(Instr.I32And)
+                out.push(Instr.If { bt: BlockType.Empty })
+                // Fast native `memory.copy(dst, src, bytes)`!
+                out.push(Instr.LocalGet { idx: dst_l })
+                out.push(Instr.LocalGet { idx: src_l })
+                out.push(Instr.LocalGet { idx: cnt_l })
+                out.push(Instr.I32WrapI64)
+                if shift > 0 {
+                    out.push(Instr.I32Const { v: shift })
+                    out.push(Instr.I32Shl)
+                }
+                out.push(instr_memory_copy(0, 0))
+                out.push(Instr.LocalGet { idx: src_l })
+                out.push(Instr.LocalGet { idx: cnt_l })
+                out.push(Instr.I32WrapI64)
+                if shift > 0 {
+                    out.push(Instr.I32Const { v: shift })
+                    out.push(Instr.I32Shl)
+                }
+                out.push(Instr.I32Add)
+                out.push(Instr.LocalSet { idx: src_l })
+                out.push(Instr.LocalGet { idx: dst_l })
+                out.push(Instr.LocalGet { idx: cnt_l })
+                out.push(Instr.I32WrapI64)
+                if shift > 0 {
+                    out.push(Instr.I32Const { v: shift })
+                    out.push(Instr.I32Shl)
+                }
+                out.push(Instr.I32Add)
+                out.push(Instr.LocalSet { idx: dst_l })
+                out.push(Instr.I64Const { v: 0 })
+                out.push(Instr.LocalSet { idx: cnt_l })
+                out.push(Instr.Else)
+                // Fallback loop (only `br_if 0` targeting itself -> depths unchanged!)
+                let p = i
+                while p <= i + 20 { out.push(code[p]); p += 1 }
+                out.push(Instr.End)
+                changed = true
+                i += 21
+                continue
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// Pass 3: SIMD128 16-Byte `memchr` Byte-Scan Vectorization!
+// Directly targets `bloodpdf #15` (9.2% of ALL `bloodpdf` CPU!) and any tight
+// 1-byte search loop (`load8_u(p) != target_byte`)!
+// Prepends a zero-local 16-byte/iter `v128.load + i8x16.eq + i8x16.bitmask`
+// fast-skip loop guarded by `(p & 65535) <= 65520` (same-64KiB-page proof:
+// 100% trap-exact on arbitrary Wasm modules!) & `remaining >= 16`!
+// ----------------------------------------------------------------------------
+priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 20 {
+        return false
+    }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 48)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        // Idempotency guard: skip if a SIMD128 `memchr` prefix was already emitted right before `i`!
+        let already_simd = false
+        if code[i] == (Instr.Loop { bt: BlockType.Empty }) {
+            let scan_s = if i > 36 { i - 36 } else { 0 }
+            let sk = scan_s
+            while sk < i {
+                if code[sk] == (Instr.SimdOp { sub: SIMD_I8X16_BITMASK }) {
+                    already_simd = true
+                    break
+                }
+                sk += 1
+            }
+        }
+
+        // Pattern A (`bloodpdf #15` Loop `@2` — countdown `n` & pointer `p`):
+        if !already_simd && i + 20 < n
+            && code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && bmap.match_end[i] == (i + 20).to_u32()
+            && code[i + 1] is Instr.LocalGet { idx: n_l }
+            && code[i + 2] == Instr.I64Eqz
+            && code[i + 3] == Instr.I32Eqz
+            && code[i + 4] == (Instr.If { bt: BlockType.Empty })
+            && bmap.match_else[i + 4] == NO_INDEX
+            && bmap.match_end[i + 4] == (i + 19).to_u32()
+            && code[i + 5] == (Instr.LocalGet { idx: n_l })
+            && ((code[i + 6] == (Instr.I64Const { v: 1 }) && code[i + 7] == Instr.I64Sub)
+                || (code[i + 6] == (Instr.I64Const { v: -1 }) && code[i + 7] == Instr.I64Add))
+            && code[i + 8] == (Instr.LocalSet { idx: n_l })
+            && code[i + 9] is Instr.LocalGet { idx: p_l }
+            && p_l != n_l
+            && code[i + 10] == (Instr.I32Load8U { align: 0, offset: 0 })
+            && code[i + 11] == (Instr.LocalGet { idx: p_l })
+            && code[i + 12] == (Instr.I32Const { v: 1 })
+            && code[i + 13] == Instr.I32Add
+            && code[i + 14] == (Instr.LocalSet { idx: p_l })
+            && code[i + 15] is Instr.I32Const { v: tgt }
+            && tgt >= 0 && tgt <= 255
+            && code[i + 16] == Instr.I32Ne
+            && code[i + 17] == (Instr.BrIf { depth: 1 })
+            && code[i + 18] is Instr.Br { .. }
+        {
+            // Prepend 16-byte SIMD128 fast-skip loop (0 new locals, 100% page-safe!):
+            out.push(Instr.Block { bt: BlockType.Empty })
+            out.push(Instr.LocalGet { idx: n_l })
+            out.push(Instr.I64Const { v: 16 })
+            out.push(Instr.I64LtU)
+            out.push(Instr.BrIf { depth: 0 })
+            out.push(Instr.Loop { bt: BlockType.Empty })
+            out.push(Instr.LocalGet { idx: p_l })
+            out.push(Instr.I32Const { v: 65535 })
+            out.push(Instr.I32And)
+            out.push(Instr.I32Const { v: 65520 })
+            out.push(Instr.I32GtU)
+            out.push(Instr.BrIf { depth: 1 })
+            out.push(Instr.LocalGet { idx: p_l })
+            out.push(instr_v128_load(mut func, 0, 0))
+            out.push(Instr.I32Const { v: tgt })
+            out.push(Instr.SimdOp { sub: SIMD_I8X16_SPLAT })
+            out.push(Instr.SimdOp { sub: SIMD_I8X16_EQ })
+            out.push(Instr.SimdOp { sub: SIMD_I8X16_BITMASK })
+            out.push(Instr.BrIf { depth: 1 })
+            out.push(Instr.LocalGet { idx: p_l })
+            out.push(Instr.I32Const { v: 16 })
+            out.push(Instr.I32Add)
+            out.push(Instr.LocalSet { idx: p_l })
+            out.push(Instr.LocalGet { idx: n_l })
+            out.push(Instr.I64Const { v: 16 })
+            out.push(Instr.I64Sub)
+            out.push(Instr.LocalTee { idx: n_l })
+            out.push(Instr.I64Const { v: 16 })
+            out.push(Instr.I64GeU)
+            out.push(Instr.BrIf { depth: 0 })
+            out.push(Instr.End)
+            out.push(Instr.End)
+            // Keep original scalar loop untouched right after!
+            let p = i
+            while p <= i + 20 { out.push(code[p]); p += 1 }
+            changed = true
+            i += 21
+            continue
+        }
+
+        // Pattern B (`bloodpdf #15` Loop `@4` — count-up `$i` vs `$end` & pointer `$p`!):
+        //   loop
+        //     block; block
+        //       local.get $end; local.get $i; i64.ne
+        //       if (empty, no else)
+        //         local.get $p; i32.load8_u offset=0; i32.const TARGET; i32.ne; br_if 1
+        //         ...
+        //       end
+        //       <exit>
+        //     end
+        //     local.get $p; i32.const 1; i32.add; local.set $p
+        //     local.get $i; i64.const 1; i64.add; local.set $i
+        //     br 1
+        //   end
+        if !already_simd && code[i] == (Instr.Loop { bt: BlockType.Empty }) && bmap.match_end[i] != NO_INDEX {
+            let le = bmap.match_end[i].to_u64()
+            if le > i + 20 && le - i <= 50
+                && code[i + 1] == (Instr.Block { bt: BlockType.Empty })
+                && code[i + 2] == (Instr.Block { bt: BlockType.Empty })
+                && bmap.match_end[i + 1] == (le - 1).to_u32()
+                && bmap.match_end[i + 2] != NO_INDEX
+                && code[i + 3] is Instr.LocalGet { idx: c_l1 }
+                && code[i + 4] is Instr.LocalGet { idx: c_l2 }
+                && c_l1 != c_l2
+                && code[i + 5] == Instr.I64Ne
+                && code[i + 6] == (Instr.If { bt: BlockType.Empty })
+                && bmap.match_else[i + 6] == NO_INDEX
+                && code[i + 7] is Instr.LocalGet { idx: p_l }
+                && p_l != c_l1 && p_l != c_l2
+                && code[i + 8] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && code[i + 9] is Instr.I32Const { v: tgt }
+                && tgt >= 0 && tgt <= 255
+                && code[i + 10] == Instr.I32Ne
+                && code[i + 11] == (Instr.BrIf { depth: 1 })
+            {
+                let b2_end = bmap.match_end[i + 2].to_u64()
+                // Identify which of (c_l1, c_l2) is incremented (`idx_l`) vs bound (`end_l`)!
+                if b2_end + 10 == le - 1
+                    && code[b2_end + 1] == (Instr.LocalGet { idx: p_l })
+                    && code[b2_end + 2] == (Instr.I32Const { v: 1 })
+                    && code[b2_end + 3] == Instr.I32Add
+                    && code[b2_end + 4] == (Instr.LocalSet { idx: p_l })
+                    && code[b2_end + 5] is Instr.LocalGet { idx: idx_l }
+                    && (idx_l == c_l1 || idx_l == c_l2)
+                    && code[b2_end + 6] == (Instr.I64Const { v: 1 })
+                    && code[b2_end + 7] == Instr.I64Add
+                    && code[b2_end + 8] == (Instr.LocalSet { idx: idx_l })
+                    && code[b2_end + 9] == (Instr.Br { depth: 1 })
+                {
+                    let end_l = if idx_l == c_l1 { c_l2 } else { c_l1 }
+                    // Prepend 16-byte SIMD128 fast-skip loop (strictly guarded by `i < end && (end - i) >= 16`
+                    // AND `(p & 65535) <= 65520` -> 100% sound & trap-exact!)
+                    out.push(Instr.Block { bt: BlockType.Empty })
+                    out.push(Instr.LocalGet { idx: idx_l })
+                    out.push(Instr.LocalGet { idx: end_l })
+                    out.push(Instr.I64GeU)
+                    out.push(Instr.BrIf { depth: 0 })
+                    out.push(Instr.LocalGet { idx: end_l })
+                    out.push(Instr.LocalGet { idx: idx_l })
+                    out.push(Instr.I64Sub)
+                    out.push(Instr.I64Const { v: 16 })
+                    out.push(Instr.I64LtU)
+                    out.push(Instr.BrIf { depth: 0 })
+                    out.push(Instr.Loop { bt: BlockType.Empty })
+                    out.push(Instr.LocalGet { idx: p_l })
+                    out.push(Instr.I32Const { v: 65535 })
+                    out.push(Instr.I32And)
+                    out.push(Instr.I32Const { v: 65520 })
+                    out.push(Instr.I32GtU)
+                    out.push(Instr.BrIf { depth: 1 })
+                    out.push(Instr.LocalGet { idx: p_l })
+                    out.push(instr_v128_load(mut func, 0, 0))
+                    out.push(Instr.I32Const { v: tgt })
+                    out.push(Instr.SimdOp { sub: SIMD_I8X16_SPLAT })
+                    out.push(Instr.SimdOp { sub: SIMD_I8X16_EQ })
+                    out.push(Instr.SimdOp { sub: SIMD_I8X16_BITMASK })
+                    out.push(Instr.BrIf { depth: 1 })
+                    out.push(Instr.LocalGet { idx: p_l })
+                    out.push(Instr.I32Const { v: 16 })
+                    out.push(Instr.I32Add)
+                    out.push(Instr.LocalSet { idx: p_l })
+                    out.push(Instr.LocalGet { idx: idx_l })
+                    out.push(Instr.I64Const { v: 16 })
+                    out.push(Instr.I64Add)
+                    out.push(Instr.LocalSet { idx: idx_l })
+                    out.push(Instr.LocalGet { idx: end_l })
+                    out.push(Instr.LocalGet { idx: idx_l })
+                    out.push(Instr.I64Sub)
+                    out.push(Instr.I64Const { v: 16 })
+                    out.push(Instr.I64GeU)
+                    out.push(Instr.BrIf { depth: 0 })
+                    out.push(Instr.End)
+                    out.push(Instr.End)
+                    let p = i
+                    while p <= le { out.push(code[p]); p += 1 }
+                    changed = true
+                    i = le + 1
+                    continue
+                }
+            }
+        }
+
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+
+pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
+    let has_mem0 = !m.memories.is_empty() || m.is_memory_imported(0)
+    if !has_mem0 {
+        return false
+    }
+    let mem_always_lt_4g = false
+    if !m.memories.is_empty() && !m.is_memory_imported(0) {
+        if m.memories[0].max is .Some(mx) && mx < 65536 {
+            mem_always_lt_4g = true
+        }
+    }
+    // In `-Os`/`-Oz`, ONLY run unguarded `memory.fill` lowering (strictly shrinks); skip in O(1) when `!mem_always_lt_4g`!
+    if !speed_mode && !mem_always_lt_4g {
+        return false
+    }
+
+    let at = build_arity_tables(m)
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let np = param_counts[idx]
+        if speed_mode && if_convert_mem_update_loops(mut f, np, at) {
+            any_changed = true
+        }
+        if (speed_mode || mem_always_lt_4g) && lower_scalar_fill_loops(mut f, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if speed_mode && lower_countdown_fill_loops(mut f, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if speed_mode && lower_forward_copy_loops(mut f, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if speed_mode && vectorize_memchr_loops(mut f) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

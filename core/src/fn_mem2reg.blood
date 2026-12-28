@@ -572,7 +572,299 @@ priv fn is_epilogue_at(code: Vec<Instr>, pc: u64, fl: u32, frame_size: u32, sp_g
     false
 }
 
-priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: ArityTables) -> bool {
+// Compute proven read/write byte span `[0, max_end)` for each `i32` param of every defined
+// function. Returns `NO_INDEX` if the param may escape, be indexed dynamically, or have
+// negative/unbounded offsets. 100% O(N) & sound on arbitrary Wasm!
+priv fn compute_callee_param_spans(m: Module, at: ArityTables) -> Vec<Vec<u32>> {
+    let nf = m.funcs.len()
+    let spans: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(nf)
+    for fi in 0..nf {
+        let f = m.funcs[fi]
+        let tidx = f.type_idx.to_u64()
+        let np: u64 = if tidx < m.types.len() { m.types[tidx].params.len() } else { 0 }
+        let fspans: Vec<u32> = Vec.with_capacity<u32>(np)
+        let ok: Vec<bool> = Vec.with_capacity<bool>(np)
+        for p in 0..np {
+            let is_i32 = tidx < m.types.len() && m.types[tidx].params[p] == ValType.I32
+            fspans.push(0)
+            ok.push(is_i32)
+        }
+        let code = f.code
+        let n = code.len()
+        for i in 0..n {
+            match code[i] {
+                Instr.LocalSet { idx } => {
+                    if idx.to_u64() < np { ok[idx.to_u64()] = false }
+                }
+                Instr.LocalTee { idx } => {
+                    if idx.to_u64() < np { ok[idx.to_u64()] = false }
+                }
+                Instr.LocalGet { idx } => {
+                    let u = idx.to_u64()
+                    if u < np && ok[u] {
+                        // Direct load?
+                        if i + 1 < n {
+                            if scalar_load_info(code[i + 1], f.simd_mem) is .Some((w, off, _)) {
+                                let end_b = off.to_u64() + w.to_u64()
+                                if end_b <= 65536 {
+                                    if end_b.to_u32() > fspans[u] { fspans[u] = end_b.to_u32() }
+                                    continue
+                                }
+                            }
+                        }
+                        // Direct store with short val_expr?
+                        let h: i32 = 0
+                        let matched = false
+                        let lim = if i + 14 < n { i + 14 } else { n }
+                        let k = i + 1
+                        while k < lim {
+                            let ck = code[k]
+                            if h == 1 {
+                                if scalar_store_info(ck, f.simd_mem) is .Some((w, off, _)) {
+                                    let end_b = off.to_u64() + w.to_u64()
+                                    if end_b <= 65536 {
+                                        if end_b.to_u32() > fspans[u] { fspans[u] = end_b.to_u32() }
+                                        matched = true
+                                    }
+                                    break
+                                }
+                            }
+                            if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx }) { break }
+                            if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                                let pi = pops.to_i32()
+                                let pu = pushes.to_i32()
+                                if h < pi { break }
+                                h = h - pi + pu
+                            } else {
+                                break
+                            }
+                            k += 1
+                        }
+                        if !matched {
+                            ok[u] = false
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        for p in 0..np {
+            if !ok[p] { fspans[p] = NO_INDEX }
+        }
+        spans.push(move fspans)
+    }
+    spans
+}
+
+// Weapon V3-1A: Cold-Branch Shadow-Stack `$sp` Shrink-Wrapping!
+// When `$frame` (`fl`) is ONLY referenced inside 1..K disjoint cold `If { Empty }` (no `Else`)
+// blocks (e.g. `if (cap == 0) { call cow_realloc }` in `bloodpsx #54`, `bloodquake #205`,
+// `blooddoom #221`!), sink `$sp` prologue & epilogue INSIDE those cold `If` blocks so the
+// hot path executes ZERO `global.get 0` / `global.set 0` instructions!
+priv fn shrink_wrap_sp_frame(
+    mut func: FuncBody,
+    prol: FramePrologue,
+    epilogue_pcs: Vec<u32>,
+    sp_global: u32,
+    speed_mode: bool,
+) -> bool {
+    if !prol.writes_sp || epilogue_pcs.is_empty() {
+        return false
+    }
+    let code = func.code
+    let n = code.len()
+    let fl = prol.frame_local
+    let fs = prol.frame_size
+    let bmap = compute_block_map(code)
+
+    // Mark prologue and epilogue PCs so we inspect ONLY real body uses of `fl`
+    let is_prol_epi: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { is_prol_epi.push(false) }
+    let pp = prol.start_pc
+    while pp < prol.end_pc { is_prol_epi[pp] = true; pp += 1 }
+    for e in 0..epilogue_pcs.len() {
+        let ep = epilogue_pcs[e].to_u64()
+        if ep + 3 < n {
+            is_prol_epi[ep] = true
+            is_prol_epi[ep + 1] = true
+            is_prol_epi[ep + 2] = true
+            is_prol_epi[ep + 3] = true
+        }
+    }
+
+    // Track innermost enclosing `If { Empty }` (no `Else`) and loop depth at every PC
+    let open_if_no_else: Vec<u32> = []
+    let open_is_if: Vec<bool> = []
+    let open_is_lp: Vec<bool> = []
+    let loop_depth: u32 = 0
+    let cand_ifs: Vec<u32> = []
+    let cand_in_loop: Vec<bool> = []
+    let any_body_use = false
+
+    for i in 0..n {
+        let op = code[i]
+        match op {
+            Instr.If { bt } => {
+                let good_if = bt == BlockType.Empty && bmap.match_else[i] == NO_INDEX && bmap.match_end[i] != NO_INDEX
+                open_is_if.push(good_if)
+                open_is_lp.push(false)
+                if good_if { open_if_no_else.push(i.to_u32()) }
+            }
+            Instr.Loop { .. } => {
+                open_is_if.push(false)
+                open_is_lp.push(true)
+                loop_depth += 1
+            }
+            Instr.Block { .. } => {
+                open_is_if.push(false)
+                open_is_lp.push(false)
+            }
+            Instr.End => {
+                if !open_is_if.is_empty() {
+                    let was_if = open_is_if.pop() catch { NotFound {} => false }
+                    let was_lp = open_is_lp.pop() catch { NotFound {} => false }
+                    if was_if && !open_if_no_else.is_empty() { let _ = pop_u32_m2r(mut open_if_no_else) }
+                    if was_lp && loop_depth > 0 { loop_depth -= 1 }
+                }
+            }
+            Instr.LocalGet { idx } => {
+                if idx == fl && !is_prol_epi[i] {
+                    any_body_use = true
+                    if open_if_no_else.is_empty() {
+                        // Body use of `$fl` outside ANY cold `If` -> cannot shrink-wrap!
+                        return false
+                    }
+                    let if_pc = open_if_no_else[open_if_no_else.len() - 1]
+                    let already = for c in 0..cand_ifs.len() {
+                        if cand_ifs[c] == if_pc { break true }
+                    } else { false }
+                    if !already {
+                        cand_ifs.push(if_pc)
+                        cand_in_loop.push(loop_depth > 0)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    if !any_body_use || cand_ifs.is_empty() || cand_ifs.len() > 8 {
+        return false
+    }
+    // In `-Os`/`-Oz`, ONLY shrink-wrap when it strictly SHRINKS code (1 cold `If` replacing >= 2 epilogues!)
+    if !speed_mode && !(cand_ifs.len() == 1 && epilogue_pcs.len() >= 2) {
+        return false
+    }
+
+    // Reject if any two candidate `If`s are nested inside each other (keep strictly disjoint!)
+    for a in 0..cand_ifs.len() {
+        let sa = cand_ifs[a].to_u64()
+        let ea = bmap.match_end[sa].to_u64()
+        for b in 0..cand_ifs.len() {
+            if a == b { continue }
+            let sb = cand_ifs[b].to_u64()
+            if sb > sa && sb < ea { return false }
+        }
+    }
+
+    // Verify soundness of EVERY candidate cold `If`:
+    //   1. Contains NO prologue/epilogue PCs
+    //   2. ZERO `Return`/`ReturnCall`/`ReturnCallIndirect`, and EVERY branch stays strictly inside `If`
+    //      (`depth < inner_depth`, so control ALWAYS exits cleanly through the epilogue at `if_end`!)
+    //   3. If `cand_ifs.len() > 1 || cand_in_loop[r]`: NO load from `$fl` before first `Call` inside `If`
+    //      (proves `$fl` never carries stale frame values from a prior iteration / another `If`!)
+    let need_fresh_check = cand_ifs.len() > 1
+    for r in 0..cand_ifs.len() {
+        let s = cand_ifs[r].to_u64()
+        let e = bmap.match_end[s].to_u64()
+        let inner_d: u32 = 0
+        let seen_call = false
+        let check_fresh = need_fresh_check || cand_in_loop[r]
+        let p = s + 1
+        while p < e {
+            if is_prol_epi[p] { return false }
+            let op = code[p]
+            match op {
+                Instr.Block { .. } => { inner_d += 1 }
+                Instr.Loop { .. } => { inner_d += 1 }
+                Instr.If { .. } => { inner_d += 1 }
+                Instr.End => { if inner_d > 0 { inner_d -= 1 } }
+                Instr.Return => { return false }
+                Instr.ReturnCall { .. } => { return false }
+                Instr.ReturnCallIndirect { .. } => { return false }
+                Instr.Br { depth } => { if depth >= inner_d { return false } }
+                Instr.BrIf { depth } => { if depth >= inner_d { return false } }
+                Instr.BrTable { table_idx, default_depth } => {
+                    if default_depth >= inner_d { return false }
+                    let ti = table_idx.to_u64()
+                    if ti < func.br_tables.len() {
+                        let tbl = func.br_tables[ti]
+                        for j in 0..tbl.len() {
+                            if tbl[j] >= inner_d { return false }
+                        }
+                    }
+                }
+                Instr.Call { .. } => { seen_call = true }
+                Instr.CallIndirect { .. } => { seen_call = true }
+                Instr.LocalGet { idx } => {
+                    if check_fresh && !seen_call && idx == fl {
+                        // Before first call, `$fl` MUST NOT be directly loaded!
+                        if p + 1 < e && instr_reads_memory(code[p + 1]) {
+                            return false
+                        }
+                    }
+                }
+                _ => ()
+            }
+            p += 1
+        }
+    }
+
+    // Rewrite: delete entry prologue + original epilogues, insert prologue/epilogue inside each cold `If`!
+    let insert_prol_after: Vec<bool> = Vec.with_capacity<bool>(n)
+    let insert_epi_before: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n {
+        insert_prol_after.push(false)
+        insert_epi_before.push(false)
+    }
+    for r in 0..cand_ifs.len() {
+        let s = cand_ifs[r].to_u64()
+        let e = bmap.match_end[s].to_u64()
+        insert_prol_after[s] = true
+        insert_epi_before[e] = true
+    }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + cand_ifs.len() * 9)
+    for pc in 0..n {
+        if is_prol_epi[pc] { continue }
+        if insert_epi_before[pc] {
+            out.push(Instr.LocalGet { idx: fl })
+            out.push(Instr.I32Const { v: fs.to_i32() })
+            out.push(Instr.I32Add)
+            out.push(Instr.GlobalSet { idx: sp_global })
+        }
+        out.push(code[pc])
+        if insert_prol_after[pc] {
+            out.push(Instr.GlobalGet { idx: sp_global })
+            out.push(Instr.I32Const { v: fs.to_i32() })
+            out.push(Instr.I32Sub)
+            out.push(Instr.LocalTee { idx: fl })
+            out.push(Instr.GlobalSet { idx: sp_global })
+        }
+    }
+    func.code = move out
+    true
+}
+
+priv fn mem2reg_func(
+    mut func: FuncBody,
+    sp_global: u32,
+    num_params: u32,
+    at: ArityTables,
+    num_imp_funcs: u32,
+    callee_spans: Vec<Vec<u32>>,
+    speed_mode: bool,
+) -> bool {
     let prol = detect_frame_prologue(func.code, sp_global, num_params)
     if !prol.found {
         return false
@@ -645,11 +937,13 @@ priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: Ar
         }
     }
 
-    // Step B: Escape analysis on `$frame` and `$sp`
+    // Step B: Escape analysis on `$frame` and `$sp` (with callee-verified bounded escapes!)
     let can_elide_frame = true
-    let frame_escaped = false
+    let frame_escaped_unknown = false
     let epilogue_pcs: Vec<u32> = []
     let accesses: Vec<FrameAccess> = []
+    let esc_lo: Vec<u32> = []
+    let esc_hi: Vec<u32> = []
 
     let i: u64 = 0
     while i < n {
@@ -743,16 +1037,68 @@ priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: Ar
                 i += 1
                 continue
             }
-            // Unrecognized use -> `$frame` escapes!
-            frame_escaped = true
-            break
+            // 4. Callee-verified bounded escape: `local.get $fl [; i32.const C; i32.add]; <args>; call $callee`?
+            let esc_off: u32 = 0
+            let after_addr = i + 1
+            if i + 2 < n && code[i + 1] is Instr.I32Const { v: c } && c >= 0 && c.to_u32() <= fs && code[i + 2] == Instr.I32Add {
+                esc_off = c.to_u32()
+                after_addr = i + 3
+            }
+            let ch: i32 = 0
+            let matched_esc = false
+            let clim = if after_addr + 16 < n { after_addr + 16 } else { n }
+            let ck_i = after_addr
+            while ck_i < clim {
+                let ck = code[ck_i]
+                if ck is Instr.Call { func_idx } {
+                    let fu = func_idx.to_u64()
+                    if func_idx >= num_imp_funcs && fu < at.func_params.len() {
+                        let np_c = at.func_params[fu].to_i32()
+                        if ch >= 0 && ch < np_c {
+                            let param_pos = (np_c - 1 - ch).to_u64()
+                            let def_i = (func_idx - num_imp_funcs).to_u64()
+                            if def_i < callee_spans.len() && param_pos < callee_spans[def_i].len() {
+                                let sp_len = callee_spans[def_i][param_pos]
+                                if sp_len != NO_INDEX {
+                                    esc_lo.push(esc_off)
+                                    esc_hi.push(esc_off + sp_len)
+                                    matched_esc = true
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+                if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx: fl }) { break }
+                if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                    let pi = pops.to_i32()
+                    let pu = pushes.to_i32()
+                    if ch < pi { break }
+                    ch = ch - pi + pu
+                } else {
+                    break
+                }
+                ck_i += 1
+            }
+            if matched_esc {
+                i += 1
+                continue
+            }
+            // Unrecognized use -> `$frame` has an unbounded escape!
+            frame_escaped_unknown = true
         }
         i += 1
     }
 
-    if frame_escaped {
+    if frame_escaped_unknown {
+        // Still try cold-branch `$sp` shrink-wrapping (`bloodpsx #54`, `bloodquake #205`, `blooddoom #221`!)
+        if can_elide_frame && shrink_wrap_sp_frame(mut func, prol2, epilogue_pcs, sp_global, speed_mode) {
+            return true
+        }
         return any_changed
     }
+
+    let has_bounded_escapes = !esc_lo.is_empty()
 
     // Build slot table & check overlap + dominating-write soundness
     let slots: Vec<SlotSpec> = []
@@ -794,10 +1140,16 @@ priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: Ar
         }
     }
 
-    // Reject overlapping slots (partial byte overlap or type mismatch at same offset!)
+    // Reject overlapping slots (partial byte overlap, type mismatch, or overlap with any bounded escape!)
     for s1 in 0..slots.len() {
         let a1 = slots[s1].off.to_u64()
         let b1 = a1 + slots[s1].width.to_u64()
+        for e in 0..esc_lo.len() {
+            if a1 < esc_hi[e].to_u64() && esc_lo[e].to_u64() < b1 {
+                slots[s1].promotable = false
+                break
+            }
+        }
         for s2 in (s1 + 1)..slots.len() {
             let a2 = slots[s2].off.to_u64()
             let b2 = a2 + slots[s2].width.to_u64()
@@ -825,8 +1177,11 @@ priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: Ar
         }
     }
 
-    let elide_whole_frame = unpromoted_slots == 0 && can_elide_frame
+    let elide_whole_frame = !has_bounded_escapes && unpromoted_slots == 0 && can_elide_frame
     if num_promotable == 0 && !elide_whole_frame {
+        if can_elide_frame && shrink_wrap_sp_frame(mut func, prol2, epilogue_pcs, sp_global, speed_mode) {
+            return true
+        }
         return any_changed
     }
 
@@ -897,21 +1252,31 @@ priv fn mem2reg_func(mut func: FuncBody, sp_global: u32, num_params: u32, at: Ar
 }
 
 pub fn pass_mem2reg(mut m: Module, level: OptLevel) -> bool {
-    let _ = level
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let sp_global = find_shadow_sp_global(m)
     if sp_global == NO_INDEX {
         return false
     }
-    let at = build_arity_tables(m)
     let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    let any_prol = false
     for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
+        let np = m.func_param_count(i)
+        param_counts.push(np)
+        if !any_prol && detect_frame_prologue(m.funcs[i].code, sp_global, np).found {
+            any_prol = true
+        }
     }
+    if !any_prol {
+        return false
+    }
+    let at = build_arity_tables(m)
+    let num_imp_funcs = m.num_imported_funcs()
+    let callee_spans = compute_callee_param_spans(m, at)
 
     let any_changed = false
     let idx: u64 = 0
     for f in mut m.funcs {
-        if mem2reg_func(mut f, sp_global, param_counts[idx], at) {
+        if mem2reg_func(mut f, sp_global, param_counts[idx], at, num_imp_funcs, callee_spans, speed_mode) {
             any_changed = true
         }
         idx += 1

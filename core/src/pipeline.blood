@@ -159,12 +159,30 @@ priv fn run_one_iteration(
         record_pass(mut passes, "devirt-rodata-ipsccp", before, cur_bytes, ch, rec)
     }
 
-    // 2. Function-body core optimizations: Mem2Reg (Weapon 1) -> Peephole -> GVN/RLE/DSE/LICM (Weapon 2) -> CFG/Locals
+    // 2. Radical v3.0 + core function-body optimizations:
+    //    sret -> multi-value (-O2/-O3) -> mem2reg -> BCE/fusion -> loop SROA/SIMD -> vacuum -> peephole -> GVN/RLE/DSE/LICM -> CFG/Locals
+    if lvl == OptLevel.O2 || lvl == OptLevel.O3 {
+        let before = cur_bytes
+        let ch = pass_sret_scalarize(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "sret-scalarize", before, cur_bytes, ch, rec)
+    }
     if lvl != OptLevel.O1 {
         let before = cur_bytes
         let ch = pass_mem2reg(mut m, lvl)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "mem2reg", before, cur_bytes, ch, rec)
+    }
+    if lvl == OptLevel.O2 || lvl == OptLevel.O3 || ((lvl == OptLevel.Os || lvl == OptLevel.Oz) && iter == 0) {
+        let before = cur_bytes
+        let ch = pass_bce_and_load_store_fusion(mut m, lvl)
+        if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "bce-fusion", before, cur_bytes, ch, rec)
+
+        let before2 = cur_bytes
+        let ch2 = pass_loop_sroa_and_simd(mut m, lvl)
+        if ch2 { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+        record_pass(mut passes, "loop-sroa-simd", before2, cur_bytes, ch2, rec)
     }
     {
         let before = cur_bytes
@@ -249,6 +267,18 @@ priv fn run_one_iteration(
         let ch = pass_mem2reg(mut m, lvl)
         if ch { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
         record_pass(mut passes, "mem2reg-post", before, cur_bytes, ch, rec)
+
+        if lvl == OptLevel.O2 || lvl == OptLevel.O3 || iter == 0 {
+            let before2 = cur_bytes
+            let ch2 = pass_bce_and_load_store_fusion(mut m, lvl)
+            if ch2 { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+            record_pass(mut passes, "bce-fusion-post", before2, cur_bytes, ch2, rec)
+
+            let before3 = cur_bytes
+            let ch3 = pass_loop_sroa_and_simd(mut m, lvl)
+            if ch3 { any_changed = true; if rec { cur_bytes = measure_module_bytes(m) } }
+            record_pass(mut passes, "loop-sroa-simd-post", before3, cur_bytes, ch3, rec)
+        }
     }
     {
         let before = cur_bytes
@@ -367,8 +397,12 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
     }
 
     let passes: Vec<PassStat> = []
-    let canonical_bytes = measure_module_bytes(m)
-    if canonical_bytes != original_bytes {
+    let canonical_bytes = if options.record_passes || options.converge {
+        measure_module_bytes(m)
+    } else {
+        original_bytes
+    }
+    if options.record_passes && canonical_bytes != original_bytes {
         record_pass(mut passes, "canonical-leb128", original_bytes, canonical_bytes, true, options.record_passes)
     }
 
@@ -474,7 +508,11 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
         wat_before
         wat_after
     }
-    let report_json = std.json.encode(rep)
+    let report_json = if options.record_passes {
+        std.json.encode(rep)
+    } else {
+        ""
+    }
 
     OptResult {
         ok: true

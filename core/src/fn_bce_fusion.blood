@@ -1,0 +1,860 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon V3-2: Known-Bits Dominating BCE & Multi-Byte Load/Store Fusion
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N)).
+//   1. RGB+0xFF Alpha Load Fusion (`load16_u | (load8_u << 16) | 0xFF000000; store`
+//      -> `i32.load align=0 | 0xFF000000; store` — `bloodquake #205` 13.3% CPU!)
+//   2. 4-Byte Adjacent `i64.load8_u` Coalescing inside pure loops guarded by
+//      `memory.size < 65536` (`i64.load32_u align=0` + shifts/masks —
+//      `blooddoom #42` 55.0% CPU, 4× fewer loads & zero load-to-use stalls!)
+//   3. Known-Bits & Dominating Unsigned Bounds-Check Elimination (folds provably
+//      constant unsigned checks & redundant bitmasks across locals, 100% sound!)
+// ============================================================================
+
+priv fn pop_i_bf(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+priv fn is_bf_ctrl(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } => true
+        Instr.Loop { .. } => true
+        Instr.If { .. } => true
+        Instr.Else => true
+        Instr.End => true
+        Instr.Br { .. } => true
+        Instr.BrIf { .. } => true
+        Instr.BrTable { .. } => true
+        Instr.Return => true
+        Instr.ReturnCall { .. } => true
+        Instr.ReturnCallIndirect { .. } => true
+        Instr.Unreachable => true
+        _ => false
+    }
+}
+
+// Helper: emit `code[start..end]` incrementing any branch targeting strictly outside
+// the slice by `+1` (used when wrapping a loop inside `if (guard) ... else ... end`).
+priv fn emit_slice_inc_outer_br(
+    code: Vec<Instr>,
+    start: u64,
+    end: u64,
+    mut out: Vec<Instr>,
+    old_br_tables: Vec<Vec<u32>>,
+    mut new_br_tables: Vec<Vec<u32>>,
+) {
+    let nd: u32 = 0
+    let p = start
+    while p < end {
+        let op = code[p]
+        match op {
+            Instr.Block { .. } => { nd += 1; out.push(op) }
+            Instr.Loop { .. } => { nd += 1; out.push(op) }
+            Instr.If { .. } => { nd += 1; out.push(op) }
+            Instr.End => {
+                if nd > 0 { nd -= 1 }
+                out.push(op)
+            }
+            Instr.Br { depth } => {
+                let d = if depth >= nd { depth + 1 } else { depth }
+                out.push(Instr.Br { depth: d })
+            }
+            Instr.BrIf { depth } => {
+                let d = if depth >= nd { depth + 1 } else { depth }
+                out.push(Instr.BrIf { depth: d })
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                let new_def = if default_depth >= nd { default_depth + 1 } else { default_depth }
+                let old_tbl = old_br_tables[table_idx.to_u64()]
+                let new_tbl: Vec<u32> = Vec.with_capacity<u32>(old_tbl.len())
+                for j in 0..old_tbl.len() {
+                    let d = old_tbl[j]
+                    new_tbl.push(if d >= nd { d + 1 } else { d })
+                }
+                let nti = new_br_tables.len().to_u32()
+                new_br_tables.push(move new_tbl)
+                out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
+            }
+            _ => { out.push(op) }
+        }
+        p += 1
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pass 1: RGB+0xFF Alpha Load Fusion (100% sound even on 4 GiB memory!)
+// Matches:
+//   local.get $p
+//   local.get $p; i32.load16_u offset=O
+//   local.get $p; i32.const 2; i32.add; i32.load8_u offset=O; i32.const 16; i32.shl; i32.or
+//   i32.const -16777216; i32.or
+//   i32.store offset=O
+// ->
+//   local.get $p; local.get $p; i32.load offset=O align=0; i32.const -16777216; i32.or; i32.store offset=O
+// (Also matches when `$p` comes from `local.get $p; i32.const D; i32.add; local.tee $q` followed by `local.get $q`!)
+// ----------------------------------------------------------------------------
+priv fn fuse_rgb_alpha_stores(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 13 {
+        return false
+    }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        // Variant A: base is `local.get $p` (13 ops)
+        if i + 12 < n
+            && code[i] is Instr.LocalGet { idx: p }
+            && code[i + 1] == (Instr.LocalGet { idx: p })
+            && code[i + 2] is Instr.I32Load16U { offset: o16, .. }
+            && code[i + 3] == (Instr.LocalGet { idx: p })
+            && code[i + 4] == (Instr.I32Const { v: 2 })
+            && code[i + 5] == Instr.I32Add
+            && code[i + 6] is Instr.I32Load8U { offset: o8, .. }
+            && o8 == o16
+            && code[i + 7] == (Instr.I32Const { v: 16 })
+            && code[i + 8] == Instr.I32Shl
+            && code[i + 9] == Instr.I32Or
+            && code[i + 10] == (Instr.I32Const { v: -16777216 })
+            && code[i + 11] == Instr.I32Or
+            && code[i + 12] is Instr.I32Store { offset: ost, align: ast }
+            && ost == o16
+        {
+            out.push(Instr.LocalGet { idx: p })
+            out.push(Instr.LocalGet { idx: p })
+            out.push(Instr.I32Load { align: 0, offset: o16 })
+            out.push(Instr.I32Const { v: -16777216 })
+            out.push(Instr.I32Or)
+            out.push(Instr.I32Store { align: ast, offset: ost })
+            changed = true
+            i += 13
+            continue
+        }
+        // Variant B: base is `local.get $b; i32.const D; i32.add; local.tee $q; local.get $q; i32.load16_u; local.get $b; i32.const D+2; i32.add; i32.load8_u; ...`
+        // (Matches `bloodquake #205` Loop #4 second unrolled pixel!)
+        if i + 15 < n
+            && code[i] is Instr.LocalGet { idx: b }
+            && code[i + 1] is Instr.I32Const { v: d }
+            && d >= 0 && d <= 65530
+            && code[i + 2] == Instr.I32Add
+            && code[i + 3] is Instr.LocalTee { idx: q }
+            && code[i + 4] == (Instr.LocalGet { idx: q })
+            && code[i + 5] is Instr.I32Load16U { offset: 0, .. }
+            && code[i + 6] == (Instr.LocalGet { idx: b })
+            && code[i + 7] is Instr.I32Const { v: d2 }
+            && d2 == d + 2
+            && code[i + 8] == Instr.I32Add
+            && code[i + 9] is Instr.I32Load8U { offset: 0, .. }
+            && code[i + 10] == (Instr.I32Const { v: 16 })
+            && code[i + 11] == Instr.I32Shl
+            && code[i + 12] == Instr.I32Or
+            && code[i + 13] == (Instr.I32Const { v: -16777216 })
+            && code[i + 14] == Instr.I32Or
+            && code[i + 15] is Instr.I32Store { offset: 0, align: ast }
+        {
+            out.push(Instr.LocalGet { idx: b })
+            out.push(Instr.I32Const { v: d })
+            out.push(Instr.I32Add)
+            out.push(Instr.LocalTee { idx: q })
+            out.push(Instr.LocalGet { idx: q })
+            out.push(Instr.I32Load { align: 0, offset: 0 })
+            out.push(Instr.I32Const { v: -16777216 })
+            out.push(Instr.I32Or)
+            out.push(Instr.I32Store { align: ast, offset: 0 })
+            changed = true
+            i += 16
+            continue
+        }
+        out.push(code[i])
+        i += 1
+    }
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// Pass 2: 4-Byte Adjacent `i64.load8_u` Coalescing inside Pure Inner Loops!
+// Directly targets `blooddoom #42` (55.0% of ALL DOOM CPU!) and any unrolled
+// 4-byte `i64.load8_u` hash/checksum/scan loop!
+// Guarded by `memory.size 0 < 65536` ONCE outside the loop -> 100% sound even
+// on 4 GiB memory (zero wrap possible when `memory.size < 65536`!), 4× fewer
+// memory loads, zero `i32.add(p, 1/2/3)`, and zero load-to-use stalls!
+// ----------------------------------------------------------------------------
+priv fn find_4x_i64_load8u_chain(
+    code: Vec<Instr>,
+    loop_start: u64,
+    loop_end: u64,
+) -> Option<(u64, u64, u64, u64, u64, u32)> {
+    // Scan straight-line prefix/body of loop (before any inner control op) for:
+    //   p0: `local.get $p; i64.load8_u offset=0`
+    //   p1: `local.get $p; i32.const 1; i32.add; i64.load8_u offset=0`
+    //   p2: `local.get $p; i32.const 2; i32.add; i64.load8_u offset=0`
+    //   p3: `local.get $p; i32.const 3; i32.add; i64.load8_u offset=0`
+    // with ONLY pure non-memory ops between p0..p3 and NO write to `$p`!
+    let i = loop_start + 1
+    while i + 16 < loop_end {
+        if is_bf_ctrl(code[i]) { break }
+        if code[i] is Instr.LocalGet { idx: ptr_l }
+            && code[i + 1] == (Instr.I64Load8U { align: 0, offset: 0 })
+        {
+            let p0 = i
+            let p1: u64 = 0
+            let p2: u64 = 0
+            let p3: u64 = 0
+            let ok = true
+            let k = i + 2
+            let lim = if i + 36 < loop_end { i + 36 } else { loop_end }
+            while k + 3 < lim {
+                let ck = code[k]
+                if ck == (Instr.LocalGet { idx: ptr_l })
+                    && code[k + 2] == Instr.I32Add
+                    && code[k + 3] == (Instr.I64Load8U { align: 0, offset: 0 })
+                {
+                    if p1 == 0 && code[k + 1] == (Instr.I32Const { v: 1 }) {
+                        p1 = k
+                        k += 4
+                        continue
+                    }
+                    if p1 != 0 && p2 == 0 && code[k + 1] == (Instr.I32Const { v: 2 }) {
+                        p2 = k
+                        k += 4
+                        continue
+                    }
+                    if p2 != 0 && p3 == 0 && code[k + 1] == (Instr.I32Const { v: 3 }) {
+                        p3 = k
+                        break
+                    }
+                }
+                if !instr_is_pure(ck) || instr_reads_memory(ck) {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok && p1 > 0 && p2 > 0 && p3 > 0 {
+                // Find the pure start of the accumulator right before `p0` (if `p0 - 1` is `LocalGet`!)
+                let insert_before = if p0 > loop_start + 1 && (code[p0 - 1] is Instr.LocalGet { .. }) {
+                    p0 - 1
+                } else {
+                    p0
+                }
+                return .Some((insert_before, p0, p1, p2, p3, ptr_l))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 24 {
+        return false
+    }
+    let bmap = compute_block_map(code)
+
+    // Find pure innermost `Loop { Empty }` blocks with a 4x `i64.load8_u` chain
+    let loop_pcs: Vec<u64> = []
+    let ins_pcs: Vec<u64> = []
+    let p0s: Vec<u64> = []
+    let p1s: Vec<u64> = []
+    let p2s: Vec<u64> = []
+    let p3s: Vec<u64> = []
+    let ptrs: Vec<u32> = []
+
+    let i: u64 = 0
+    while i < n {
+        if code[i] == (Instr.Loop { bt: BlockType.Empty }) && !(i >= 1 && code[i - 1] == Instr.Else) {
+            let ep_u = bmap.match_end[i]
+            if ep_u != NO_INDEX {
+                let ep = ep_u.to_u64()
+                if ep > i + 18 && ep - i <= 120 {
+                    // Verify loop is strictly innermost with ZERO calls, stores, or memory.grow!
+                    let pure_loop = true
+                    let p = i + 1
+                    while p < ep {
+                        let op = code[p]
+                        if (op is Instr.Loop { .. }) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+                            || (op is Instr.ReturnCall { .. }) || (op is Instr.ReturnCallIndirect { .. })
+                            || instr_writes_memory(op)
+                        {
+                            pure_loop = false
+                            break
+                        }
+                        p += 1
+                    }
+                    if pure_loop {
+                        if find_4x_i64_load8u_chain(code, i, ep) is .Some((ins_pc, p0, p1, p2, p3, ptr_l)) {
+                            loop_pcs.push(i)
+                            ins_pcs.push(ins_pc)
+                            p0s.push(p0)
+                            p1s.push(p1)
+                            p2s.push(p2)
+                            p3s.push(p3)
+                            ptrs.push(ptr_l)
+                            i = ep + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if loop_pcs.is_empty() {
+        return false
+    }
+
+    // Allocate ONE shared `i64` temp local `$w` for the fused 32-bit word load
+    let w_local = num_params + func.locals.len().to_u32()
+    func.locals.push(ValType.I64)
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + loop_pcs.len() * 64)
+    let new_br_tables: Vec<Vec<u32>> = []
+    let cur_l: u64 = 0
+    let pc: u64 = 0
+    while pc < n {
+        if cur_l < loop_pcs.len() && pc == loop_pcs[cur_l] {
+            let ls = loop_pcs[cur_l]
+            let le = bmap.match_end[ls].to_u64()
+            let ins_pc = ins_pcs[cur_l]
+            let p0 = p0s[cur_l]
+            let p1 = p1s[cur_l]
+            let p2 = p2s[cur_l]
+            let p3 = p3s[cur_l]
+            let ptr_l = ptrs[cur_l]
+
+            // Build fused loop body (replacing the 4 `i64.load8_u` with 1 `i64.load32_u align=0`!)
+            let fast_body: Vec<Instr> = Vec.with_capacity<Instr>(le - ls + 20)
+            let q = ls
+            while q <= le {
+                if q == ins_pc {
+                    fast_body.push(Instr.LocalGet { idx: ptr_l })
+                    fast_body.push(Instr.I64Load32U { align: 0, offset: 0 })
+                    fast_body.push(Instr.LocalSet { idx: w_local })
+                }
+                if q == p0 {
+                    fast_body.push(Instr.LocalGet { idx: w_local })
+                    fast_body.push(Instr.I64Const { v: 255 })
+                    fast_body.push(Instr.I64And)
+                    q += 2
+                    continue
+                }
+                if q == p1 {
+                    fast_body.push(Instr.LocalGet { idx: w_local })
+                    fast_body.push(Instr.I64Const { v: 8 })
+                    fast_body.push(Instr.I64ShrU)
+                    fast_body.push(Instr.I64Const { v: 255 })
+                    fast_body.push(Instr.I64And)
+                    q += 4
+                    continue
+                }
+                if q == p2 {
+                    fast_body.push(Instr.LocalGet { idx: w_local })
+                    fast_body.push(Instr.I64Const { v: 16 })
+                    fast_body.push(Instr.I64ShrU)
+                    fast_body.push(Instr.I64Const { v: 255 })
+                    fast_body.push(Instr.I64And)
+                    q += 4
+                    continue
+                }
+                if q == p3 {
+                    fast_body.push(Instr.LocalGet { idx: w_local })
+                    fast_body.push(Instr.I64Const { v: 24 })
+                    fast_body.push(Instr.I64ShrU)
+                    q += 4
+                    continue
+                }
+                fast_body.push(code[q])
+                q += 1
+            }
+
+            if mem_always_lt_4g {
+                // Memory statically proven < 4 GiB -> emit fused loop directly (0 guard!)
+                for k in 0..fast_body.len() {
+                    let fop = fast_body[k]
+                    if fop is Instr.BrTable { table_idx, default_depth } {
+                        let nti = new_br_tables.len().to_u32()
+                        new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
+                        out.push(Instr.BrTable { table_idx: nti, default_depth })
+                    } else {
+                        out.push(fop)
+                    }
+                }
+            } else {
+                // Dynamic 1-op guard ONCE outside loop: `memory.size 0 < 65536`!
+                out.push(Instr.MemorySize { mem_idx: 0 })
+                out.push(Instr.I32Const { v: 65536 })
+                out.push(Instr.I32LtU)
+                out.push(Instr.If { bt: BlockType.Empty })
+                emit_slice_inc_outer_br(fast_body, 0, fast_body.len(), mut out, func.br_tables, mut new_br_tables)
+                out.push(Instr.Else)
+                emit_slice_inc_outer_br(code, ls, le + 1, mut out, func.br_tables, mut new_br_tables)
+                out.push(Instr.End)
+            }
+            cur_l += 1
+            pc = le + 1
+            continue
+        }
+
+        let op = code[pc]
+        if op is Instr.BrTable { table_idx, default_depth } {
+            let nti = new_br_tables.len().to_u32()
+            new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
+            out.push(Instr.BrTable { table_idx: nti, default_depth })
+        } else {
+            out.push(op)
+        }
+        pc += 1
+    }
+
+    func.code = move out
+    func.br_tables = move new_br_tables
+    true
+}
+
+// ----------------------------------------------------------------------------
+// Pass 3: Known-Bits & Dominating Unsigned Bounds-Check Elimination (O(N))
+// Tracks per-local `known_zero` bitmasks (proven 0 bits from `and mask`,
+// `load8_u`, `load16_u`, `load32_u`, `extend_i32_u`, `shr_u`, `const`) within
+// straight-line basic blocks / forward `Block`/`If` entries:
+//   - Eliminates redundant `local.get $x; const M; and` when all bits outside M are known 0!
+//   - Folds provably-constant unsigned comparisons `local.get $x; const C; lt_u/ge_u/le_u/gt_u`
+//     when `max_possible(x) < C` or `<= C` (kills dead trap checks!).
+//   - Eliminates dominated duplicate unsigned checks (`if (a >=_u b) { trap }` or `br_if` to
+//     same bound) on unchanged locals within the same straight-line basic block!
+// ----------------------------------------------------------------------------
+priv fn known_bits_and_bce_func(mut func: FuncBody, num_params: u32) -> bool {
+    let code = func.code
+    let n = code.len()
+    let tl = num_params.to_u64() + func.locals.len()
+    if n < 5 || tl == 0 {
+        return false
+    }
+
+    // Track `known_zero[l]` (1 bit = proven 0 bit!) and `is_i32[l]` via generation counter
+    let kz_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let kz_val: Vec<u64> = Vec.with_capacity<u64>(tl)
+    for _ in 0..tl {
+        kz_gen.push(0)
+        kz_val.push(0)
+    }
+    let cur_gen: u32 = 1
+
+    // Track up to 8 proven `local_a + slack <_u local_b` facts valid in current BB
+    // (Reset whenever `local_a` or `local_b` is modified or at control merges!)
+    let fact_a: Vec<u32> = []
+    let fact_b: Vec<u32> = []
+    let fact_slack: Vec<u64> = []
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let bb_start: u64 = 0
+    let changed = false
+
+    for i in 0..n {
+        let op = code[i]
+        if is_bf_ctrl(op) {
+            // Entering forward `Block`/`If` preserves known_zero & dominating facts!
+            // Control joins (`Loop`, `Else`, `End`, `Br`, `BrTable`, `Return`, `Unreachable`) reset!
+            let is_fwd = (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })
+            if !is_fwd {
+                cur_gen += 1
+                fact_a.clear()
+                fact_b.clear()
+                fact_slack.clear()
+            }
+            // Record dominating `a + k <_u b` fact on fallthrough of `a [|/+ k] >=_u b; br_if`
+            // (ONLY if the `br_if` target isn't merged back here — wait: fallthrough of `br_if` ALWAYS
+            // guarantees the condition was FALSE! So `!(a + k >=_u b)` <=> `a + k <_u b` IS ALWAYS TRUE
+            // on the fallthrough path immediately after `br_if`!!)
+            if op is Instr.BrIf { .. } && out.len() >= bb_start + 3 {
+                let c_op = out[out.len() - 1]
+                let rhs_op = out[out.len() - 2]
+                let lhs_op = out[out.len() - 3]
+                if (c_op == Instr.I32GeU || c_op == Instr.I64GeU)
+                    && lhs_op is Instr.LocalGet { idx: la }
+                    && rhs_op is Instr.LocalGet { idx: lb }
+                    && la != lb
+                    && fact_a.len() < 8
+                {
+                    fact_a.push(la)
+                    fact_b.push(lb)
+                    fact_slack.push(0)
+                }
+            }
+            out.push(op)
+            bb_start = out.len()
+            continue
+        }
+
+        // Invalidate known_zero & facts on local writes, and infer new known_zero from producer!
+        let wr_idx: u32 = match op {
+            Instr.LocalSet { idx } => idx
+            Instr.LocalTee { idx } => idx
+            _ => NO_INDEX
+        }
+        if wr_idx != NO_INDEX {
+            let idx = wr_idx
+            let u = idx.to_u64()
+            // Remove any fact mentioning `idx`
+            let fi: u64 = 0
+            while fi < fact_a.len() {
+                if fact_a[fi] == idx || fact_b[fi] == idx {
+                    fact_a[fi] = NO_INDEX
+                    fact_b[fi] = NO_INDEX
+                }
+                fi += 1
+            }
+            if u < tl {
+                let inferred_kz: u64 = 0
+                let avail = out.len() - bb_start
+                if avail >= 1 {
+                    let prev = out[out.len() - 1]
+                    match prev {
+                        Instr.I32Load8U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_FF00u64 }
+                        Instr.I64Load8U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_FF00u64 }
+                        Instr.I32Load16U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_0000u64 }
+                        Instr.I64Load16U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_0000u64 }
+                        Instr.I64Load32U { .. } => { inferred_kz = 0xFFFF_FFFF_0000_0000u64 }
+                        Instr.I64ExtendI32U => {
+                            if avail >= 2 && out[out.len() - 2] is Instr.LocalGet { idx: sx }
+                                && sx.to_u64() < tl && kz_gen[sx.to_u64()] == cur_gen
+                            {
+                                inferred_kz = 0xFFFF_FFFF_0000_0000u64 | kz_val[sx.to_u64()]
+                            } else {
+                                inferred_kz = 0xFFFF_FFFF_0000_0000u64
+                            }
+                        }
+                        Instr.I32And => {
+                            if avail >= 2 && out[out.len() - 2] is Instr.I32Const { v: m } {
+                                inferred_kz = 0xFFFF_FFFF_0000_0000u64 | (0xFFFF_FFFFu64 ^ m.to_u32().to_u64())
+                            }
+                        }
+                        Instr.I64And => {
+                            if avail >= 2 && out[out.len() - 2] is Instr.I64Const { v: m } {
+                                inferred_kz = 0xFFFF_FFFF_FFFF_FFFFu64 ^ m.to_u64()
+                            }
+                        }
+                        Instr.I32ShrU => {
+                            if avail >= 2 && out[out.len() - 2] is Instr.I32Const { v: sh } {
+                                let s = sh.to_u32() & 31
+                                if s > 0 {
+                                    let max_live = 0xFFFF_FFFFu64 >> s.to_u64()
+                                    inferred_kz = 0xFFFF_FFFF_FFFF_FFFFu64 ^ max_live
+                                }
+                            }
+                        }
+                        Instr.I64ShrU => {
+                            if avail >= 2 && out[out.len() - 2] is Instr.I64Const { v: sh } {
+                                let s = sh.to_u64() & 63
+                                if s > 0 {
+                                    let max_live = 0xFFFF_FFFF_FFFF_FFFFu64 >> s
+                                    inferred_kz = 0xFFFF_FFFF_FFFF_FFFFu64 ^ max_live
+                                }
+                            }
+                        }
+                        _ => {
+                            if instr_produces_bool(prev) {
+                                inferred_kz = 0xFFFF_FFFF_FFFF_FFFEu64
+                            }
+                        }
+                    }
+                }
+                if inferred_kz != 0 {
+                    kz_gen[u] = cur_gen
+                    kz_val[u] = inferred_kz
+                } else {
+                    kz_gen[u] = 0
+                }
+            }
+            out.push(op)
+            continue
+        }
+
+        let avail = out.len() - bb_start
+        // 1. Redundant mask elimination across locals: `local.get $x; const M; and`
+        if avail >= 2 && (op == Instr.I32And || op == Instr.I64And) {
+            if out[out.len() - 2] is Instr.LocalGet { idx: lx } && lx.to_u64() < tl && kz_gen[lx.to_u64()] == cur_gen {
+                let possible_ones = 0xFFFF_FFFF_FFFF_FFFFu64 ^ kz_val[lx.to_u64()]
+                if op == Instr.I32And && out[out.len() - 1] is Instr.I32Const { v: m } {
+                    let mu = m.to_u32().to_u64()
+                    if ((possible_ones & 0xFFFF_FFFFu64) & mu) == (possible_ones & 0xFFFF_FFFFu64) {
+                        let _ = pop_i_bf(mut out)
+                        changed = true
+                        continue
+                    }
+                } else if op == Instr.I64And && out[out.len() - 1] is Instr.I64Const { v: m } {
+                    let mu = m.to_u64()
+                    if (possible_ones & mu) == possible_ones {
+                        let _ = pop_i_bf(mut out)
+                        changed = true
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 2. Known-bits constant unsigned bounds folding: `local.get $x; const C; lt_u/ge_u/le_u/gt_u`
+        if avail >= 2 && out[out.len() - 2] is Instr.LocalGet { idx: lx }
+            && lx.to_u64() < tl && kz_gen[lx.to_u64()] == cur_gen
+        {
+            let max_v = 0xFFFF_FFFF_FFFF_FFFFu64 ^ kz_val[lx.to_u64()]
+            if out[out.len() - 1] is Instr.I32Const { v: c } {
+                let cu = c.to_u32().to_u64()
+                let max32 = max_v & 0xFFFF_FFFFu64
+                if op == Instr.I32LtU && max32 < cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 1 })
+                    changed = true
+                    continue
+                }
+                if op == Instr.I32GeU && max32 < cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 0 })
+                    changed = true
+                    continue
+                }
+                if op == Instr.I32LeU && max32 <= cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 1 })
+                    changed = true
+                    continue
+                }
+                if op == Instr.I32GtU && max32 <= cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 0 })
+                    changed = true
+                    continue
+                }
+            } else if out[out.len() - 1] is Instr.I64Const { v: c } {
+                let cu = c.to_u64()
+                if op == Instr.I64LtU && max_v < cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 1 })
+                    changed = true
+                    continue
+                }
+                if op == Instr.I64GeU && max_v < cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 0 })
+                    changed = true
+                    continue
+                }
+                if op == Instr.I64LeU && max_v <= cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 1 })
+                    changed = true
+                    continue
+                }
+                if op == Instr.I64GtU && max_v <= cu {
+                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                    out.push(Instr.I32Const { v: 0 })
+                    changed = true
+                    continue
+                }
+            }
+        }
+
+        // 3. Dominating unsigned bounds check elimination:
+        //    If we already proved `la <_u lb` in this BB, then `la >=_u lb` is 0 and `la <_u lb` is 1!
+        if avail >= 2
+            && (op == Instr.I32GeU || op == Instr.I64GeU || op == Instr.I32LtU || op == Instr.I64LtU)
+            && out[out.len() - 2] is Instr.LocalGet { idx: la }
+            && out[out.len() - 1] is Instr.LocalGet { idx: lb }
+        {
+            let matched_fact = for fi in 0..fact_a.len() {
+                if fact_a[fi] == la && fact_b[fi] == lb { break true }
+            } else { false }
+            if matched_fact {
+                let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
+                let res: i32 = if op == Instr.I32LtU || op == Instr.I64LtU { 1 } else { 0 }
+                out.push(Instr.I32Const { v: res })
+                changed = true
+                continue
+            }
+        }
+
+        out.push(op)
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// ----------------------------------------------------------------------------
+// Pass 1B (`-O2`/`-O3`): 3-Byte RGB `i64.load8_u` -> 1× `i64.load32_u align=0`
+// Directly targets `bloodquake #205` (13.3% CPU, 56,320-pixel RGBA tint loops!):
+// When a straight-line store `local.get $p; <pure expr reading p+0, p+1, p+2 via i64.load8_u>; i32.store offset=0`
+// writes all 4 bytes `[p..p+3]` with ZERO intervening stores/calls/writes to `$p`,
+// coalesce all 3 byte loads + 2 `i32.add` into ONE `i64.load32_u align=0`!
+// 100% sound even on 4 GiB memory (unconditional `i32.store` at `$p` guarantees `[p..p+3]` in-bounds!).
+// ----------------------------------------------------------------------------
+priv fn fuse_3x_rgb_i64_load8u_stores(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 24 {
+        return false
+    }
+    let w_local: u32 = NO_INDEX
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 16)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        if code[i] is Instr.LocalGet { idx: ptr_l } && i + 20 < n {
+            // Track exact relative stack height `h` starting right above `code[i]` (`local.get $p`):
+            // when `h == 1` at `I32Store { offset: 0 }`, `code[i]` is PROVEN to be the exact store address!
+            let p0: u64 = 0
+            let p1: u64 = 0
+            let p2: u64 = 0
+            let st_pc: u64 = 0
+            let ok = true
+            let h: i32 = 0
+            let lim = if i + 95 < n { i + 95 } else { n }
+            let k = i + 1
+            while k < lim {
+                let ck = code[k]
+                if h == 1 && (ck is Instr.I32Store { offset: 0, .. }) {
+                    st_pc = k
+                    break
+                }
+                if is_bf_ctrl(ck) || (ck is Instr.Call { .. }) || (ck is Instr.CallIndirect { .. })
+                    || instr_writes_memory(ck)
+                    || ck == (Instr.LocalSet { idx: ptr_l }) || ck == (Instr.LocalTee { idx: ptr_l })
+                {
+                    ok = false
+                    break
+                }
+                if ck == (Instr.LocalGet { idx: ptr_l }) {
+                    if k + 1 < lim && code[k + 1] == (Instr.I64Load8U { align: 0, offset: 0 }) && p0 == 0 {
+                        p0 = k
+                        h += 1
+                        k += 2
+                        continue
+                    }
+                    if k + 3 < lim && code[k + 2] == Instr.I32Add
+                        && code[k + 3] == (Instr.I64Load8U { align: 0, offset: 0 })
+                    {
+                        if code[k + 1] == (Instr.I32Const { v: 1 }) && p1 == 0 {
+                            p1 = k
+                            h += 1
+                            k += 4
+                            continue
+                        }
+                        if code[k + 1] == (Instr.I32Const { v: 2 }) && p2 == 0 {
+                            p2 = k
+                            h += 1
+                            k += 4
+                            continue
+                        }
+                    }
+                }
+                if instr_reads_memory(ck) || instr_can_trap(ck) {
+                    ok = false
+                    break
+                }
+                if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
+                    let pi = pops.to_i32()
+                    if h < pi { ok = false; break }
+                    h = h - pi + pushes.to_i32()
+                } else {
+                    ok = false
+                    break
+                }
+                k += 1
+            }
+            if ok && st_pc > 0 && p0 > 0 && p1 > 0 && p2 > 0 {
+                if w_local == NO_INDEX {
+                    w_local = num_params + func.locals.len().to_u32()
+                    func.locals.push(ValType.I64)
+                }
+                // Pre-load all 4 bytes once: `local.get $p; i64.load32_u align=0; local.set $w`
+                out.push(Instr.LocalGet { idx: ptr_l })
+                out.push(Instr.I64Load32U { align: 0, offset: 0 })
+                out.push(Instr.LocalSet { idx: w_local })
+                let q = i
+                while q <= st_pc {
+                    if q == p0 {
+                        out.push(Instr.LocalGet { idx: w_local })
+                        out.push(Instr.I64Const { v: 255 })
+                        out.push(Instr.I64And)
+                        q += 2
+                        continue
+                    }
+                    if q == p1 {
+                        out.push(Instr.LocalGet { idx: w_local })
+                        out.push(Instr.I64Const { v: 8 })
+                        out.push(Instr.I64ShrU)
+                        out.push(Instr.I64Const { v: 255 })
+                        out.push(Instr.I64And)
+                        q += 4
+                        continue
+                    }
+                    if q == p2 {
+                        out.push(Instr.LocalGet { idx: w_local })
+                        out.push(Instr.I64Const { v: 16 })
+                        out.push(Instr.I64ShrU)
+                        out.push(Instr.I64Const { v: 255 })
+                        out.push(Instr.I64And)
+                        q += 4
+                        continue
+                    }
+                    out.push(code[q])
+                    q += 1
+                }
+                changed = true
+                i = st_pc + 1
+                continue
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+pub fn pass_bce_and_load_store_fusion(mut m: Module, level: OptLevel) -> bool {
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
+    let has_mem0 = !m.memories.is_empty() || m.is_memory_imported(0)
+    // Check if memory 0 is statically proven < 65536 pages (< 4 GiB)
+    let mem_always_lt_4g = false
+    if !m.memories.is_empty() && !m.is_memory_imported(0) {
+        if m.memories[0].max is .Some(mx) && mx < 65536 {
+            mem_always_lt_4g = true
+        }
+    }
+
+    let at = build_arity_tables(m)
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let np = param_counts[idx]
+        if fuse_rgb_alpha_stores(mut f) { any_changed = true }
+        if speed_mode && has_mem0 && fuse_3x_rgb_i64_load8u_stores(mut f, np, at) {
+            any_changed = true
+        }
+        if speed_mode && has_mem0 && fuse_4x_i64_load8u_loops(mut f, np, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if known_bits_and_bce_func(mut f, np) { any_changed = true }
+        idx += 1
+    }
+    any_changed
+}

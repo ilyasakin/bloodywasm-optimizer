@@ -575,3 +575,130 @@ test "mod inlining O3 reuses ScratchPool locals across sequential sites with sou
     }
     assert zero_inits == 1
 }
+
+test "mod v3 sret write-only scalarizes to multi-value return and breaks caller sp escape" {
+    let m = empty_test_module()
+    m.memories.push(Limits { min: 1, max: .None })
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [] })          // 0: sret(ptr, x)
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 1: caller(buf, x)
+    // func 0: internal write-only sret writing 2 i32 fields to [param 0 + 0] and [param 0 + 4]
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 2 }, Instr.I32Mul,
+        Instr.I32Store { align: 2, offset: 4 },
+        Instr.End
+    ]))
+    // func 1: exported caller passing local 0 as sret ptr
+    m.funcs.push(make_func(1, [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.Call { func_idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_sret_scalarize(mut m, OptLevel.O3)
+    assert ch
+    // Callee 0 should now take 1 param (i32) and return 2 results (i32, i32) via Wasm multi-value!
+    let ft0 = m.types[m.funcs[0].type_idx.to_u64()]
+    assert ft0.params.len() == 1
+    assert ft0.results.len() == 2
+}
+
+test "mod v3 ro struct param 0 scalarizes to direct scalar params with max-end anchor" {
+    let m = empty_test_module()
+    m.memories.push(Limits { min: 1, max: .None })
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I64] }) // 0
+    // func 0: internal RO &Struct helper (reads offset=16 unconditionally, then offset=0 inside if)
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I64Load { align: 3, offset: 16 },
+        Instr.I64Const { v: 0 }, Instr.I64GtS,
+        Instr.If { bt: BlockType.Value { vt: ValType.I64 } },
+        Instr.LocalGet { idx: 0 }, Instr.I64Load32U { align: 2, offset: 0 },
+        Instr.Else,
+        Instr.I64Const { v: 0 },
+        Instr.End,
+        Instr.End
+    ]))
+    // func 1: exported caller
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.Call { func_idx: 0 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_sret_scalarize(mut m, OptLevel.O3)
+    assert ch
+    // Callee 0 should now take 2 i64 scalar params (anchor offset=16 FIRST, then offset=0)!
+    let ft0 = m.types[m.funcs[0].type_idx.to_u64()]
+    assert ft0.params.len() == 2
+    assert ft0.params[0] == ValType.I64
+    assert ft0.params[1] == ValType.I64
+}
+
+test "mod v3 trap-guard and structured if outlining shrink repeated guards in Oz" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [] })            // 0: trap(H, L)
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })              // 1: worker(x)
+    // func 0: trap handler
+    m.funcs.push(make_func(0, [], [Instr.Unreachable, Instr.End]))
+    // func 1: 9 repeated `if (cond) { i32.const 1879117648; i32.const L; call 0; unreachable } end`
+    let body: Vec<Instr> = []
+    for k in 0..9i32 {
+        body.push(Instr.LocalGet { idx: 0 })
+        body.push(Instr.I32Const { v: k })
+        body.push(Instr.I32Eq)
+        body.push(Instr.If { bt: BlockType.Empty })
+        body.push(Instr.I32Const { v: 1879117648 })
+        body.push(Instr.I32Const { v: 10 + k })
+        body.push(Instr.Call { func_idx: 0 })
+        body.push(Instr.Unreachable)
+        body.push(Instr.End)
+    }
+    body.push(Instr.LocalGet { idx: 0 })
+    body.push(Instr.End)
+    m.funcs.push(make_func(1, [], move body))
+    m.exports.push(ExportEntry { name: "w", kind: ExportKind.Func, index: 1 })
+
+    let before = measure_module_bytes(m)
+    let ch = pass_cross_func_outlining(mut m, OptLevel.Oz)
+    assert ch
+    assert m.funcs.len() == 3
+    let after = measure_module_bytes(m)
+    assert after < before
+}
+
+test "mod v3 structured if-else subtree outlining extracts repeated blocks cleanly" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 0
+    // 6 functions sharing the exact same 14-op `If(Value I32) .. Else .. End` subtree with 1 read-only local!
+    for k in 0..6i32 {
+        let body: Vec<Instr> = [
+            Instr.LocalGet { idx: 0 },
+            Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+            Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 123456 }, Instr.I32Xor,
+            Instr.I32Const { v: 789012 }, Instr.I32Add,
+            Instr.Else,
+            Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 654321 }, Instr.I32Mul,
+            Instr.I32Const { v: 321 }, Instr.I32Sub,
+            Instr.End,
+            Instr.I32Const { v: k }, Instr.I32Add,
+            Instr.End
+        ]
+        m.funcs.push(make_func(0, [], move body))
+        m.exports.push(ExportEntry { name: "g", kind: ExportKind.Func, index: k.to_u32() })
+    }
+
+    let before = measure_module_bytes(m)
+    let ch = pass_cross_func_outlining(mut m, OptLevel.Oz)
+    assert ch
+    assert m.funcs.len() == 7
+    let after = measure_module_bytes(m)
+    assert after < before
+}

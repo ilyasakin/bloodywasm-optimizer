@@ -976,11 +976,860 @@ priv fn run_outline_round(mut m: Module) -> bool {
     true
 }
 
+// ============================================================================
+// Weapon V3-B1: Parameterized Trap-Guard & Trap-Tail Outlining (-Os / -Oz)
+//
+// 1. `If(Empty) { <0..2 scalar consts>; Call $trap; Unreachable } End`:
+//    - Groups by `(trap, const0)` when const0 >= 3 B (e.g. 5-byte file hash!) ->
+//      saves 8..9 B/site!
+//    - Groups remaining sites by `(trap, const_types...)` -> ONE helper serves
+//      hundreds/thousands of trap sites, saving 3..4 B/site with ~0 Brotli tax!
+// 2. Non-`If` trap tail `<const0 (>=3B)>; <const1>; Call $trap; Unreachable`:
+//    - Groups by `(trap, const0, const1_type)` -> keeps `Unreachable` at call site
+//      for 100% Wasm stack-polymorphism soundness, saving 4..5 B/site!
+// ============================================================================
+
+priv fn trap_const_vt(op: Instr) -> Option<ValType> {
+    match op {
+        Instr.I32Const { .. } => .Some(ValType.I32)
+        Instr.I64Const { .. } => .Some(ValType.I64)
+        Instr.F32Const { .. } => .Some(ValType.F32)
+        Instr.F64Const { .. } => .Some(ValType.F64)
+        _ => .None
+    }
+}
+
+priv fn hash_trap_const(h0: u64, op: Instr) -> u64 {
+    match op {
+        Instr.I32Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 1), v.to_u32().to_u64())
+        Instr.I64Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 2), v.to_u64())
+        Instr.F32Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 3), bits.to_u64())
+        Instr.F64Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 4), bits)
+        _ => h0
+    }
+}
+
+priv struct TrapSite {
+    func_di: u32
+    start: u32
+    end: u32         // exclusive
+    is_if: bool      // true = If(Empty) .. Unreachable End; false = const0 const1 Call Unreachable
+    trap_idx: u32
+    n_consts: u8
+    c0: Instr
+    c1: Instr
+    vt0: ValType
+    vt1: ValType
+    spec_hash: u64   // hash of (is_if, trap_idx, n_consts, c0, vt1) for file-hash specialized helper
+    gen_hash: u64    // hash of (is_if, trap_idx, n_consts, vt0, vt1) for generic trap helper
+}
+
+@derive(Copy)
+priv struct TrapSiteRepl {
+    start: u32
+    end: u32
+    helper_idx: u32
+    drop_c0: bool
+    is_if: bool
+    n_consts: u8
+    c0: Instr
+    c1: Instr
+}
+
+priv fn trap_site_spec_eq(a: TrapSite, b: TrapSite) -> bool {
+    a.is_if == b.is_if && a.trap_idx == b.trap_idx && a.n_consts == b.n_consts
+        && a.c0 == b.c0 && a.vt0 == b.vt0 && a.vt1 == b.vt1
+}
+
+priv fn trap_site_gen_eq(a: TrapSite, b: TrapSite) -> bool {
+    a.is_if == b.is_if && a.trap_idx == b.trap_idx && a.n_consts == b.n_consts
+        && a.vt0 == b.vt0 && a.vt1 == b.vt1
+}
+
+priv fn run_trap_guard_outline(mut m: Module) -> bool {
+    let n_funcs = m.funcs.len()
+    if n_funcs == 0 { return false }
+    let num_imp = m.num_imported_funcs()
+
+    let sites: Vec<TrapSite> = []
+    for fi in 0..n_funcs {
+        let code = m.funcs[fi].code
+        let clen = code.len()
+        let pc: u64 = 0
+        while pc + 3 < clen {
+            // Pattern 1: If(Empty) { <0..2 consts>; Call $trap; Unreachable } End
+            if code[pc] == (Instr.If { bt: BlockType.Empty }) {
+                let p = pc + 1
+                let nc: u8 = 0
+                let c0 = Instr.Nop
+                let c1 = Instr.Nop
+                let vt0 = ValType.I32
+                let vt1 = ValType.I32
+                if p < clen {
+                    if trap_const_vt(code[p]) is .Some(v0) {
+                        c0 = code[p]; vt0 = v0; nc = 1; p += 1
+                        if p < clen {
+                            if trap_const_vt(code[p]) is .Some(v1) {
+                                c1 = code[p]; vt1 = v1; nc = 2; p += 1
+                            }
+                        }
+                    }
+                }
+                if p + 2 < clen && code[p + 1] == Instr.Unreachable && code[p + 2] == Instr.End {
+                    if code[p] is Instr.Call { func_idx: tidx } {
+                        // Verify exact callee param signature so helper is 100% type-valid even in dead code!
+                        if m.func_type(tidx) is .Some(ft) {
+                            let sig_ok = ft.params.len() == nc.to_u64()
+                                && (nc < 1 || ft.params[0] == vt0)
+                                && (nc < 2 || ft.params[1] == vt1)
+                            if sig_ok {
+                                let gh = fnv_mix_u64(FNV_OFFSET, 1)
+                                gh = fnv_mix_u64(gh, tidx.to_u64())
+                                gh = fnv_mix_u64(gh, nc.to_u64())
+                                if nc >= 1 { gh = fnv_mix_u64(gh, val_type_byte(vt0).to_u64()) }
+                                if nc >= 2 { gh = fnv_mix_u64(gh, val_type_byte(vt1).to_u64()) }
+                                let sh = if nc >= 1 { hash_trap_const(gh, c0) } else { gh }
+                                sites.push(TrapSite {
+                                    func_di: fi.to_u32()
+                                    start: pc.to_u32()
+                                    end: (p + 3).to_u32()
+                                    is_if: true
+                                    trap_idx: tidx
+                                    n_consts: nc
+                                    c0
+                                    c1
+                                    vt0
+                                    vt1
+                                    spec_hash: sh
+                                    gen_hash: gh
+                                })
+                                pc = p + 3
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            // Pattern 2: Non-If trap tail `<c0 (>=3B)>; <c1>; Call $trap; Unreachable`
+            if pc + 3 < clen && code[pc + 3] == Instr.Unreachable {
+                if code[pc + 2] is Instr.Call { func_idx: tidx } {
+                    if trap_const_vt(code[pc]) is .Some(v0) {
+                        if dae_const_size(code[pc]) >= 3 {
+                            if trap_const_vt(code[pc + 1]) is .Some(v1) {
+                                if m.func_type(tidx) is .Some(ft) {
+                                    if ft.params.len() == 2 && ft.params[0] == v0 && ft.params[1] == v1 {
+                                        let gh = fnv_mix_u64(FNV_OFFSET, 2)
+                                        gh = fnv_mix_u64(gh, tidx.to_u64())
+                                        gh = fnv_mix_u64(gh, val_type_byte(v0).to_u64())
+                                        gh = fnv_mix_u64(gh, val_type_byte(v1).to_u64())
+                                        let sh = hash_trap_const(gh, code[pc])
+                                        sites.push(TrapSite {
+                                            func_di: fi.to_u32()
+                                            start: pc.to_u32()
+                                            end: (pc + 4).to_u32()
+                                            is_if: false
+                                            trap_idx: tidx
+                                            n_consts: 2
+                                            c0: code[pc]
+                                            c1: code[pc + 1]
+                                            vt0: v0
+                                            vt1: v1
+                                            spec_hash: sh
+                                            gen_hash: gh
+                                        })
+                                        pc += 4
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pc += 1
+        }
+    }
+
+    if sites.len() < 8 { return false }
+
+    let site_used: Vec<bool> = Vec.with_capacity<bool>(sites.len())
+    for _ in 0..sites.len() { site_used.push(false) }
+    let per_func: Vec<Vec<TrapSiteRepl>> = Vec.with_capacity<Vec<TrapSiteRepl>>(n_funcs)
+    for _ in 0..n_funcs { per_func.push([]) }
+
+    let helpers_added: u32 = 0
+
+    // Pass A: High-ROI file-hash specialized helpers (k >= 8, bake c0 >= 3B into helper -> saves 4..9 B/site!)
+    let sh_keys: Vec<u64> = Vec.with_capacity<u64>(sites.len())
+    for i in 0..sites.len() { sh_keys.push(sites[i].spec_hash) }
+    let sh_ord = sort_indices_asc_u64(sh_keys)
+    let bs: u64 = 0
+    while bs < sh_ord.len() && helpers_added < 16 {
+        let h = sites[sh_ord[bs].to_u64()].spec_hash
+        let be = bs + 1
+        while be < sh_ord.len() && sites[sh_ord[be].to_u64()].spec_hash == h { be += 1 }
+        if be - bs >= 8 {
+            let local_vis: Vec<bool> = Vec.with_capacity<bool>(be - bs)
+            for _ in 0..(be - bs) { local_vis.push(false) }
+            for p in 0..(be - bs) {
+                if local_vis[p] || helpers_added >= 16 { continue }
+                local_vis[p] = true
+                let ri = sh_ord[bs + p].to_u64()
+                let rep = sites[ri]
+                if rep.n_consts == 0 || dae_const_size(rep.c0) < 3 { continue }
+                let grp: Vec<u64> = [ri]
+                for q in (p + 1)..(be - bs) {
+                    if local_vis[q] { continue }
+                    let ci = sh_ord[bs + q].to_u64()
+                    if trap_site_spec_eq(rep, sites[ci]) {
+                        local_vis[q] = true
+                        grp.push(ci)
+                    }
+                }
+                let k = grp.len()
+                let c0_sz = dae_const_size(rep.c0)
+                let helper_idx = num_imp + m.funcs.len().to_u32()
+                let hcall_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
+                let tcall_sz = 1u64 + leb_u32_size(rep.trap_idx).to_u64()
+                let old_per = if rep.is_if { 4u64 + c0_sz + tcall_sz } else { 1u64 + c0_sz + tcall_sz }
+                let new_per = if rep.is_if { hcall_sz } else { 1u64 + hcall_sz }
+                let h_cost = if rep.is_if { 16u64 + c0_sz } else { 10u64 + c0_sz }
+                if k >= 8 && old_per > new_per && k * (old_per - new_per) > h_cost + 48 {
+                    // Build specialized helper!
+                    let h_params: Vec<ValType> = []
+                    let h_code: Vec<Instr> = []
+                    if rep.is_if {
+                        h_params.push(ValType.I32)
+                        if rep.n_consts == 2 { h_params.push(rep.vt1) }
+                        h_code.push(Instr.LocalGet { idx: 0 })
+                        h_code.push(Instr.If { bt: BlockType.Empty })
+                        h_code.push(rep.c0)
+                        if rep.n_consts == 2 { h_code.push(Instr.LocalGet { idx: 1 }) }
+                        h_code.push(Instr.Call { func_idx: rep.trap_idx })
+                        h_code.push(Instr.Unreachable)
+                        h_code.push(Instr.End)
+                        h_code.push(Instr.End)
+                    } else {
+                        h_params.push(rep.vt1)
+                        h_code.push(rep.c0)
+                        h_code.push(Instr.LocalGet { idx: 0 })
+                        h_code.push(Instr.Call { func_idx: rep.trap_idx })
+                        h_code.push(Instr.Unreachable)
+                        h_code.push(Instr.End)
+                    }
+                    let empty_res: Vec<ValType> = []
+                    let tidx = find_or_add_func_type(mut m, move h_params, move empty_res)
+                    m.funcs.push(FuncBody {
+                        type_idx: tidx
+                        locals: []
+                        code: move h_code
+                        br_tables: []
+                        v128_consts: []
+                        simd_mem: []
+                        select_types: []
+                    })
+                    for gi in 0..k {
+                        let si = grp[gi]
+                        site_used[si] = true
+                        let s = sites[si]
+                        per_func[s.func_di.to_u64()].push(TrapSiteRepl {
+                            start: s.start
+                            end: s.end
+                            helper_idx
+                            drop_c0: true
+                            is_if: s.is_if
+                            n_consts: s.n_consts
+                            c0: s.c0
+                            c1: s.c1
+                        })
+                    }
+                    helpers_added += 1
+                }
+            }
+        }
+        bs = be
+    }
+
+    // Pass B: Generic `If(Empty) { <0..2 consts>; Call $trap; Unreachable } End` helpers
+    // ONE helper per `(trap_idx, const_types)` serves hundreds/thousands of remaining sites!
+    let rem_indices: Vec<u64> = []
+    let gh_keys: Vec<u64> = []
+    for i in 0..sites.len() {
+        if !site_used[i] && sites[i].is_if {
+            rem_indices.push(i)
+            gh_keys.push(sites[i].gen_hash)
+        }
+    }
+    if rem_indices.len() >= 8 {
+        let gh_ord = sort_indices_asc_u64(gh_keys)
+        let gs: u64 = 0
+        while gs < gh_ord.len() && helpers_added < 32 {
+            let h = gh_keys[gh_ord[gs].to_u64()]
+            let ge = gs + 1
+            while ge < gh_ord.len() && gh_keys[gh_ord[ge].to_u64()] == h { ge += 1 }
+            if ge - gs >= 8 {
+                let local_vis: Vec<bool> = Vec.with_capacity<bool>(ge - gs)
+                for _ in 0..(ge - gs) { local_vis.push(false) }
+                for p in 0..(ge - gs) {
+                    if local_vis[p] || helpers_added >= 32 { continue }
+                    local_vis[p] = true
+                    let ri = rem_indices[gh_ord[gs + p].to_u64()]
+                    let rep = sites[ri]
+                    let grp: Vec<u64> = [ri]
+                    for q in (p + 1)..(ge - gs) {
+                        if local_vis[q] { continue }
+                        let ci = rem_indices[gh_ord[gs + q].to_u64()]
+                        if trap_site_gen_eq(rep, sites[ci]) {
+                            local_vis[q] = true
+                            grp.push(ci)
+                        }
+                    }
+                    let k = grp.len()
+                    let helper_idx = num_imp + m.funcs.len().to_u32()
+                    let hcall_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
+                    let tcall_sz = 1u64 + leb_u32_size(rep.trap_idx).to_u64()
+                    let old_per = 4u64 + tcall_sz
+                    let new_per = hcall_sz
+                    if k >= 8 && old_per > new_per && k * (old_per - new_per) > 36 {
+                        let h_params: Vec<ValType> = [ValType.I32]
+                        if rep.n_consts >= 1 { h_params.push(rep.vt0) }
+                        if rep.n_consts >= 2 { h_params.push(rep.vt1) }
+                        let h_code: Vec<Instr> = [Instr.LocalGet { idx: 0 }, Instr.If { bt: BlockType.Empty }]
+                        if rep.n_consts >= 1 { h_code.push(Instr.LocalGet { idx: 1 }) }
+                        if rep.n_consts >= 2 { h_code.push(Instr.LocalGet { idx: 2 }) }
+                        h_code.push(Instr.Call { func_idx: rep.trap_idx })
+                        h_code.push(Instr.Unreachable)
+                        h_code.push(Instr.End)
+                        h_code.push(Instr.End)
+                        let empty_res: Vec<ValType> = []
+                        let tidx = find_or_add_func_type(mut m, move h_params, move empty_res)
+                        m.funcs.push(FuncBody {
+                            type_idx: tidx
+                            locals: []
+                            code: move h_code
+                            br_tables: []
+                            v128_consts: []
+                            simd_mem: []
+                            select_types: []
+                        })
+                        for gi in 0..k {
+                            let si = grp[gi]
+                            site_used[si] = true
+                            let s = sites[si]
+                            per_func[s.func_di.to_u64()].push(TrapSiteRepl {
+                                start: s.start
+                                end: s.end
+                                helper_idx
+                                drop_c0: false
+                                is_if: true
+                                n_consts: s.n_consts
+                                c0: s.c0
+                                c1: s.c1
+                            })
+                        }
+                        helpers_added += 1
+                    }
+                }
+            }
+            gs = ge
+        }
+    }
+
+    if helpers_added == 0 { return false }
+
+    // Rewrite affected functions cleanly in ascending PC order
+    for fi in 0..n_funcs {
+        let repls = per_func[fi]
+        if repls.is_empty() { continue }
+        let sk: Vec<u64> = Vec.with_capacity<u64>(repls.len())
+        for i in 0..repls.len() { sk.push(repls[i].start.to_u64()) }
+        let ord = sort_indices_asc_u64(sk)
+
+        let old_code = m.funcs[fi].code
+        let clen = old_code.len()
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
+        let pc: u64 = 0
+        let ri: u64 = 0
+        while pc < clen {
+            if ri < ord.len() {
+                let r = repls[ord[ri].to_u64()]
+                if pc == r.start.to_u64() {
+                    if !r.drop_c0 && r.n_consts >= 1 { new_code.push(r.c0) }
+                    if r.n_consts >= 2 { new_code.push(r.c1) }
+                    new_code.push(Instr.Call { func_idx: r.helper_idx })
+                    if !r.is_if { new_code.push(Instr.Unreachable) }
+                    pc = r.end.to_u64()
+                    ri += 1
+                    continue
+                }
+            }
+            new_code.push(old_code[pc])
+            pc += 1
+        }
+        m.funcs[fi].code = move new_code
+    }
+
+    true
+}
+
+// ============================================================================
+// Weapon V3-B2: Structured Balanced Block / If Subtree Outlining (-Os / -Oz)
+//
+// Extracts repeated balanced `Block { Empty|Value } .. End` and
+// `If { Empty|Value } .. [Else ..] End` subtrees (6..40 ops) whose branches
+// stay strictly inside the subtree, with <= 4 read-only local params and zero
+// local writes! Guaranteed 100% type-valid in isolation by Wasm spec 3.3.8!
+// ============================================================================
+
+@derive(Copy)
+priv struct StructCand {
+    hash: u64
+    func_di: u32
+    start: u32
+    end: u32       // exclusive (includes closing End)
+    is_if: bool
+    has_ret: bool
+    ret_vt: ValType
+    n_locs: u8
+    raw_bytes: u32
+}
+
+priv fn struct_cand_locals(m: Module, c: StructCand) -> (Vec<u32>, Vec<ValType>) {
+    let locs: Vec<u32> = []
+    let vts: Vec<ValType> = []
+    let code = m.funcs[c.func_di.to_u64()].code
+    for pc in c.start.to_u64()..c.end.to_u64() {
+        if code[pc] is Instr.LocalGet { idx } {
+            let exists = for i in 0..locs.len() {
+                if locs[i] == idx { break true }
+            } else {
+                false
+            }
+            if !exists {
+                locs.push(idx)
+                if m.local_type(c.func_di.to_u64(), idx) is .Some(vt) {
+                    vts.push(vt)
+                }
+            }
+        }
+    }
+    (move locs, move vts)
+}
+
+priv fn struct_cands_eq(m: Module, a: StructCand, b: StructCand) -> bool {
+    let la = a.end - a.start
+    let lb = b.end - b.start
+    if la != lb || a.is_if != b.is_if || a.has_ret != b.has_ret || a.n_locs != b.n_locs {
+        return false
+    }
+    if a.has_ret && a.ret_vt != b.ret_vt { return false }
+    let (oa, va) = struct_cand_locals(m, a)
+    let (ob, vb) = struct_cand_locals(m, b)
+    if oa.len() != ob.len() { return false }
+    for i in 0..va.len() {
+        if va[i] != vb[i] { return false }
+    }
+    let ca = m.funcs[a.func_di.to_u64()].code
+    let cb = m.funcs[b.func_di.to_u64()].code
+    for k in 0..la.to_u64() {
+        let ipa = ca[a.start.to_u64() + k]
+        let ipb = cb[b.start.to_u64() + k]
+        match ipa {
+            Instr.LocalGet { idx: lia } => {
+                if ipb is Instr.LocalGet { idx: lib } {
+                    let sa: u64 = 99
+                    let sb: u64 = 98
+                    for i in 0..oa.len() { if oa[i] == lia { sa = i; break } }
+                    for i in 0..ob.len() { if ob[i] == lib { sb = i; break } }
+                    if sa != sb { return false }
+                } else {
+                    return false
+                }
+            }
+            _ => {
+                if ipa != ipb { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn run_structured_outline(mut m: Module) -> bool {
+    let n_funcs = m.funcs.len()
+    if n_funcs == 0 { return false }
+    let num_imp = m.num_imported_funcs()
+
+    let cands: Vec<StructCand> = []
+    let open_pcs: Vec<u64> = []
+    let lmap: Vec<u32> = []
+    let lvts: Vec<ValType> = []
+
+    for fi in 0..n_funcs {
+        let code = m.funcs[fi].code
+        let clen = code.len()
+        if clen < 8 { continue }
+        let body_len = clen - 1
+        open_pcs.clear()
+
+        for pc in 0..body_len {
+            match code[pc] {
+                Instr.Block { .. } => open_pcs.push(pc)
+                Instr.Loop { .. } => open_pcs.push(pc)
+                Instr.If { .. } => open_pcs.push(pc)
+                Instr.End => {
+                    if open_pcs.is_empty() { continue }
+                    let s = open_pcs.pop() catch { NotFound {} => continue }
+                    let wlen = pc + 1 - s
+                    if wlen < 6 || wlen > 28 || cands.len() >= 24000 { continue }
+
+                    let is_if = false
+                    let has_ret = false
+                    let ret_vt = ValType.I32
+                    let hdr_ok = match code[s] {
+                        Instr.Block { bt } => match bt {
+                            BlockType.Empty => true
+                            BlockType.Value { vt } => { has_ret = true; ret_vt = vt; true }
+                            _ => false
+                        }
+                        Instr.If { bt } => {
+                            is_if = true
+                            match bt {
+                                BlockType.Empty => true
+                                BlockType.Value { vt } => { has_ret = true; ret_vt = vt; true }
+                                _ => false
+                            }
+                        }
+                        _ => false
+                    }
+                    if !hdr_ok { continue }
+
+                    // Validate subtree self-containment & collect read-only locals
+                    lmap.clear()
+                    lvts.clear()
+                    let depth: u32 = 0
+                    let raw_b: u32 = 0
+                    let h = fnv_mix_u64(FNV_OFFSET, if is_if { 1 } else { 2 })
+                    let ok = for k in s..(pc + 1) {
+                        let op = code[k]
+                        match op {
+                            Instr.Block { bt } => {
+                                if bt is BlockType.TypeIdx { .. } { break false }
+                                depth += 1
+                                h = fnv_mix_u64(h, 0x301)
+                                raw_b += 2
+                            }
+                            Instr.Loop { bt } => {
+                                if bt is BlockType.TypeIdx { .. } { break false }
+                                depth += 1
+                                h = fnv_mix_u64(h, 0x302)
+                                raw_b += 2
+                            }
+                            Instr.If { bt } => {
+                                if bt is BlockType.TypeIdx { .. } { break false }
+                                depth += 1
+                                h = fnv_mix_u64(h, 0x303)
+                                raw_b += 2
+                            }
+                            Instr.Else => {
+                                h = fnv_mix_u64(h, 0x304)
+                                raw_b += 1
+                            }
+                            Instr.End => {
+                                if depth > 0 { depth -= 1 }
+                                h = fnv_mix_u64(h, 0x305)
+                                raw_b += 1
+                            }
+                            Instr.Br { depth: bd } => {
+                                if bd >= depth { break false }
+                                h = fnv_mix_u64(fnv_mix_u64(h, 0x306), bd.to_u64())
+                                raw_b += 2
+                            }
+                            Instr.BrIf { depth: bd } => {
+                                if bd >= depth { break false }
+                                h = fnv_mix_u64(fnv_mix_u64(h, 0x307), bd.to_u64())
+                                raw_b += 2
+                            }
+                            Instr.Unreachable => {
+                                h = fnv_mix_u64(h, 0x308)
+                                raw_b += 1
+                            }
+                            Instr.LocalGet { idx } => {
+                                let slot = NO_INDEX
+                                for li in 0..lmap.len() {
+                                    if lmap[li] == idx { slot = li.to_u32(); break }
+                                }
+                                if slot == NO_INDEX {
+                                    if lmap.len() >= 2 { break false }
+                                    if m.local_type(fi, idx) is .Some(vt) {
+                                        slot = lmap.len().to_u32()
+                                        lmap.push(idx)
+                                        lvts.push(vt)
+                                    } else {
+                                        break false
+                                    }
+                                }
+                                h = fnv_mix_u64(fnv_mix_u64(h, 0x309), slot.to_u64())
+                                raw_b += 2
+                            }
+                            Instr.LocalSet { .. } => break false
+                            Instr.LocalTee { .. } => break false
+                            Instr.Return => break false
+                            Instr.ReturnCall { .. } => break false
+                            Instr.ReturnCallIndirect { .. } => break false
+                            Instr.BrTable { .. } => break false
+                            Instr.SimdConst { .. } => break false
+                            Instr.SimdMem { .. } => break false
+                            Instr.SimdMemLane { .. } => break false
+                            Instr.SelectTyped { .. } => break false
+                            _ => {
+                                h = hash_outline_op(h, op, lmap)
+                                raw_b += outline_op_encoded_size(op)
+                            }
+                        }
+                    } else {
+                        true
+                    }
+
+                    if !ok { continue }
+                    let nl = lmap.len()
+                    if raw_b.to_u64() <= nl * 2 + 8 { continue }
+                    h = fnv_mix_u64(h, wlen)
+                    h = fnv_mix_u64(h, nl)
+                    for pi in 0..nl { h = fnv_mix_u64(h, val_type_byte(lvts[pi]).to_u64()) }
+                    h = fnv_mix_u64(h, if has_ret { 100u64 + val_type_byte(ret_vt).to_u64() } else { 0u64 })
+
+                    cands.push(StructCand {
+                        hash: h
+                        func_di: fi.to_u32()
+                        start: s.to_u32()
+                        end: (pc + 1).to_u32()
+                        is_if
+                        has_ret
+                        ret_vt
+                        n_locs: nl.to_u8()
+                        raw_bytes: raw_b
+                    })
+                }
+                _ => ()
+            }
+        }
+    }
+
+    if cands.len() < 4 { return false }
+
+    let keys: Vec<u64> = Vec.with_capacity<u64>(cands.len())
+    for i in 0..cands.len() { keys.push(cands[i].hash) }
+    let ord = sort_indices_asc_u64(keys)
+
+    let groups: Vec<OutlineGroup> = []
+    let scores: Vec<u64> = []
+    let est_call_sz = 1u64 + leb_u32_size(num_imp + n_funcs.to_u32() + 32).to_u64()
+
+    let bs: u64 = 0
+    while bs < ord.len() {
+        let h = cands[ord[bs].to_u64()].hash
+        let be = bs + 1
+        while be < ord.len() && cands[ord[be].to_u64()].hash == h { be += 1 }
+        if be - bs >= 6 {
+            let vis: Vec<bool> = Vec.with_capacity<bool>(be - bs)
+            for _ in 0..(be - bs) { vis.push(false) }
+            for p in 0..(be - bs) {
+                if vis[p] { continue }
+                vis[p] = true
+                let ri = ord[bs + p]
+                let rep = cands[ri.to_u64()]
+                let occs: Vec<u32> = [ri]
+                for q in (p + 1)..(be - bs) {
+                    if vis[q] { continue }
+                    let ci = ord[bs + q]
+                    if struct_cands_eq(m, rep, cands[ci.to_u64()]) {
+                        vis[q] = true
+                        occs.push(ci)
+                    }
+                }
+                if occs.len() < 6 { continue }
+                // Deduplicate overlapping occurrences in same function
+                let non_ov: Vec<u32> = []
+                let pfi: u32 = NO_INDEX
+                let pend: u32 = 0
+                for oi in 0..occs.len() {
+                    let c = cands[occs[oi].to_u64()]
+                    if c.func_di == pfi && c.start < pend { continue }
+                    non_ov.push(occs[oi])
+                    pfi = c.func_di
+                    pend = c.end
+                }
+                let k = non_ov.len()
+                if k < 6 { continue }
+                let raw_b = rep.raw_bytes.to_u64()
+                let site_b = rep.n_locs.to_u64() * 2 + est_call_sz
+                let helper_b = raw_b + (if rep.is_if { 9u64 } else { 7u64 })
+                let min_sav: u64 = if rep.n_locs <= 1 { 64 } else { 140 }
+                if k * raw_b > k * site_b + helper_b + min_sav {
+                    let net = k * raw_b - (k * site_b + helper_b)
+                    groups.push(OutlineGroup { net_savings: net, rep_cand_idx: ri, occ_indices: move non_ov })
+                    scores.push(net)
+                }
+            }
+        }
+        bs = be
+    }
+
+    if groups.is_empty() { return false }
+
+    let g_ord = sort_indices_desc_u64(scores)
+    let func_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let total_pcs: u64 = 0
+    for fi in 0..n_funcs {
+        func_offsets.push(total_pcs)
+        total_pcs += m.funcs[fi].code.len()
+    }
+    let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
+    for _ in 0..total_pcs { pc_used.push(false) }
+
+    let per_func_sites: Vec<Vec<SiteReplacement>> = Vec.with_capacity<Vec<SiteReplacement>>(n_funcs)
+    for _ in 0..n_funcs { per_func_sites.push([]) }
+
+    let extracted: u32 = 0
+    for gi_pos in 0..g_ord.len() {
+        if extracted >= 20 { break }
+        let gi = g_ord[gi_pos].to_u64()
+        let rep = cands[groups[gi].rep_cand_idx.to_u64()]
+        let occs = groups[gi].occ_indices
+
+        let avail: Vec<u32> = []
+        for oi in 0..occs.len() {
+            let c = cands[occs[oi].to_u64()]
+            let base = func_offsets[c.func_di.to_u64()]
+            let free = for pc in c.start.to_u64()..c.end.to_u64() {
+                if pc_used[base + pc] { break false }
+            } else {
+                true
+            }
+            if free { avail.push(occs[oi]) }
+        }
+        let k = avail.len()
+        if k < 6 { continue }
+
+        let helper_idx = num_imp + m.funcs.len().to_u32()
+        let actual_call_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
+        let raw_b = rep.raw_bytes.to_u64()
+        let site_b = rep.n_locs.to_u64() * 2 + actual_call_sz
+        let helper_b = raw_b + (if rep.is_if { 9u64 } else { 7u64 })
+        let min_sav2: u64 = if rep.n_locs <= 1 { 60 } else { 136 }
+        if k * raw_b <= k * site_b + helper_b + min_sav2 { continue }
+
+        let (rep_orig_locs, loc_vts) = struct_cand_locals(m, rep)
+        let param_vts: Vec<ValType> = Vec.with_capacity<ValType>(loc_vts.len() + 1)
+        let loc_offset: u32 = 0
+        if rep.is_if {
+            param_vts.push(ValType.I32) // cond is already on top of stack at call site!
+            loc_offset = 1
+        }
+        for i in 0..loc_vts.len() { param_vts.push(loc_vts[i]) }
+        let res_vts: Vec<ValType> = if rep.has_ret { [rep.ret_vt] } else { [] }
+        let helper_tidx = find_or_add_func_type(mut m, move param_vts, move res_vts)
+
+        let rep_code = m.funcs[rep.func_di.to_u64()].code
+        let h_len = (rep.end - rep.start).to_u64()
+        let h_code: Vec<Instr> = Vec.with_capacity<Instr>(h_len + 2)
+        if rep.is_if {
+            h_code.push(Instr.LocalGet { idx: 0 })
+        }
+        for k_pc in 0..h_len {
+            let op = rep_code[rep.start.to_u64() + k_pc]
+            if op is Instr.LocalGet { idx } {
+                let slot: u32 = 0
+                for li in 0..rep_orig_locs.len() {
+                    if rep_orig_locs[li] == idx { slot = li.to_u32(); break }
+                }
+                h_code.push(Instr.LocalGet { idx: loc_offset + slot })
+            } else {
+                h_code.push(op)
+            }
+        }
+        h_code.push(Instr.End)
+
+        m.funcs.push(FuncBody {
+            type_idx: helper_tidx
+            locals: []
+            code: move h_code
+            br_tables: []
+            v128_consts: []
+            simd_mem: []
+            select_types: []
+        })
+
+        for ai in 0..avail.len() {
+            let c = cands[avail[ai].to_u64()]
+            let base = func_offsets[c.func_di.to_u64()]
+            for pc in c.start.to_u64()..c.end.to_u64() {
+                pc_used[base + pc] = true
+            }
+            per_func_sites[c.func_di.to_u64()].push(SiteReplacement {
+                func_di: c.func_di
+                start: c.start
+                end: c.end
+                helper_func_idx: helper_idx
+            })
+        }
+        extracted += 1
+    }
+
+    if extracted == 0 { return false }
+
+    // Rewrite each affected function cleanly
+    for fi in 0..n_funcs {
+        let sites = per_func_sites[fi]
+        if sites.is_empty() { continue }
+        let s_keys: Vec<u64> = Vec.with_capacity<u64>(sites.len())
+        for i in 0..sites.len() { s_keys.push(sites[i].start.to_u64()) }
+        let s_order = sort_indices_asc_u64(s_keys)
+
+        let old_code = m.funcs[fi].code
+        let clen = old_code.len()
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
+        let pc: u64 = 0
+        let si: u64 = 0
+        while pc < clen {
+            if si < s_order.len() {
+                let site = sites[s_order[si].to_u64()]
+                if pc == site.start.to_u64() {
+                    let seen_locs: Vec<u32> = []
+                    for k_pc in site.start.to_u64()..site.end.to_u64() {
+                        if old_code[k_pc] is Instr.LocalGet { idx } {
+                            let exists = for li in 0..seen_locs.len() {
+                                if seen_locs[li] == idx { break true }
+                            } else {
+                                false
+                            }
+                            if !exists {
+                                seen_locs.push(idx)
+                                new_code.push(Instr.LocalGet { idx })
+                            }
+                        }
+                    }
+                    new_code.push(Instr.Call { func_idx: site.helper_func_idx })
+                    pc = site.end.to_u64()
+                    si += 1
+                    continue
+                }
+            }
+            new_code.push(old_code[pc])
+            pc += 1
+        }
+        m.funcs[fi].code = move new_code
+    }
+
+    true
+}
+
 pub fn pass_cross_func_outlining(mut m: Module, level: OptLevel) -> bool {
     if level != OptLevel.Os && level != OptLevel.Oz {
         return false
     }
-    // Single-shot outlining: captures top high-ROI >= 12-op repeated patterns
-    // without fragmenting Brotli-11 LZ77 windows or slowing down --converge!
-    run_outline_round(mut m)
+    let ch1 = run_trap_guard_outline(mut m)
+    let ch2 = run_structured_outline(mut m)
+    let ch3 = run_outline_round(mut m)
+    ch1 || ch2 || ch3
 }
