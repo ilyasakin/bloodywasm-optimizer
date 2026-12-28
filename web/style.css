@@ -550,6 +550,24 @@ code {
   border-color: var(--border-strong);
 }
 
+.toggle-chip-optin {
+  border-color: rgba(245, 158, 11, 0.28);
+}
+
+.toggle-chip-optin:has(input:checked) {
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(245, 158, 11, 0.10);
+}
+
+.toggle-chip-optin input:checked + .chip-box {
+  background: var(--amber);
+  border-color: #fbbf24;
+}
+
+.toggle-chip-optin .chip-copy small {
+  color: #fbbf24;
+}
+
 .toggle-chip input {
   position: absolute;
   opacity: 0;

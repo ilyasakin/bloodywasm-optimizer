@@ -178,7 +178,7 @@ pub struct SimdMemArg {
     lane: u8
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum Instr {
     // Control (0x00..0x11)
     Unreachable

@@ -360,7 +360,27 @@ priv fn emit_remapped_store(
     }
 }
 
-priv fn run_sret_write_only_round(mut m: Module, level: OptLevel) -> bool {
+priv fn sret_caller_has_plan_hit(
+    code: Vec<Instr>,
+    num_imp: u32,
+    n_funcs: u64,
+    plan_for_def: Vec<u32>,
+    plan_ok: Vec<bool>,
+) -> bool {
+    for pc in 0..code.len() {
+        if code[pc] is Instr.Call { func_idx } {
+            if func_idx >= num_imp {
+                let cdi = (func_idx - num_imp).to_u64()
+                if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX && plan_ok[plan_for_def[cdi].to_u64()] {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn run_sret_write_only_round(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs <= 1 { return false }
     let num_imp = m.num_imported_funcs()
@@ -381,9 +401,7 @@ priv fn run_sret_write_only_round(mut m: Module, level: OptLevel) -> bool {
         let f_idx = num_imp + di.to_u32()
         if pinned[f_idx.to_u64()] { continue }
         if analyze_sret_callee(m, di, num_imp) is .Some(plan) {
-            // In -Os/-Oz, limit to <= 2 returned values so call-site store glue never bloats code size!
-            let max_ret: u64 = if level == OptLevel.Oz || level == OptLevel.Os { 2 } else { 4 }
-            if plan.stores.len() <= max_ret {
+            if plan.stores.len() <= 4 {
                 let pid = plans.len().to_u32()
                 plan_for_def[di] = pid
                 plans.push(move plan)
@@ -466,13 +484,9 @@ priv fn run_sret_write_only_round(mut m: Module, level: OptLevel) -> bool {
         }
     }
 
-    // Filter out unused or rejected plans; in -Os/-Oz require call_cnt >= 1 and compact benefit
     let any_ok = false
     for pid in 0..plans.len() {
         if plan_call_cnt[pid] == 0 {
-            plan_ok[pid] = false
-        } else if (level == OptLevel.Oz || level == OptLevel.Os) && plans[pid].stores.len() > 1 && plan_call_cnt[pid] > 4 {
-            // Avoid call-site multi-store bloat in -Oz when called many times
             plan_ok[pid] = false
         }
         if plan_ok[pid] { any_ok = true }
@@ -483,19 +497,7 @@ priv fn run_sret_write_only_round(mut m: Module, level: OptLevel) -> bool {
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        let has_hit = for pc in 0..clen {
-            if code[pc] is Instr.Call { func_idx } {
-                if func_idx >= num_imp {
-                    let cdi = (func_idx - num_imp).to_u64()
-                    if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX && plan_ok[plan_for_def[cdi].to_u64()] {
-                        break true
-                    }
-                }
-            }
-        } else {
-            false
-        }
-        if !has_hit { continue }
+        if !sret_caller_has_plan_hit(code, num_imp, n_funcs, plan_for_def, plan_ok) { continue }
 
         let caller_code = code.clone()
         let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
@@ -827,12 +829,12 @@ priv fn emit_remapped_load(
     }
 }
 
-priv fn run_ro_struct_round(mut m: Module, level: OptLevel) -> bool {
+priv fn run_ro_struct_round(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs <= 1 { return false }
     let num_imp = m.num_imported_funcs()
     let pinned = compute_pinned_funcs(m)
-    let max_fields: u64 = if level == OptLevel.Oz || level == OptLevel.Os { 2 } else { 4 }
+    let max_fields: u64 = 4
 
     let plans: Vec<RoCalleePlan> = []
     let plan_for_def: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
@@ -908,8 +910,6 @@ priv fn run_ro_struct_round(mut m: Module, level: OptLevel) -> bool {
     for pid in 0..plans.len() {
         if plan_call_cnt[pid] == 0 {
             plan_ok[pid] = false
-        } else if (level == OptLevel.Oz || level == OptLevel.Os) && plans[pid].fields.len() > 1 && plan_call_cnt[pid] > 4 {
-            plan_ok[pid] = false
         }
         if plan_ok[pid] { any_ok = true }
     }
@@ -919,19 +919,7 @@ priv fn run_ro_struct_round(mut m: Module, level: OptLevel) -> bool {
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        let has_hit = for pc in 0..clen {
-            if code[pc] is Instr.Call { func_idx } {
-                if func_idx >= num_imp {
-                    let cdi = (func_idx - num_imp).to_u64()
-                    if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX && plan_ok[plan_for_def[cdi].to_u64()] {
-                        break true
-                    }
-                }
-            }
-        } else {
-            false
-        }
-        if !has_hit { continue }
+        if !sret_caller_has_plan_hit(code, num_imp, n_funcs, plan_for_def, plan_ok) { continue }
 
         let caller_code = code.clone()
         let repl_start: Vec<u64> = []
@@ -1068,8 +1056,8 @@ pub fn pass_sret_scalarize(mut m: Module, level: OptLevel) -> bool {
     }
     let any_changed = false
     for _ in 0..2 {
-        let ch1 = run_sret_write_only_round(mut m, level)
-        let ch2 = run_ro_struct_round(mut m, level)
+        let ch1 = run_sret_write_only_round(mut m)
+        let ch2 = run_ro_struct_round(mut m)
         if ch1 || ch2 {
             any_changed = true
         } else {

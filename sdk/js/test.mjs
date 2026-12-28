@@ -444,6 +444,63 @@ async function main() {
     assert.equal(tcInst.instance.exports.tail_inc(41), 42);
   });
 
+  await test('preserves traps by default and eliminates if(cond){unreachable} ONLY when trapsNeverHappen: true', async () => {
+    // (func (export "guarded") (param i32) (result i32)
+    //   local.get 0
+    //   if
+    //     unreachable
+    //   end
+    //   local.get 0
+    //   i32.const 7
+    //   i32.add)
+    const expName = Array.from(new TextEncoder().encode('guarded'));
+    const body = [
+      0,
+      0x20, 0, // local.get 0
+      0x04, 0x40, // if (void)
+      0x00, // unreachable
+      0x0b, // end
+      0x20, 0, // local.get 0
+      0x41, 7, // i32.const 7
+      0x6a, // i32.add
+      0x0b, // end
+    ];
+    const guardedWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...makeSection(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+      ...makeSection(3, [1, 0]),
+      ...makeSection(7, [1, expName.length, ...expName, 0x00, 0]),
+      ...makeSection(10, [1, ...encodeU32Leb(body.length), ...body]),
+    ]);
+    assert.ok(WebAssembly.validate(guardedWasm), 'Synthetic guarded Wasm must validate');
+
+    // Default (trapsNeverHappen omitted / false): trap MUST be preserved!
+    const safeRes = opt.optimize(guardedWasm, { level: 'O3' });
+    assert.ok(WebAssembly.validate(safeRes.bytes), 'Default -O3 guarded output must validate');
+    const safeInst = await WebAssembly.instantiate(safeRes.bytes, {});
+    assert.equal(safeInst.instance.exports.guarded(0), 7);
+    assert.throws(
+      () => safeInst.instance.exports.guarded(1),
+      WebAssembly.RuntimeError,
+      'Default -O3 MUST preserve trap when cond != 0'
+    );
+
+    // Opt-in trapsNeverHappen: true: if(cond){unreachable} branch MUST be eliminated!
+    const tnhRes = opt.optimize(guardedWasm, { level: 'O3', trapsNeverHappen: true, emitWat: true });
+    assert.ok(WebAssembly.validate(tnhRes.bytes), 'TNH -O3 output must validate');
+    assert.ok(
+      tnhRes.optimizedSize < safeRes.optimizedSize,
+      `Expected trapsNeverHappen to shrink guarded binary (${tnhRes.optimizedSize} vs ${safeRes.optimizedSize})`
+    );
+    assert.ok(
+      !tnhRes.wat || !tnhRes.wat.includes('unreachable'),
+      'Expected trapsNeverHappen WAT to eliminate unreachable'
+    );
+    const tnhInst = await WebAssembly.instantiate(tnhRes.bytes, {});
+    assert.equal(tnhInst.instance.exports.guarded(0), 7);
+    assert.equal(tnhInst.instance.exports.guarded(1), 8, 'TNH -O3 should have eliminated the trap guard');
+  });
+
   await test('supports reset() and dispose() lifecycle', async () => {
     const lifeOpt = await createOptimizer(optimizerWasmBytes);
     const beforeInst = lifeOpt._instance;

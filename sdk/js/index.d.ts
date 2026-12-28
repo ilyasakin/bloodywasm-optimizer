@@ -26,6 +26,12 @@ export interface OptimizeOptions {
   optimizeForWire?: boolean;
   /** Enable WebAssembly 2.0 tail-call optimization (`return_call` / `return_call_indirect`). */
   enableTailCall?: boolean;
+  /**
+   * Opt-in aggressive speed mode (`--traps-never-happen` / `--assume-no-traps`):
+   * assumes traps (`unreachable`, bounds/overflow checks) never execute at runtime
+   * and eliminates trap-only branches. Disabled (`false`) by default.
+   */
+  trapsNeverHappen?: boolean;
 }
 
 export interface TopLevelOptimizeOptions extends OptimizeOptions {

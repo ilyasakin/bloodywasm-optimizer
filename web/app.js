@@ -24,6 +24,7 @@ const FLAG_EMIT_WAT = 1 << 7;
 const FLAG_KEEP_DEBUG = 1 << 8;
 const FLAG_OPTIMIZE_FOR_WIRE = 1 << 9;
 const FLAG_ENABLE_TAIL_CALL = 1 << 10;
+const FLAG_TRAPS_NEVER_HAPPEN = 1 << 11;
 
 const WASM_SECTION_NAMES = Object.freeze({
   0: 'Custom',
@@ -60,6 +61,7 @@ const el = {
   flagEmitWat: document.getElementById('flag-emit-wat'),
   flagOptimizeForWire: document.getElementById('flag-optimize-for-wire'),
   flagEnableTailCall: document.getElementById('flag-enable-tail-call'),
+  flagTrapsNeverHappen: document.getElementById('flag-traps-never-happen'),
   cliPreview: document.getElementById('cli-preview'),
   btnRun: document.getElementById('btn-run'),
   btnDownload: document.getElementById('btn-download'),
@@ -499,6 +501,7 @@ function getCurrentFlags() {
   if (el.flagEmitWat.checked) flags |= FLAG_EMIT_WAT;
   if (el.flagOptimizeForWire?.checked) flags |= FLAG_OPTIMIZE_FOR_WIRE;
   if (el.flagEnableTailCall?.checked) flags |= FLAG_ENABLE_TAIL_CALL;
+  if (el.flagTrapsNeverHappen?.checked) flags |= FLAG_TRAPS_NEVER_HAPPEN;
   return flags;
 }
 
@@ -511,6 +514,7 @@ function updateCliPreview() {
   if (el.flagEmitWat.checked) parts.push('--emit-wat');
   if (el.flagOptimizeForWire?.checked) parts.push('--optimize-for-wire');
   if (el.flagEnableTailCall?.checked) parts.push('--enable-tail-call');
+  if (el.flagTrapsNeverHappen?.checked) parts.push('--traps-never-happen');
   if (state.inputName) parts.push(state.inputName);
   el.cliPreview.textContent = parts.join(' ');
 }
@@ -869,6 +873,7 @@ function wireEvents() {
     el.flagEmitWat,
     el.flagOptimizeForWire,
     el.flagEnableTailCall,
+    el.flagTrapsNeverHappen,
   ]) {
     cb?.addEventListener('change', () => {
       updateCliPreview();

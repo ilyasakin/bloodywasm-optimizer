@@ -702,3 +702,45 @@ test "mod v3 structured if-else subtree outlining extracts repeated blocks clean
     let after = measure_module_bytes(m)
     assert after < before
 }
+
+test "mod v4 hot-loop constant-argument specialization clones branch-driving callee in O3" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 0: helper(x, mode)
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })              // 1: driver(n)
+    // func 0: 22-op helper where param 1 drives an If branch
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Eq,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Mul,
+        Instr.I32Const { v: 7 }, Instr.I32Add,
+        Instr.I32Const { v: 11 }, Instr.I32Xor,
+        Instr.Else,
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 5 }, Instr.I32Add,
+        Instr.I32Const { v: 13 }, Instr.I32Mul,
+        Instr.I32Const { v: 17 }, Instr.I32Sub,
+        Instr.End,
+        Instr.I32Const { v: 1 }, Instr.I32Add,
+        Instr.End
+    ]))
+    // func 1: hot loop calling func 0 with constant mode = 1
+    m.funcs.push(make_func(1, [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 1 },
+        Instr.Call { func_idx: 0 },
+        Instr.LocalTee { idx: 0 },
+        Instr.I32Const { v: 100 },
+        Instr.I32LtS,
+        Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_devirt_rodata_ipsccp(mut m, OptLevel.O3)
+    assert ch
+    // Specialized clone (func 2) created taking 1 param (mode=1 substituted!) and called by driver
+    assert m.funcs.len() == 3
+    assert m.types[m.funcs[2].type_idx.to_u64()].params.len() == 1
+}

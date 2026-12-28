@@ -406,14 +406,14 @@ test "opt_options_from_flags matches ABI spec" {
     assert version() == "2.0.0"
 
     let o0 = opt_options_from_flags(0)
-    assert o0.level == OptLevel.O0 && !o0.converge && !o0.strip_debug && !o0.optimize_for_wire && !o0.enable_tail_call
+    assert o0.level == OptLevel.O0 && !o0.converge && !o0.strip_debug && !o0.optimize_for_wire && !o0.enable_tail_call && !o0.traps_never_happen
 
-    let oz = opt_options_from_flags(5 | 0x08 | 0x40 | 0x80 | 0x200 | 0x400)
+    let oz = opt_options_from_flags(5 | 0x08 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800)
     assert oz.level == OptLevel.Oz && oz.converge && oz.strip_debug && oz.strip_producers && oz.strip_target_features && oz.emit_wat
-    assert oz.optimize_for_wire && oz.enable_tail_call
+    assert oz.optimize_for_wire && oz.enable_tail_call && oz.traps_never_happen
 
     let oz_keep = opt_options_from_flags(5 | 0x100)
-    assert oz_keep.level == OptLevel.Oz && !oz_keep.strip_debug && !oz_keep.optimize_for_wire && !oz_keep.enable_tail_call
+    assert oz_keep.level == OptLevel.Oz && !oz_keep.strip_debug && !oz_keep.optimize_for_wire && !oz_keep.enable_tail_call && !oz_keep.traps_never_happen
 }
 
 test "wasm 2.0 tail-call return_call and return_call_indirect roundtrip, wat, and remap" {

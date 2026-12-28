@@ -349,6 +349,30 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                 let _ = pop_p(mut out)
                 return true
             }
+            // `(i64.extend_i32_{s,u}; i64.const c; i64.{add,sub,mul,and,or,xor}); i32.wrap_i64`
+            // -> `i32.const (i32)c; i32.{add,sub,mul,and,or,xor}` (100% exact mod 2^32!)
+            if cur == Instr.I32WrapI64 && avail >= 3
+                && (out[out.len() - 3] == Instr.I64ExtendI32U || out[out.len() - 3] == Instr.I64ExtendI32S)
+                && out[out.len() - 2] is Instr.I64Const { v: c }
+            {
+                let narrowed: Option<Instr> = match top {
+                    Instr.I64Add => .Some(Instr.I32Add)
+                    Instr.I64Sub => .Some(Instr.I32Sub)
+                    Instr.I64Mul => .Some(Instr.I32Mul)
+                    Instr.I64And => .Some(Instr.I32And)
+                    Instr.I64Or => .Some(Instr.I32Or)
+                    Instr.I64Xor => .Some(Instr.I32Xor)
+                    _ => .None
+                }
+                if narrowed is .Some(iop) {
+                    let _ = pop_p(mut out)
+                    let _ = pop_p(mut out)
+                    out[out.len() - 1] = Instr.I32Const { v: c.to_u64().to_u32().to_i32() }
+                    cur = iop
+                    changed = true
+                    continue
+                }
+            }
             // Redundant low-bit mask before `i32.wrap_i64`, `extend8_s`, `extend16_s`, `store8`, `store16`, `store32`!
             if cur == Instr.I32WrapI64 && avail >= 2 && top == Instr.I64And {
                 if out[out.len() - 2] is Instr.I64Const { v: m } && (m.to_u64() & 0xFFFF_FFFF) == 0xFFFF_FFFF {

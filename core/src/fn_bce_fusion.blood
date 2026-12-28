@@ -825,6 +825,565 @@ priv fn fuse_3x_rgb_i64_load8u_stores(mut func: FuncBody, num_params: u32, at: A
     changed
 }
 
+// ----------------------------------------------------------------------------
+// Pass 1B-pre: Cross-Local `i64.extend_i32_u` Narrowing (100% sound in ALL modes!)
+// Eliminates redundant 64-bit address extension chains across locals:
+//   `$l = i64.extend_i32_u($s); $l2 = $l | C; ...; i32.wrap_i64($l2)` -> `$s | (i32)C`
+//   `$l = i64.extend_i32_u($s); ...; i32.wrap_i64($l op C)`           -> `$s op32 (i32)C`
+//   `$l = i64.extend_i32_u($s); ...; i32.wrap_i64($l)`                -> `$s`
+// Directly unlocks 4-byte LE word fusion in `bloodpsx #165`, `#52`, and `#46`!
+// ----------------------------------------------------------------------------
+priv fn narrow_extended_locals_func(mut func: FuncBody, num_params: u32) -> bool {
+    let code = func.code
+    let n = code.len()
+    let tl = num_params.to_u64() + func.locals.len()
+    if n < 6 || tl == 0 {
+        return false
+    }
+
+    let ext_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let ext_src: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let or_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let or_src: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let or_c: Vec<i32> = Vec.with_capacity<i32>(tl)
+    for _ in 0..tl {
+        ext_gen.push(0)
+        ext_src.push(NO_INDEX)
+        or_gen.push(0)
+        or_src.push(NO_INDEX)
+        or_c.push(0)
+    }
+    let active: Vec<u32> = Vec.with_capacity<u32>(16)
+    let gen: u32 = 1
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let bb_start: u64 = 0
+    let changed = false
+
+    for i in 0..n {
+        let op = code[i]
+        if is_bf_ctrl(op) {
+            if !((op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })) {
+                gen += 1
+                active.clear()
+            }
+            out.push(op)
+            bb_start = out.len()
+            continue
+        }
+
+        // Rewrite `i32.wrap_i64` consuming a tracked extended/ORed local!
+        if op == Instr.I32WrapI64 {
+            let avail = out.len() - bb_start
+            if avail >= 1 && out[out.len() - 1] is Instr.LocalGet { idx: lx } && lx.to_u64() < tl {
+                let lu = lx.to_u64()
+                if or_gen[lu] == gen {
+                    let _ = pop_i_bf(mut out)
+                    out.push(Instr.LocalGet { idx: or_src[lu] })
+                    out.push(Instr.I32Const { v: or_c[lu] })
+                    out.push(Instr.I32Or)
+                    changed = true
+                    continue
+                }
+                if ext_gen[lu] == gen {
+                    let _ = pop_i_bf(mut out)
+                    out.push(Instr.LocalGet { idx: ext_src[lu] })
+                    changed = true
+                    continue
+                }
+            }
+            if avail >= 3
+                && out[out.len() - 3] is Instr.LocalGet { idx: lx }
+                && lx.to_u64() < tl && ext_gen[lx.to_u64()] == gen
+                && out[out.len() - 2] is Instr.I64Const { v: cv }
+            {
+                let bin32: Option<Instr> = match out[out.len() - 1] {
+                    Instr.I64Or => .Some(Instr.I32Or)
+                    Instr.I64Add => .Some(Instr.I32Add)
+                    Instr.I64Sub => .Some(Instr.I32Sub)
+                    Instr.I64And => .Some(Instr.I32And)
+                    Instr.I64Xor => .Some(Instr.I32Xor)
+                    _ => .None
+                }
+                if bin32 is .Some(bop) {
+                    let s = ext_src[lx.to_u64()]
+                    let c32 = (cv.to_u64() & 0xFFFF_FFFFu64).to_u32().to_i32()
+                    let _ = pop_i_bf(mut out)
+                    let _ = pop_i_bf(mut out)
+                    let _ = pop_i_bf(mut out)
+                    out.push(Instr.LocalGet { idx: s })
+                    out.push(Instr.I32Const { v: c32 })
+                    out.push(bop)
+                    changed = true
+                    continue
+                }
+            }
+        }
+
+        let wr_idx: u32 = match op {
+            Instr.LocalSet { idx } => idx
+            Instr.LocalTee { idx } => idx
+            _ => NO_INDEX
+        }
+        if wr_idx != NO_INDEX {
+            // Infer new provenance BEFORE invalidating `wr_idx` (handles self-overwrite `$l = $l | 3`!)
+            let new_ext_s: u32 = NO_INDEX
+            let new_or_s: u32 = NO_INDEX
+            let new_or_c: i32 = 0
+            let avail = out.len() - bb_start
+            if avail >= 2 && out[out.len() - 1] == Instr.I64ExtendI32U {
+                let s: u32 = match out[out.len() - 2] {
+                    Instr.LocalGet { idx } => idx
+                    Instr.LocalTee { idx } => idx
+                    _ => NO_INDEX
+                }
+                if s != NO_INDEX && s != wr_idx {
+                    new_ext_s = s
+                }
+            } else if avail >= 3
+                && out[out.len() - 1] == Instr.I64Or
+                && out[out.len() - 2] is Instr.I64Const { v: cv }
+                && out[out.len() - 3] is Instr.LocalGet { idx: lx }
+                && lx.to_u64() < tl && ext_gen[lx.to_u64()] == gen
+            {
+                let s = ext_src[lx.to_u64()]
+                if s != wr_idx {
+                    new_or_s = s
+                    new_or_c = (cv.to_u64() & 0xFFFF_FFFFu64).to_u32().to_i32()
+                }
+            }
+
+            // Invalidate `wr_idx` and any active local whose source is `wr_idx`
+            let wu = wr_idx.to_u64()
+            if wu < tl {
+                ext_gen[wu] = 0
+                or_gen[wu] = 0
+            }
+            for ai in 0..active.len() {
+                let al = active[ai].to_u64()
+                if al < tl {
+                    if ext_gen[al] == gen && ext_src[al] == wr_idx { ext_gen[al] = 0 }
+                    if or_gen[al] == gen && or_src[al] == wr_idx { or_gen[al] = 0 }
+                }
+            }
+
+            if wu < tl && (new_ext_s != NO_INDEX || new_or_s != NO_INDEX) {
+                if new_ext_s != NO_INDEX {
+                    ext_gen[wu] = gen
+                    ext_src[wu] = new_ext_s
+                } else {
+                    or_gen[wu] = gen
+                    or_src[wu] = new_or_s
+                    or_c[wu] = new_or_c
+                }
+                let in_act = for ai in 0..active.len() {
+                    if active[ai] == wr_idx { break true }
+                } else { false }
+                if !in_act {
+                    if active.len() >= 16 {
+                        gen += 1
+                        active.clear()
+                        if new_ext_s != NO_INDEX { ext_gen[wu] = gen } else { or_gen[wu] = gen }
+                    }
+                    active.push(wr_idx)
+                }
+            }
+            out.push(op)
+            continue
+        }
+
+        out.push(op)
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// Compact helper: matches 1 shifted byte-load lane at `pc`:
+//   `get base; get addr; const k; (or|add); add; (i32|i64).load8_u; const sh; shl; or` (9 ops)
+priv fn match_le_byte_load(
+    code: Vec<Instr>,
+    pc: u64,
+    base_l: u32,
+    addr_l: u32,
+    k: i32,
+    sh: i32,
+    is_i64: bool,
+) -> bool {
+    if code[pc] != (Instr.LocalGet { idx: base_l }) { return false }
+    if code[pc + 1] != (Instr.LocalGet { idx: addr_l }) { return false }
+    if code[pc + 2] != (Instr.I32Const { v: k }) { return false }
+    if code[pc + 3] != Instr.I32Or && code[pc + 3] != Instr.I32Add { return false }
+    if code[pc + 4] != Instr.I32Add { return false }
+    if is_i64 {
+        code[pc + 5] == (Instr.I64Load8U { align: 0, offset: 0 })
+            && code[pc + 6] == (Instr.I64Const { v: sh.to_i64() })
+            && code[pc + 7] == Instr.I64Shl
+            && code[pc + 8] == Instr.I64Or
+    } else {
+        code[pc + 5] == (Instr.I32Load8U { align: 0, offset: 0 })
+            && code[pc + 6] == (Instr.I32Const { v: sh })
+            && code[pc + 7] == Instr.I32Shl
+            && code[pc + 8] == Instr.I32Or
+    }
+}
+
+// Compact helper: matches 1 shifted byte-store lane at `pc`:
+//   `[get base;] get addr; const k; (or|add); add; get val; const sh; shr_u; store8` (8 or 9 ops)
+priv fn match_le_byte_store(
+    code: Vec<Instr>,
+    pc: u64,
+    base_l: u32,
+    addr_l: u32,
+    val_l: u32,
+    k: i32,
+    sh: i32,
+    has_base: bool,
+) -> bool {
+    let o = pc
+    if has_base {
+        if code[o] != (Instr.LocalGet { idx: base_l }) { return false }
+        o += 1
+    }
+    code[o] == (Instr.LocalGet { idx: addr_l })
+        && code[o + 1] == (Instr.I32Const { v: k })
+        && (code[o + 2] == Instr.I32Or || code[o + 2] == Instr.I32Add)
+        && code[o + 3] == Instr.I32Add
+        && code[o + 4] == (Instr.LocalGet { idx: val_l })
+        && code[o + 5] == (Instr.I32Const { v: sh })
+        && code[o + 6] == Instr.I32ShrU
+        && code[o + 7] == (Instr.I32Store8 { align: 0, offset: 0 })
+}
+
+// Compact shared emitter for 4× LE load fusion (handles B, B2, B3, B4 with 0 duplication!)
+priv fn emit_fused_le_load(
+    mut out: Vec<Instr>,
+    code: Vec<Instr>,
+    i: u64,
+    len: u64,
+    base_l: u32,
+    addr_l: u32,
+    c_off: i32,
+    is_tee_base: bool,
+    is_i64_sh32: bool,
+    mem_always_lt_4g: bool,
+    mut func: FuncBody,
+    num_params: u32,
+    mut ptr_tmp: u32,
+) {
+    let load_op = if is_i64_sh32 {
+        Instr.I64Load32U { align: 0, offset: 0 }
+    } else {
+        Instr.I32Load { align: 0, offset: 0 }
+    }
+    if mem_always_lt_4g {
+        out.push(code[i])
+        if addr_l != NO_INDEX {
+            out.push(Instr.LocalGet { idx: addr_l })
+        } else {
+            out.push(Instr.I32Const { v: c_off })
+        }
+        out.push(Instr.I32Add)
+        out.push(load_op)
+        if is_i64_sh32 {
+            out.push(Instr.I64Const { v: 32 })
+            out.push(Instr.I64Shl)
+        }
+        return
+    }
+    if ptr_tmp == NO_INDEX {
+        ptr_tmp = num_params + func.locals.len().to_u32()
+        func.locals.push(ValType.I32)
+    }
+    if is_tee_base { out.push(Instr.LocalSet { idx: base_l }) }
+    out.push(Instr.LocalGet { idx: base_l })
+    if addr_l != NO_INDEX {
+        out.push(Instr.LocalGet { idx: addr_l })
+    } else {
+        out.push(Instr.I32Const { v: c_off })
+    }
+    out.push(Instr.I32Add)
+    out.push(Instr.LocalTee { idx: ptr_tmp })
+    out.push(Instr.I32Const { v: 3 })
+    out.push(Instr.I32And)
+    out.push(Instr.I32Eqz)
+    let vt = if is_i64_sh32 { ValType.I64 } else { ValType.I32 }
+    out.push(Instr.If { bt: BlockType.Value { vt } })
+    out.push(Instr.LocalGet { idx: ptr_tmp })
+    out.push(load_op)
+    if is_i64_sh32 {
+        out.push(Instr.I64Const { v: 32 })
+        out.push(Instr.I64Shl)
+    }
+    out.push(Instr.Else)
+    out.push(Instr.LocalGet { idx: base_l })
+    for k in 1..len { out.push(code[i + k]) }
+    out.push(Instr.End)
+}
+
+// ----------------------------------------------------------------------------
+// Pass 1C: 4-Byte Little-Endian Word Load/Store Fusion (100% Sound, 4 GiB-Safe!)
+//   - Pattern A / A2: 4× LE `i32.store8` (direct OR with `[hdr+O]` reload between
+//     byte 0 & byte 1 — `bloodpsx #46`!) -> `i32.store align=0`, guarded by
+//     `((ptr & 3) == 0)` (zero wrap & zero partial writes on trap!) + non-alias!
+//   - Pattern B / B2: Byte-0-first & Byte-1-first 4× LE `i32.load8_u` -> `i32.load align=0`
+//     (supports `LocalGet` & `LocalTee` base — `bloodpsx #52`, `#165`!)
+//   - Pattern B3: Shift-32 (`32,40,48,56`) 4× LE `i64.load8_u` -> `i64.load32_u; shl 32` (`bloodpsx #165`!)
+//   - Pattern B4: Constant-offset Byte-1-first 4× LE `i32.load8_u` -> `i32.load align=0`
+// ----------------------------------------------------------------------------
+priv fn fuse_4x_le_word_ops(mut func: FuncBody, num_params: u32, speed_mode: bool, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    let tl = num_params.to_u64() + func.locals.len()
+    if n < 24 || tl == 0 || (!speed_mode && !mem_always_lt_4g) {
+        return false
+    }
+
+    let aligned_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+    for _ in 0..tl { aligned_gen.push(0) }
+    let gen: u32 = 1
+
+    let ptr_tmp: u32 = NO_INDEX
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 32)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let op = code[i]
+        if is_bf_ctrl(op) {
+            if !((op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })) {
+                gen += 1
+            }
+            out.push(op)
+            i += 1
+            continue
+        }
+
+        let after_else = i >= 1 && code[i - 1] == Instr.Else
+        let base_info: (u32, bool) = match op {
+            Instr.LocalGet { idx } => (idx, false)
+            Instr.LocalTee { idx } => (idx, true)
+            _ => (NO_INDEX, false)
+        }
+        let base_l = base_info.0
+        let is_tee_base = base_info.1
+
+        // Patterns A/A2/B/B2/B3 all start with `base_l` followed by aligned `LocalGet { idx: addr_l }`
+        if !after_else && base_l != NO_INDEX && i + 30 < n
+            && code[i + 1] is Instr.LocalGet { idx: addr_l }
+            && (!is_tee_base || base_l != addr_l)
+            && addr_l.to_u64() < tl && aligned_gen[addr_l.to_u64()] == gen
+        {
+            // Pattern A (32 ops) & Pattern A2 (34 ops): 4× LE `i32.store8`
+            if speed_mode && !is_tee_base
+                && code[i + 2] == Instr.I32Add
+                && code[i + 3] is Instr.LocalGet { idx: val_l }
+                && code[i + 4] == (Instr.I32Store8 { align: 0, offset: 0 })
+            {
+                if i + 31 < n
+                    && match_le_byte_store(code, i + 5, base_l, addr_l, val_l, 1, 8, true)
+                    && match_le_byte_store(code, i + 14, base_l, addr_l, val_l, 2, 16, true)
+                    && match_le_byte_store(code, i + 23, base_l, addr_l, val_l, 3, 24, true)
+                {
+                    if ptr_tmp == NO_INDEX {
+                        ptr_tmp = num_params + func.locals.len().to_u32()
+                        func.locals.push(ValType.I32)
+                    }
+                    out.push(Instr.LocalGet { idx: base_l })
+                    out.push(Instr.LocalGet { idx: addr_l })
+                    out.push(Instr.I32Add)
+                    out.push(Instr.LocalTee { idx: ptr_tmp })
+                    out.push(Instr.I32Const { v: 3 })
+                    out.push(Instr.I32And)
+                    out.push(Instr.I32Eqz)
+                    out.push(Instr.If { bt: BlockType.Empty })
+                    out.push(Instr.LocalGet { idx: ptr_tmp })
+                    out.push(Instr.LocalGet { idx: val_l })
+                    out.push(Instr.I32Store { align: 0, offset: 0 })
+                    out.push(Instr.Else)
+                    for k in 0..32u64 { out.push(code[i + k]) }
+                    out.push(Instr.End)
+                    changed = true
+                    i += 32
+                    continue
+                }
+                if i + 33 < n
+                    && code[i + 5] is Instr.LocalGet { idx: hdr_l }
+                    && code[i + 6] is Instr.I32Load { align: ld_al, offset: ld_off }
+                    && code[i + 7] is Instr.LocalTee { idx: b1_l }
+                    && b1_l != base_l && b1_l != addr_l && b1_l != val_l
+                    && match_le_byte_store(code, i + 8, b1_l, addr_l, val_l, 1, 8, false)
+                    && match_le_byte_store(code, i + 16, b1_l, addr_l, val_l, 2, 16, true)
+                    && match_le_byte_store(code, i + 25, b1_l, addr_l, val_l, 3, 24, true)
+                {
+                    if ptr_tmp == NO_INDEX {
+                        ptr_tmp = num_params + func.locals.len().to_u32()
+                        func.locals.push(ValType.I32)
+                    }
+                    out.push(Instr.LocalGet { idx: base_l })
+                    out.push(Instr.LocalGet { idx: addr_l })
+                    out.push(Instr.I32Add)
+                    out.push(Instr.LocalTee { idx: ptr_tmp })
+                    out.push(Instr.I32Const { v: 3 })
+                    out.push(Instr.I32And)
+                    out.push(Instr.I32Eqz)
+                    out.push(Instr.LocalGet { idx: ptr_tmp })
+                    out.push(Instr.LocalGet { idx: hdr_l })
+                    if ld_off != 0 {
+                        out.push(Instr.I32Const { v: ld_off.to_i32() })
+                        out.push(Instr.I32Add)
+                    }
+                    out.push(Instr.I32Sub)
+                    out.push(Instr.I32Const { v: 4 })
+                    out.push(Instr.I32GeU)
+                    out.push(Instr.I32And)
+                    out.push(Instr.LocalGet { idx: hdr_l })
+                    out.push(Instr.I32Load { align: ld_al, offset: ld_off })
+                    out.push(Instr.LocalGet { idx: base_l })
+                    out.push(Instr.I32Eq)
+                    out.push(Instr.I32And)
+                    out.push(Instr.If { bt: BlockType.Empty })
+                    out.push(Instr.LocalGet { idx: ptr_tmp })
+                    out.push(Instr.LocalGet { idx: val_l })
+                    out.push(Instr.I32Store { align: 0, offset: 0 })
+                    out.push(Instr.LocalGet { idx: base_l })
+                    out.push(Instr.LocalSet { idx: b1_l })
+                    out.push(Instr.Else)
+                    for k in 0..34u64 { out.push(code[i + k]) }
+                    out.push(Instr.End)
+                    if b1_l.to_u64() < tl { aligned_gen[b1_l.to_u64()] = 0 }
+                    changed = true
+                    i += 34
+                    continue
+                }
+            }
+
+            // Pattern B (31 ops): Byte-0-First 4× LE `i32.load8_u`
+            if code[i + 2] == Instr.I32Add
+                && code[i + 3] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && match_le_byte_load(code, i + 4, base_l, addr_l, 1, 8, false)
+                && match_le_byte_load(code, i + 13, base_l, addr_l, 2, 16, false)
+                && match_le_byte_load(code, i + 22, base_l, addr_l, 3, 24, false)
+            {
+                if is_tee_base && base_l.to_u64() < tl { aligned_gen[base_l.to_u64()] = 0 }
+                emit_fused_le_load(mut out, code, i, 31, base_l, addr_l, 0, is_tee_base, false, mem_always_lt_4g, mut func, num_params, mut ptr_tmp)
+                changed = true
+                i += 31
+                continue
+            }
+
+            // Pattern B2 (31 ops): Byte-1-First 4× LE `i32.load8_u` (`bloodpsx #52`!)
+            if code[i + 2] == (Instr.I32Const { v: 1 })
+                && (code[i + 3] == Instr.I32Or || code[i + 3] == Instr.I32Add)
+                && code[i + 4] == Instr.I32Add
+                && code[i + 5] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && code[i + 6] == (Instr.I32Const { v: 8 })
+                && code[i + 7] == Instr.I32Shl
+                && code[i + 8] == (Instr.LocalGet { idx: base_l })
+                && code[i + 9] == (Instr.LocalGet { idx: addr_l })
+                && code[i + 10] == Instr.I32Add
+                && code[i + 11] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && code[i + 12] == Instr.I32Or
+                && match_le_byte_load(code, i + 13, base_l, addr_l, 2, 16, false)
+                && match_le_byte_load(code, i + 22, base_l, addr_l, 3, 24, false)
+            {
+                if is_tee_base && base_l.to_u64() < tl { aligned_gen[base_l.to_u64()] = 0 }
+                emit_fused_le_load(mut out, code, i, 31, base_l, addr_l, 0, is_tee_base, false, mem_always_lt_4g, mut func, num_params, mut ptr_tmp)
+                changed = true
+                i += 31
+                continue
+            }
+
+            // Pattern B3 (33 ops): Shift-32 4× LE `i64.load8_u` -> `i64.load32_u; shl 32` (`bloodpsx #165`!)
+            if i + 32 < n
+                && code[i + 2] == Instr.I32Add
+                && code[i + 3] == (Instr.I64Load8U { align: 0, offset: 0 })
+                && code[i + 4] == (Instr.I64Const { v: 32 })
+                && code[i + 5] == Instr.I64Shl
+                && match_le_byte_load(code, i + 6, base_l, addr_l, 1, 40, true)
+                && match_le_byte_load(code, i + 15, base_l, addr_l, 2, 48, true)
+                && match_le_byte_load(code, i + 24, base_l, addr_l, 3, 56, true)
+            {
+                if is_tee_base && base_l.to_u64() < tl { aligned_gen[base_l.to_u64()] = 0 }
+                emit_fused_le_load(mut out, code, i, 33, base_l, addr_l, 0, is_tee_base, true, mem_always_lt_4g, mut func, num_params, mut ptr_tmp)
+                changed = true
+                i += 33
+                continue
+            }
+        }
+
+        // Pattern B4 (25 ops): Constant-offset Byte-1-First 4× LE `i32.load8_u` (`bloodpsx #165`!)
+        if !after_else && base_l != NO_INDEX && i + 24 < n
+            && code[i + 1] is Instr.I32Const { v: c1 }
+            && code[i + 2] == Instr.I32Add
+            && code[i + 3] == (Instr.I32Load8U { align: 0, offset: 0 })
+            && code[i + 4] == (Instr.I32Const { v: 8 })
+            && code[i + 5] == Instr.I32Shl
+            && code[i + 6] == (Instr.LocalGet { idx: base_l })
+            && code[i + 7] is Instr.I32Const { v: c0 }
+            && c0 >= 0 && c0 <= 65532 && (c0 & 3) == 0 && c1 == c0 + 1
+            && code[i + 8] == Instr.I32Add
+            && code[i + 9] == (Instr.I32Load8U { align: 0, offset: 0 })
+            && code[i + 10] == Instr.I32Or
+            && code[i + 11] == (Instr.LocalGet { idx: base_l })
+            && code[i + 12] == (Instr.I32Const { v: c0 + 2 })
+            && code[i + 13] == Instr.I32Add
+            && code[i + 14] == (Instr.I32Load8U { align: 0, offset: 0 })
+            && code[i + 15] == (Instr.I32Const { v: 16 })
+            && code[i + 16] == Instr.I32Shl
+            && code[i + 17] == Instr.I32Or
+            && code[i + 18] == (Instr.LocalGet { idx: base_l })
+            && code[i + 19] == (Instr.I32Const { v: c0 + 3 })
+            && code[i + 20] == Instr.I32Add
+            && code[i + 21] == (Instr.I32Load8U { align: 0, offset: 0 })
+            && code[i + 22] == (Instr.I32Const { v: 24 })
+            && code[i + 23] == Instr.I32Shl
+            && code[i + 24] == Instr.I32Or
+        {
+            if is_tee_base && base_l.to_u64() < tl { aligned_gen[base_l.to_u64()] = 0 }
+            emit_fused_le_load(mut out, code, i, 25, base_l, NO_INDEX, c0, is_tee_base, false, mem_always_lt_4g, mut func, num_params, mut ptr_tmp)
+            changed = true
+            i += 25
+            continue
+        }
+
+        // Track `(x & M)` where `(M & 3) == 0` or `(x << k)` where `k >= 2`
+        let wr_idx: u32 = match op {
+            Instr.LocalSet { idx } => idx
+            Instr.LocalTee { idx } => idx
+            _ => NO_INDEX
+        }
+        if wr_idx != NO_INDEX {
+            let u = wr_idx.to_u64()
+            if u < tl {
+                let is_al4 = false
+                if out.len() >= 2 {
+                    let p1 = out[out.len() - 1]
+                    let p2 = out[out.len() - 2]
+                    if p1 == Instr.I32And && p2 is Instr.I32Const { v: m } && (m.to_u32() & 3) == 0 {
+                        is_al4 = true
+                    } else if p1 == Instr.I32Shl && p2 is Instr.I32Const { v: sh } && (sh.to_u32() & 31) >= 2 {
+                        is_al4 = true
+                    }
+                }
+                aligned_gen[u] = if is_al4 { gen } else { 0 }
+            }
+            out.push(op)
+            i += 1
+            continue
+        }
+
+        out.push(op)
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
 pub fn pass_bce_and_load_store_fusion(mut m: Module, level: OptLevel) -> bool {
     let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let has_mem0 = !m.memories.is_empty() || m.is_memory_imported(0)
@@ -846,7 +1405,9 @@ pub fn pass_bce_and_load_store_fusion(mut m: Module, level: OptLevel) -> bool {
     let idx: u64 = 0
     for f in mut m.funcs {
         let np = param_counts[idx]
+        if narrow_extended_locals_func(mut f, np) { any_changed = true }
         if fuse_rgb_alpha_stores(mut f) { any_changed = true }
+        if has_mem0 && fuse_4x_le_word_ops(mut f, np, speed_mode, mem_always_lt_4g) { any_changed = true }
         if speed_mode && has_mem0 && fuse_3x_rgb_i64_load8u_stores(mut f, np, at) {
             any_changed = true
         }

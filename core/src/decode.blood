@@ -390,6 +390,167 @@ priv fn decode_simd_instr(
     Instr.SimdOp { sub }
 }
 
+priv fn decode_simple_op(byte: u8) -> Instr {
+    match byte {
+        0x45 => Instr.I32Eqz
+        0x46 => Instr.I32Eq
+        0x47 => Instr.I32Ne
+        0x48 => Instr.I32LtS
+        0x49 => Instr.I32LtU
+        0x4A => Instr.I32GtS
+        0x4B => Instr.I32GtU
+        0x4C => Instr.I32LeS
+        0x4D => Instr.I32LeU
+        0x4E => Instr.I32GeS
+        0x4F => Instr.I32GeU
+        0x50 => Instr.I64Eqz
+        0x51 => Instr.I64Eq
+        0x52 => Instr.I64Ne
+        0x53 => Instr.I64LtS
+        0x54 => Instr.I64LtU
+        0x55 => Instr.I64GtS
+        0x56 => Instr.I64GtU
+        0x57 => Instr.I64LeS
+        0x58 => Instr.I64LeU
+        0x59 => Instr.I64GeS
+        0x5A => Instr.I64GeU
+        0x5B => Instr.F32Eq
+        0x5C => Instr.F32Ne
+        0x5D => Instr.F32Lt
+        0x5E => Instr.F32Gt
+        0x5F => Instr.F32Le
+        0x60 => Instr.F32Ge
+        0x61 => Instr.F64Eq
+        0x62 => Instr.F64Ne
+        0x63 => Instr.F64Lt
+        0x64 => Instr.F64Gt
+        0x65 => Instr.F64Le
+        0x66 => Instr.F64Ge
+        0x67 => Instr.I32Clz
+        0x68 => Instr.I32Ctz
+        0x69 => Instr.I32Popcnt
+        0x6A => Instr.I32Add
+        0x6B => Instr.I32Sub
+        0x6C => Instr.I32Mul
+        0x6D => Instr.I32DivS
+        0x6E => Instr.I32DivU
+        0x6F => Instr.I32RemS
+        0x70 => Instr.I32RemU
+        0x71 => Instr.I32And
+        0x72 => Instr.I32Or
+        0x73 => Instr.I32Xor
+        0x74 => Instr.I32Shl
+        0x75 => Instr.I32ShrS
+        0x76 => Instr.I32ShrU
+        0x77 => Instr.I32Rotl
+        0x78 => Instr.I32Rotr
+        0x79 => Instr.I64Clz
+        0x7A => Instr.I64Ctz
+        0x7B => Instr.I64Popcnt
+        0x7C => Instr.I64Add
+        0x7D => Instr.I64Sub
+        0x7E => Instr.I64Mul
+        0x7F => Instr.I64DivS
+        0x80 => Instr.I64DivU
+        0x81 => Instr.I64RemS
+        0x82 => Instr.I64RemU
+        0x83 => Instr.I64And
+        0x84 => Instr.I64Or
+        0x85 => Instr.I64Xor
+        0x86 => Instr.I64Shl
+        0x87 => Instr.I64ShrS
+        0x88 => Instr.I64ShrU
+        0x89 => Instr.I64Rotl
+        0x8A => Instr.I64Rotr
+        0x8B => Instr.F32Abs
+        0x8C => Instr.F32Neg
+        0x8D => Instr.F32Ceil
+        0x8E => Instr.F32Floor
+        0x8F => Instr.F32Trunc
+        0x90 => Instr.F32Nearest
+        0x91 => Instr.F32Sqrt
+        0x92 => Instr.F32Add
+        0x93 => Instr.F32Sub
+        0x94 => Instr.F32Mul
+        0x95 => Instr.F32Div
+        0x96 => Instr.F32Min
+        0x97 => Instr.F32Max
+        0x98 => Instr.F32Copysign
+        0x99 => Instr.F64Abs
+        0x9A => Instr.F64Neg
+        0x9B => Instr.F64Ceil
+        0x9C => Instr.F64Floor
+        0x9D => Instr.F64Trunc
+        0x9E => Instr.F64Nearest
+        0x9F => Instr.F64Sqrt
+        0xA0 => Instr.F64Add
+        0xA1 => Instr.F64Sub
+        0xA2 => Instr.F64Mul
+        0xA3 => Instr.F64Div
+        0xA4 => Instr.F64Min
+        0xA5 => Instr.F64Max
+        0xA6 => Instr.F64Copysign
+        0xA7 => Instr.I32WrapI64
+        0xA8 => Instr.I32TruncF32S
+        0xA9 => Instr.I32TruncF32U
+        0xAA => Instr.I32TruncF64S
+        0xAB => Instr.I32TruncF64U
+        0xAC => Instr.I64ExtendI32S
+        0xAD => Instr.I64ExtendI32U
+        0xAE => Instr.I64TruncF32S
+        0xAF => Instr.I64TruncF32U
+        0xB0 => Instr.I64TruncF64S
+        0xB1 => Instr.I64TruncF64U
+        0xB2 => Instr.F32ConvertI32S
+        0xB3 => Instr.F32ConvertI32U
+        0xB4 => Instr.F32ConvertI64S
+        0xB5 => Instr.F32ConvertI64U
+        0xB6 => Instr.F32DemoteF64
+        0xB7 => Instr.F64ConvertI32S
+        0xB8 => Instr.F64ConvertI32U
+        0xB9 => Instr.F64ConvertI64S
+        0xBA => Instr.F64ConvertI64U
+        0xBB => Instr.F64PromoteF32
+        0xBC => Instr.I32ReinterpretF32
+        0xBD => Instr.I64ReinterpretF64
+        0xBE => Instr.F32ReinterpretI32
+        0xBF => Instr.F64ReinterpretI64
+        0xC0 => Instr.I32Extend8S
+        0xC1 => Instr.I32Extend16S
+        0xC2 => Instr.I64Extend8S
+        0xC3 => Instr.I64Extend16S
+        _ => Instr.I64Extend32S
+    }
+}
+
+priv fn decode_mem_op(byte: u8, align: u32, offset: u32) -> Instr {
+    match byte {
+        0x28 => Instr.I32Load { align, offset }
+        0x29 => Instr.I64Load { align, offset }
+        0x2A => Instr.F32Load { align, offset }
+        0x2B => Instr.F64Load { align, offset }
+        0x2C => Instr.I32Load8S { align, offset }
+        0x2D => Instr.I32Load8U { align, offset }
+        0x2E => Instr.I32Load16S { align, offset }
+        0x2F => Instr.I32Load16U { align, offset }
+        0x30 => Instr.I64Load8S { align, offset }
+        0x31 => Instr.I64Load8U { align, offset }
+        0x32 => Instr.I64Load16S { align, offset }
+        0x33 => Instr.I64Load16U { align, offset }
+        0x34 => Instr.I64Load32S { align, offset }
+        0x35 => Instr.I64Load32U { align, offset }
+        0x36 => Instr.I32Store { align, offset }
+        0x37 => Instr.I64Store { align, offset }
+        0x38 => Instr.F32Store { align, offset }
+        0x39 => Instr.F64Store { align, offset }
+        0x3A => Instr.I32Store8 { align, offset }
+        0x3B => Instr.I32Store16 { align, offset }
+        0x3C => Instr.I64Store8 { align, offset }
+        0x3D => Instr.I64Store16 { align, offset }
+        _ => Instr.I64Store32 { align, offset }
+    }
+}
+
 priv fn decode_instructions(
     mut c: Cursor,
     data: Vec<u8>,
@@ -405,29 +566,26 @@ priv fn decode_instructions(
 
     while c.remaining() > 0 {
         let byte = c.read_u8(data)?
-        match byte {
-            0x00 => ops.push(Instr.Unreachable)
-            0x01 => ops.push(Instr.Nop)
-            0x02 => {
-                let bt = decode_blocktype(mut c, data)?
-                ops.push(Instr.Block { bt })
-                depth += 1
-            }
-            0x03 => {
-                let bt = decode_blocktype(mut c, data)?
-                ops.push(Instr.Loop { bt })
-                depth += 1
-            }
-            0x04 => {
-                let bt = decode_blocktype(mut c, data)?
-                ops.push(Instr.If { bt })
-                depth += 1
-            }
+        if byte >= 0x45 && byte <= 0xC4 {
+            ops.push(decode_simple_op(byte))
+            continue
+        }
+        if byte >= 0x28 && byte <= 0x3E {
+            let (align, offset) = read_memarg(mut c, data)?
+            ops.push(decode_mem_op(byte, align, offset))
+            continue
+        }
+        let op: Instr = match byte {
+            0x00 => Instr.Unreachable
+            0x01 => Instr.Nop
+            0x02 => { depth += 1; Instr.Block { bt: decode_blocktype(mut c, data)? } }
+            0x03 => { depth += 1; Instr.Loop { bt: decode_blocktype(mut c, data)? } }
+            0x04 => { depth += 1; Instr.If { bt: decode_blocktype(mut c, data)? } }
             0x05 => {
                 if depth == 0 {
                     fail DecodeError { message: "unexpected else" }
                 }
-                ops.push(Instr.Else)
+                Instr.Else
             }
             0x0B => {
                 ops.push(Instr.End)
@@ -436,9 +594,10 @@ priv fn decode_instructions(
                     break
                 }
                 depth -= 1
+                continue
             }
-            0x0C => ops.push(Instr.Br { depth: c.read_u32_leb(data)? })
-            0x0D => ops.push(Instr.BrIf { depth: c.read_u32_leb(data)? })
+            0x0C => Instr.Br { depth: c.read_u32_leb(data)? }
+            0x0D => Instr.BrIf { depth: c.read_u32_leb(data)? }
             0x0E => {
                 let n = c.read_u32_leb(data)?
                 if n.to_u64() > c.remaining() {
@@ -451,23 +610,23 @@ priv fn decode_instructions(
                 let default_depth = c.read_u32_leb(data)?
                 let table_idx = br_tables.len().to_u32()
                 br_tables.push(move targets)
-                ops.push(Instr.BrTable { table_idx, default_depth })
+                Instr.BrTable { table_idx, default_depth }
             }
-            0x0F => ops.push(Instr.Return)
-            0x10 => ops.push(Instr.Call { func_idx: c.read_u32_leb(data)? })
+            0x0F => Instr.Return
+            0x10 => Instr.Call { func_idx: c.read_u32_leb(data)? }
             0x11 => {
                 let type_idx = c.read_u32_leb(data)?
                 let table_idx = c.read_u32_leb(data)?
-                ops.push(Instr.CallIndirect { type_idx, table_idx })
+                Instr.CallIndirect { type_idx, table_idx }
             }
-            0x12 => ops.push(Instr.ReturnCall { func_idx: c.read_u32_leb(data)? })
+            0x12 => Instr.ReturnCall { func_idx: c.read_u32_leb(data)? }
             0x13 => {
                 let type_idx = c.read_u32_leb(data)?
                 let table_idx = c.read_u32_leb(data)?
-                ops.push(Instr.ReturnCallIndirect { type_idx, table_idx })
+                Instr.ReturnCallIndirect { type_idx, table_idx }
             }
-            0x1A => ops.push(Instr.Drop)
-            0x1B => ops.push(Instr.Select)
+            0x1A => Instr.Drop
+            0x1B => Instr.Select
             0x1C => {
                 let n = c.read_u32_leb(data)?
                 if n.to_u64() > c.remaining() {
@@ -479,240 +638,71 @@ priv fn decode_instructions(
                 }
                 let idx = select_types.len().to_u32()
                 select_types.push(move vts)
-                ops.push(Instr.SelectTyped { idx })
+                Instr.SelectTyped { idx }
             }
-            0x20 => ops.push(Instr.LocalGet { idx: c.read_u32_leb(data)? })
-            0x21 => ops.push(Instr.LocalSet { idx: c.read_u32_leb(data)? })
-            0x22 => ops.push(Instr.LocalTee { idx: c.read_u32_leb(data)? })
-            0x23 => ops.push(Instr.GlobalGet { idx: c.read_u32_leb(data)? })
-            0x24 => ops.push(Instr.GlobalSet { idx: c.read_u32_leb(data)? })
-            0x25 => ops.push(Instr.TableGet { table_idx: c.read_u32_leb(data)? })
-            0x26 => ops.push(Instr.TableSet { table_idx: c.read_u32_leb(data)? })
-            0x28 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load { align, offset }) }
-            0x29 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load { align, offset }) }
-            0x2A => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F32Load { align, offset }) }
-            0x2B => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F64Load { align, offset }) }
-            0x2C => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load8S { align, offset }) }
-            0x2D => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load8U { align, offset }) }
-            0x2E => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load16S { align, offset }) }
-            0x2F => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Load16U { align, offset }) }
-            0x30 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load8S { align, offset }) }
-            0x31 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load8U { align, offset }) }
-            0x32 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load16S { align, offset }) }
-            0x33 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load16U { align, offset }) }
-            0x34 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load32S { align, offset }) }
-            0x35 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Load32U { align, offset }) }
-            0x36 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Store { align, offset }) }
-            0x37 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store { align, offset }) }
-            0x38 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F32Store { align, offset }) }
-            0x39 => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.F64Store { align, offset }) }
-            0x3A => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Store8 { align, offset }) }
-            0x3B => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I32Store16 { align, offset }) }
-            0x3C => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store8 { align, offset }) }
-            0x3D => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store16 { align, offset }) }
-            0x3E => { let (align, offset) = read_memarg(mut c, data)?; ops.push(Instr.I64Store32 { align, offset }) }
-            0x3F => ops.push(Instr.MemorySize { mem_idx: c.read_u32_leb(data)? })
-            0x40 => ops.push(Instr.MemoryGrow { mem_idx: c.read_u32_leb(data)? })
-            0x41 => ops.push(Instr.I32Const { v: c.read_i32_leb(data)? })
-            0x42 => ops.push(Instr.I64Const { v: c.read_i64_leb(data)? })
-            0x43 => ops.push(Instr.F32Const { bits: c.read_f32_bits(data)? })
-            0x44 => ops.push(Instr.F64Const { bits: c.read_f64_bits(data)? })
-            0x45 => ops.push(Instr.I32Eqz)
-            0x46 => ops.push(Instr.I32Eq)
-            0x47 => ops.push(Instr.I32Ne)
-            0x48 => ops.push(Instr.I32LtS)
-            0x49 => ops.push(Instr.I32LtU)
-            0x4A => ops.push(Instr.I32GtS)
-            0x4B => ops.push(Instr.I32GtU)
-            0x4C => ops.push(Instr.I32LeS)
-            0x4D => ops.push(Instr.I32LeU)
-            0x4E => ops.push(Instr.I32GeS)
-            0x4F => ops.push(Instr.I32GeU)
-            0x50 => ops.push(Instr.I64Eqz)
-            0x51 => ops.push(Instr.I64Eq)
-            0x52 => ops.push(Instr.I64Ne)
-            0x53 => ops.push(Instr.I64LtS)
-            0x54 => ops.push(Instr.I64LtU)
-            0x55 => ops.push(Instr.I64GtS)
-            0x56 => ops.push(Instr.I64GtU)
-            0x57 => ops.push(Instr.I64LeS)
-            0x58 => ops.push(Instr.I64LeU)
-            0x59 => ops.push(Instr.I64GeS)
-            0x5A => ops.push(Instr.I64GeU)
-            0x5B => ops.push(Instr.F32Eq)
-            0x5C => ops.push(Instr.F32Ne)
-            0x5D => ops.push(Instr.F32Lt)
-            0x5E => ops.push(Instr.F32Gt)
-            0x5F => ops.push(Instr.F32Le)
-            0x60 => ops.push(Instr.F32Ge)
-            0x61 => ops.push(Instr.F64Eq)
-            0x62 => ops.push(Instr.F64Ne)
-            0x63 => ops.push(Instr.F64Lt)
-            0x64 => ops.push(Instr.F64Gt)
-            0x65 => ops.push(Instr.F64Le)
-            0x66 => ops.push(Instr.F64Ge)
-            0x67 => ops.push(Instr.I32Clz)
-            0x68 => ops.push(Instr.I32Ctz)
-            0x69 => ops.push(Instr.I32Popcnt)
-            0x6A => ops.push(Instr.I32Add)
-            0x6B => ops.push(Instr.I32Sub)
-            0x6C => ops.push(Instr.I32Mul)
-            0x6D => ops.push(Instr.I32DivS)
-            0x6E => ops.push(Instr.I32DivU)
-            0x6F => ops.push(Instr.I32RemS)
-            0x70 => ops.push(Instr.I32RemU)
-            0x71 => ops.push(Instr.I32And)
-            0x72 => ops.push(Instr.I32Or)
-            0x73 => ops.push(Instr.I32Xor)
-            0x74 => ops.push(Instr.I32Shl)
-            0x75 => ops.push(Instr.I32ShrS)
-            0x76 => ops.push(Instr.I32ShrU)
-            0x77 => ops.push(Instr.I32Rotl)
-            0x78 => ops.push(Instr.I32Rotr)
-            0x79 => ops.push(Instr.I64Clz)
-            0x7A => ops.push(Instr.I64Ctz)
-            0x7B => ops.push(Instr.I64Popcnt)
-            0x7C => ops.push(Instr.I64Add)
-            0x7D => ops.push(Instr.I64Sub)
-            0x7E => ops.push(Instr.I64Mul)
-            0x7F => ops.push(Instr.I64DivS)
-            0x80 => ops.push(Instr.I64DivU)
-            0x81 => ops.push(Instr.I64RemS)
-            0x82 => ops.push(Instr.I64RemU)
-            0x83 => ops.push(Instr.I64And)
-            0x84 => ops.push(Instr.I64Or)
-            0x85 => ops.push(Instr.I64Xor)
-            0x86 => ops.push(Instr.I64Shl)
-            0x87 => ops.push(Instr.I64ShrS)
-            0x88 => ops.push(Instr.I64ShrU)
-            0x89 => ops.push(Instr.I64Rotl)
-            0x8A => ops.push(Instr.I64Rotr)
-            0x8B => ops.push(Instr.F32Abs)
-            0x8C => ops.push(Instr.F32Neg)
-            0x8D => ops.push(Instr.F32Ceil)
-            0x8E => ops.push(Instr.F32Floor)
-            0x8F => ops.push(Instr.F32Trunc)
-            0x90 => ops.push(Instr.F32Nearest)
-            0x91 => ops.push(Instr.F32Sqrt)
-            0x92 => ops.push(Instr.F32Add)
-            0x93 => ops.push(Instr.F32Sub)
-            0x94 => ops.push(Instr.F32Mul)
-            0x95 => ops.push(Instr.F32Div)
-            0x96 => ops.push(Instr.F32Min)
-            0x97 => ops.push(Instr.F32Max)
-            0x98 => ops.push(Instr.F32Copysign)
-            0x99 => ops.push(Instr.F64Abs)
-            0x9A => ops.push(Instr.F64Neg)
-            0x9B => ops.push(Instr.F64Ceil)
-            0x9C => ops.push(Instr.F64Floor)
-            0x9D => ops.push(Instr.F64Trunc)
-            0x9E => ops.push(Instr.F64Nearest)
-            0x9F => ops.push(Instr.F64Sqrt)
-            0xA0 => ops.push(Instr.F64Add)
-            0xA1 => ops.push(Instr.F64Sub)
-            0xA2 => ops.push(Instr.F64Mul)
-            0xA3 => ops.push(Instr.F64Div)
-            0xA4 => ops.push(Instr.F64Min)
-            0xA5 => ops.push(Instr.F64Max)
-            0xA6 => ops.push(Instr.F64Copysign)
-            0xA7 => ops.push(Instr.I32WrapI64)
-            0xA8 => ops.push(Instr.I32TruncF32S)
-            0xA9 => ops.push(Instr.I32TruncF32U)
-            0xAA => ops.push(Instr.I32TruncF64S)
-            0xAB => ops.push(Instr.I32TruncF64U)
-            0xAC => ops.push(Instr.I64ExtendI32S)
-            0xAD => ops.push(Instr.I64ExtendI32U)
-            0xAE => ops.push(Instr.I64TruncF32S)
-            0xAF => ops.push(Instr.I64TruncF32U)
-            0xB0 => ops.push(Instr.I64TruncF64S)
-            0xB1 => ops.push(Instr.I64TruncF64U)
-            0xB2 => ops.push(Instr.F32ConvertI32S)
-            0xB3 => ops.push(Instr.F32ConvertI32U)
-            0xB4 => ops.push(Instr.F32ConvertI64S)
-            0xB5 => ops.push(Instr.F32ConvertI64U)
-            0xB6 => ops.push(Instr.F32DemoteF64)
-            0xB7 => ops.push(Instr.F64ConvertI32S)
-            0xB8 => ops.push(Instr.F64ConvertI32U)
-            0xB9 => ops.push(Instr.F64ConvertI64S)
-            0xBA => ops.push(Instr.F64ConvertI64U)
-            0xBB => ops.push(Instr.F64PromoteF32)
-            0xBC => ops.push(Instr.I32ReinterpretF32)
-            0xBD => ops.push(Instr.I64ReinterpretF64)
-            0xBE => ops.push(Instr.F32ReinterpretI32)
-            0xBF => ops.push(Instr.F64ReinterpretI64)
-            0xC0 => ops.push(Instr.I32Extend8S)
-            0xC1 => ops.push(Instr.I32Extend16S)
-            0xC2 => ops.push(Instr.I64Extend8S)
-            0xC3 => ops.push(Instr.I64Extend16S)
-            0xC4 => ops.push(Instr.I64Extend32S)
-            0xD0 => ops.push(Instr.RefNull { rt: decode_reftype(c.read_u8(data)?)? })
-            0xD1 => ops.push(Instr.RefIsNull)
-            0xD2 => ops.push(Instr.RefFunc { func_idx: c.read_u32_leb(data)? })
+            0x20 => Instr.LocalGet { idx: c.read_u32_leb(data)? }
+            0x21 => Instr.LocalSet { idx: c.read_u32_leb(data)? }
+            0x22 => Instr.LocalTee { idx: c.read_u32_leb(data)? }
+            0x23 => Instr.GlobalGet { idx: c.read_u32_leb(data)? }
+            0x24 => Instr.GlobalSet { idx: c.read_u32_leb(data)? }
+            0x25 => Instr.TableGet { table_idx: c.read_u32_leb(data)? }
+            0x26 => Instr.TableSet { table_idx: c.read_u32_leb(data)? }
+            0x3F => Instr.MemorySize { mem_idx: c.read_u32_leb(data)? }
+            0x40 => Instr.MemoryGrow { mem_idx: c.read_u32_leb(data)? }
+            0x41 => Instr.I32Const { v: c.read_i32_leb(data)? }
+            0x42 => Instr.I64Const { v: c.read_i64_leb(data)? }
+            0x43 => Instr.F32Const { bits: c.read_f32_bits(data)? }
+            0x44 => Instr.F64Const { bits: c.read_f64_bits(data)? }
+            0xD0 => Instr.RefNull { rt: decode_reftype(c.read_u8(data)?)? }
+            0xD1 => Instr.RefIsNull
+            0xD2 => Instr.RefFunc { func_idx: c.read_u32_leb(data)? }
             0xFC => {
                 let sub = c.read_u32_leb(data)?
                 match sub {
-                    0 => ops.push(Instr.I32TruncSatF32S)
-                    1 => ops.push(Instr.I32TruncSatF32U)
-                    2 => ops.push(Instr.I32TruncSatF64S)
-                    3 => ops.push(Instr.I32TruncSatF64U)
-                    4 => ops.push(Instr.I64TruncSatF32S)
-                    5 => ops.push(Instr.I64TruncSatF32U)
-                    6 => ops.push(Instr.I64TruncSatF64S)
-                    7 => ops.push(Instr.I64TruncSatF64U)
+                    0 => Instr.I32TruncSatF32S
+                    1 => Instr.I32TruncSatF32U
+                    2 => Instr.I32TruncSatF64S
+                    3 => Instr.I32TruncSatF64U
+                    4 => Instr.I64TruncSatF32S
+                    5 => Instr.I64TruncSatF32U
+                    6 => Instr.I64TruncSatF64S
+                    7 => Instr.I64TruncSatF64U
                     8 => {
                         let data_idx = c.read_u32_leb(data)?
                         let mem_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.MemoryInit { data_idx, mem_idx })
+                        Instr.MemoryInit { data_idx, mem_idx }
                     }
-                    9 => {
-                        let data_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.DataDrop { data_idx })
-                    }
+                    9 => Instr.DataDrop { data_idx: c.read_u32_leb(data)? }
                     10 => {
                         let dst_mem = c.read_u32_leb(data)?
                         let src_mem = c.read_u32_leb(data)?
-                        ops.push(Instr.MemoryCopy { dst_mem, src_mem })
+                        Instr.MemoryCopy { dst_mem, src_mem }
                     }
-                    11 => {
-                        let mem_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.MemoryFill { mem_idx })
-                    }
+                    11 => Instr.MemoryFill { mem_idx: c.read_u32_leb(data)? }
                     12 => {
                         let elem_idx = c.read_u32_leb(data)?
                         let table_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.TableInit { elem_idx, table_idx })
+                        Instr.TableInit { elem_idx, table_idx }
                     }
-                    13 => {
-                        let elem_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.ElemDrop { elem_idx })
-                    }
+                    13 => Instr.ElemDrop { elem_idx: c.read_u32_leb(data)? }
                     14 => {
                         let dst_table = c.read_u32_leb(data)?
                         let src_table = c.read_u32_leb(data)?
-                        ops.push(Instr.TableCopy { dst_table, src_table })
+                        Instr.TableCopy { dst_table, src_table }
                     }
-                    15 => {
-                        let table_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.TableGrow { table_idx })
-                    }
-                    16 => {
-                        let table_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.TableSize { table_idx })
-                    }
-                    17 => {
-                        let table_idx = c.read_u32_leb(data)?
-                        ops.push(Instr.TableFill { table_idx })
-                    }
+                    15 => Instr.TableGrow { table_idx: c.read_u32_leb(data)? }
+                    16 => Instr.TableSize { table_idx: c.read_u32_leb(data)? }
+                    17 => Instr.TableFill { table_idx: c.read_u32_leb(data)? }
                     _ => fail DecodeError { message: "illegal 0xFC sub-opcode ${std.text.show(sub)}" }
                 }
             }
             0xFD => {
                 let sub = c.read_u32_leb(data)?
-                let simd_op = decode_simd_instr(mut c, data, sub, mut v128_consts, mut simd_mem)?
-                ops.push(simd_op)
+                decode_simd_instr(mut c, data, sub, mut v128_consts, mut simd_mem)?
             }
             _ => fail DecodeError { message: "illegal opcode ${std.text.show(byte)}" }
         }
+        ops.push(op)
     }
 
     if !saw_final_end || depth != 0 {

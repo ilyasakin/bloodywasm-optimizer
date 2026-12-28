@@ -81,6 +81,7 @@ function parseArgs(argv) {
     skipWasmtime: false,
     skipWasmSdk: false,
     skipDogfood: false,
+    skipTnh: false,
     strict: false,
     markdownOut: null,
     jsonOut: null,
@@ -97,6 +98,7 @@ function parseArgs(argv) {
     else if (a === '--skip-wasmtime') opts.skipWasmtime = true;
     else if (a === '--skip-wasm-sdk') opts.skipWasmSdk = true;
     else if (a === '--skip-dogfood') opts.skipDogfood = true;
+    else if (a === '--skip-tnh') opts.skipTnh = true;
     else if (a === '--strict') opts.strict = true;
     else if (a === '--markdown-out' && i + 1 < argv.length) opts.markdownOut = resolve(argv[++i]);
     else if (a === '--json-out' && i + 1 < argv.length) opts.jsonOut = resolve(argv[++i]);
@@ -309,16 +311,16 @@ function runIsolatedV8Bench(name, wasmPath) {
       import { BloodyWasm, Val } from 'file:///Users/ilyasakin/development/bloodywasm/sdk/js/index.mjs';
       const runtime = await BloodyWasm.load(readFileSync(process.env.WASM_PATH));
       const facWasm = readFileSync('/Users/ilyasakin/development/bloodywasm/parity/spec/json/fac.0.wasm');
-      for (let i = 0; i < 80; i++) runtime.run(facWasm, 'fac-rec', [Val.i64(20n)]);
+      for (let i = 0; i < 120; i++) runtime.run(facWasm, 'fac-rec', [Val.i64(20n)]);
       const times = []; let last = null;
       for (let r = 0; r < 5; r++) {
         const t0 = performance.now();
-        for (let i = 0; i < 150; i++) last = runtime.run(facWasm, 'fac-rec', [Val.i64(20n)]);
+        for (let i = 0; i < 300; i++) last = runtime.run(facWasm, 'fac-rec', [Val.i64(20n)]);
         times.push(performance.now() - t0);
       }
       times.sort((a, b) => a - b);
       const checksum = JSON.stringify(last, (_, v) => (typeof v === 'bigint' ? v.toString() : v));
-      console.log(JSON.stringify({ ms: times[2], checksum, unit: '150x fac-rec(20) (med/5)' }));
+      console.log(JSON.stringify({ ms: times[2], checksum, unit: '300x fac-rec(20) (med/5)' }));
     `,
     bloodpdf: `
       import { readFileSync } from 'node:fs';
@@ -550,6 +552,9 @@ async function main() {
   if (opts.tailCall) { bwoFlags.push('--enable-tail-call'); bwoWasmFlagBits |= 0x400; }
 
   const bwoO3Flags = opts.tailCall ? ['-O3', '--enable-tail-call'] : ['-O3'];
+  const cliHelp = spawnSync(cliBin, ['--help'], { encoding: 'utf8' });
+  const cliSupportsTnh = !opts.skipTnh && `${cliHelp.stdout || ''}\n${cliHelp.stderr || ''}`.includes('--traps-never-happen');
+  const bwoO3TnhFlags = [...bwoO3Flags, '--traps-never-happen'];
   const selectedCorpus =
     opts.filterCorpus.length > 0
       ? CORPUS.filter((c) => opts.filterCorpus.includes(c.name))
@@ -567,8 +572,11 @@ async function main() {
   const workDir = mkdtempSync(join(tmpdir(), 'bwo-bench-'));
   const rows = [];
   const runtimeRows = [];
+  const runtimeTnhRows = [];
   const wasmtimeRows = [];
+  const wasmtimeTnhRows = [];
   let dogfoodResult = null;
+  let dogfoodTnhResult = null;
 
   try {
     console.log(
@@ -678,6 +686,56 @@ async function main() {
           vsBinRatio: binO3Run.ms / bwoO3Run.ms,
         });
 
+        if (cliSupportsTnh) {
+          const binTnhPath = join(workDir, `${item.name}_bin_tnh.wasm`);
+          const bwoTnhPath = join(workDir, `${item.name}_bwo_tnh.wasm`);
+          timeCmd('wasm-opt', ['-O3', '--traps-never-happen', ...BINARYEN_FEATURES, item.path, '-o', binTnhPath], 1);
+          timeCmd(cliBin, [...bwoO3TnhFlags, item.path, '-o', bwoTnhPath], 1);
+          const bwoTnhVal = validateWasm(bwoTnhPath);
+          assert.ok(bwoTnhVal.ok, `${item.name} -O3 --traps-never-happen failed wasm-tools validate: ${bwoTnhVal.error}`);
+
+          const binTnhRun = benchFn(binTnhPath);
+          const bwoTnhRun = benchFn(bwoTnhPath);
+          const tnhSemOk = origRun.checksum === binTnhRun.checksum && origRun.checksum === bwoTnhRun.checksum;
+
+          runtimeTnhRows.push({
+            name: `${item.name}.wasm`,
+            workload: origRun.unit,
+            origMs: origRun.ms,
+            binTnhMs: binTnhRun.ms,
+            bwoTnhMs: bwoTnhRun.ms,
+            binTnhSize: readFileSync(binTnhPath).length,
+            bwoTnhSize: readFileSync(bwoTnhPath).length,
+            semOk: tnhSemOk,
+            vsOrigRatio: origRun.ms / bwoTnhRun.ms,
+            vsBinRatio: binTnhRun.ms / bwoTnhRun.ms,
+          });
+
+          if (item.name === 'bloodpdf' && !opts.skipDogfood && bwoTnhVal.ok) {
+            dogfoodTnhResult = runBloodpdfDogfoodSuite(bwoTnhPath, workDir);
+          }
+
+          if (hasWasmtime) {
+            const drv = buildWasmtimeDriver(item.name, workDir);
+            if (drv) {
+              const wtOrig = runWasmtimeBench(drv, item.path, 3);
+              const wtBinTnh = runWasmtimeBench(drv, binTnhPath, 3);
+              const wtBwoTnh = runWasmtimeBench(drv, bwoTnhPath, 3);
+              if (wtOrig.ok && wtBinTnh.ok && wtBwoTnh.ok) {
+                wasmtimeTnhRows.push({
+                  name: `${item.name}.wasm`,
+                  origMs: wtOrig.ms,
+                  binTnhMs: wtBinTnh.ms,
+                  bwoTnhMs: wtBwoTnh.ms,
+                  vsOrigRatio: wtOrig.ms / wtBwoTnh.ms,
+                  vsBinRatio: wtBinTnh.ms / wtBwoTnh.ms,
+                  bitExact: wtOrig.checksum === wtBinTnh.checksum && wtOrig.checksum === wtBwoTnh.checksum,
+                });
+              }
+            }
+          }
+        }
+
         if (hasWasmtime) {
           const drv = buildWasmtimeDriver(item.name, workDir);
           if (drv) {
@@ -720,7 +778,10 @@ async function main() {
   const brWins = rows.filter((r) => r.brWin).length;
   const allValid = rows.every((r) => r.bwoValid && r.binValid);
   const allSha = rows.every((r) => r.shaParity);
-  const allSemOk = runtimeRows.length === 0 || runtimeRows.every((r) => r.semOk);
+  const allSemOk =
+    (runtimeRows.length === 0 || runtimeRows.every((r) => r.semOk)) &&
+    (runtimeTnhRows.length === 0 || runtimeTnhRows.every((r) => r.semOk));
+  const dogfoodOk = (!dogfoodResult || dogfoodResult.ok) && (!dogfoodTnhResult || dogfoodTnhResult.ok);
 
   // Markdown Tables
   const binModeLabel = opts.mode === 'converge' ? '-Oz --converge' : '-Oz';
@@ -755,13 +816,39 @@ async function main() {
 
   if (wasmtimeRows.length > 0) {
     mdLines.push('');
-    mdLines.push(`### Wasmtime Runtime Speed (${wasmtimeVersion}, Cranelift)`);
+    mdLines.push(`### Wasmtime Runtime Speed (${wasmtimeVersion}, Cranelift — 100% Sound \`-O3\`)`);
     mdLines.push('');
     mdLines.push('| Binary | Unoptimized | Binaryen `-O3` | BWO `-O3` | vs Unopt | vs Bin `-O3` | Bit-Exact |');
     mdLines.push('| --- | ---: | ---: | ---: | ---: | ---: | :---: |');
     for (const wt of wasmtimeRows) {
       mdLines.push(
         `| \`${wt.name}\` | ${wt.origMs.toFixed(1)} ms | ${wt.binO3Ms.toFixed(1)} ms | **${wt.bwoO3Ms.toFixed(1)} ms** | **${wt.vsOrigRatio.toFixed(2)}x** | **${wt.vsBinRatio.toFixed(2)}x** | ${wt.bitExact ? 'PASS' : 'FAIL'} |`,
+      );
+    }
+  }
+
+  if (runtimeTnhRows.length > 0) {
+    mdLines.push('');
+    mdLines.push('### Opt-In Aggressive Speed Mode: V8 Runtime (`-O3 --traps-never-happen` vs Binaryen `-O3 --traps-never-happen`)');
+    mdLines.push('');
+    mdLines.push('| Binary | Workload | Unoptimized | Binaryen `-O3 -tnh` | BWO `-O3 -tnh` | vs Unopt | vs Bin `-O3 -tnh` | Size (Bin vs BWO) | Bit-Exact |');
+    mdLines.push('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |');
+    for (const rt of runtimeTnhRows) {
+      mdLines.push(
+        `| \`${rt.name}\` | ${rt.workload} | ${rt.origMs.toFixed(1)} ms | ${rt.binTnhMs.toFixed(1)} ms | **${rt.bwoTnhMs.toFixed(1)} ms** | **${rt.vsOrigRatio.toFixed(2)}x** | **${rt.vsBinRatio.toFixed(2)}x** | ${fmtBytes(rt.binTnhSize)} vs **${fmtBytes(rt.bwoTnhSize)} B** | ${rt.semOk ? 'PASS' : 'FAIL'} |`,
+      );
+    }
+  }
+
+  if (wasmtimeTnhRows.length > 0) {
+    mdLines.push('');
+    mdLines.push(`### Opt-In Aggressive Speed Mode: Wasmtime Runtime (${wasmtimeVersion}, Cranelift — \`-O3 --traps-never-happen\`)`);
+    mdLines.push('');
+    mdLines.push('| Binary | Unoptimized | Binaryen `-O3 -tnh` | BWO `-O3 -tnh` | vs Unopt | vs Bin `-O3 -tnh` | Bit-Exact |');
+    mdLines.push('| --- | ---: | ---: | ---: | ---: | ---: | :---: |');
+    for (const wt of wasmtimeTnhRows) {
+      mdLines.push(
+        `| \`${wt.name}\` | ${wt.origMs.toFixed(1)} ms | ${wt.binTnhMs.toFixed(1)} ms | **${wt.bwoTnhMs.toFixed(1)} ms** | **${wt.vsOrigRatio.toFixed(2)}x** | **${wt.vsBinRatio.toFixed(2)}x** | ${wt.bitExact ? 'PASS' : 'FAIL'} |`,
       );
     }
   }
@@ -775,10 +862,9 @@ async function main() {
   const brAllWin = brWins === rows.length;
   const v8NoRegress = runtimeRows.every((r) => r.bwoO3Ms <= r.origMs * 1.02);
   const v8BeatsBin = runtimeRows.every((r) => r.bwoO3Ms <= r.binO3Ms * 1.02);
-  const dogfoodOk = !dogfoodResult || dogfoodResult.ok;
   const gatePass = speedTargetOk && rawAllWin && brAllWin && allValid && allSha && allSemOk && v8NoRegress && dogfoodOk;
 
-  console.log('=== Overdrive v2.0 Gate Summary ===');
+  console.log('=== Overdrive v4.0 Gate Summary ===');
   console.log(`  [${speedTargetOk ? 'PASS' : 'FAIL'}] Speed:      ${Math.round(totBwoCliMs)} ms vs Binaryen ${Math.round(totBinMs)} ms (${totalSpeedup.toFixed(1)}x; target >= 10.0x)`);
   console.log(`  [${rawAllWin ? 'PASS' : 'FAIL'}] Raw Size:   ${rawWins}/${rows.length} individual wins | total ${fmtBytes(totBwo)} B vs Bin ${fmtBytes(totBin)} B [delta ${totBwo - totBin >= 0 ? '+' : ''}${fmtBytes(totBwo - totBin)} B]`);
   console.log(`  [${brAllWin ? 'PASS' : 'FAIL'}] Brotli-11:  ${brWins}/${rows.length} individual wins | total ${fmtBytes(totBwoBr)} B vs Bin ${fmtBytes(totBinBr)} B [delta ${totBwoBr - totBinBr >= 0 ? '+' : ''}${fmtBytes(totBwoBr - totBinBr)} B]`);
@@ -790,8 +876,16 @@ async function main() {
   if (runtimeRows.length > 0) {
     console.log(`  [${v8NoRegress ? 'PASS' : 'FAIL'}] V8 -O3:     no regressions vs unopt=${v8NoRegress}, beats/matches Binaryen -O3=${v8BeatsBin}`);
   }
+  if (runtimeTnhRows.length > 0) {
+    const tnhOk = runtimeTnhRows.every((r) => r.semOk);
+    const maxSpeedup = Math.max(...runtimeTnhRows.map((r) => r.vsOrigRatio));
+    console.log(`  [${tnhOk ? 'PASS' : 'FAIL'}] V8 -O3 -tnh: bit-exact=${tnhOk}, peak speedup=${maxSpeedup.toFixed(2)}x vs Unopt`);
+  }
   if (dogfoodResult) {
-    console.log(`  [${dogfoodResult.ok ? 'PASS' : 'FAIL'}] Dogfood:    live bloodpdf.wasm SDK tests ${dogfoodResult.summary} (${Math.round(dogfoodResult.ms)} ms)${dogfoodResult.detail ? '\n' + dogfoodResult.detail : ''}`);
+    console.log(`  [${dogfoodResult.ok ? 'PASS' : 'FAIL'}] Dogfood Oz: live bloodpdf.wasm SDK tests ${dogfoodResult.summary} (${Math.round(dogfoodResult.ms)} ms)${dogfoodResult.detail ? '\n' + dogfoodResult.detail : ''}`);
+  }
+  if (dogfoodTnhResult) {
+    console.log(`  [${dogfoodTnhResult.ok ? 'PASS' : 'FAIL'}] Dogfood TNH: live bloodpdf.wasm -O3 -tnh SDK tests ${dogfoodTnhResult.summary} (${Math.round(dogfoodTnhResult.ms)} ms)${dogfoodTnhResult.detail ? '\n' + dogfoodTnhResult.detail : ''}`);
   }
 
   if (opts.markdownOut) writeFileSync(opts.markdownOut, markdown + '\n');
@@ -810,8 +904,11 @@ async function main() {
           },
           rows,
           runtimeRows,
+          runtimeTnhRows,
           wasmtimeRows,
+          wasmtimeTnhRows,
           dogfoodResult,
+          dogfoodTnhResult,
         },
         null,
         2,

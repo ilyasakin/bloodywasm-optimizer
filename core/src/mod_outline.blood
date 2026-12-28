@@ -563,20 +563,65 @@ priv fn outline_scalar_tag(op: Instr) -> u64 {
     }
 }
 
+// Zero-allocation O(1) encoded byte size for outlining candidates (eliminates millions of Vec allocs!)
 priv fn outline_op_encoded_size(op: Instr) -> u32 {
-    let empty_bt: Vec<Vec<u32>> = []
-    let empty_sm: Vec<SimdMemArg> = []
-    let empty_st: Vec<Vec<ValType>> = []
-    instr_encoded_size(op, empty_bt, empty_sm, empty_st).to_u32()
+    match op {
+        Instr.LocalGet { idx } => 1 + leb_u32_size(idx)
+        Instr.GlobalGet { idx } => 1 + leb_u32_size(idx)
+        Instr.GlobalSet { idx } => 1 + leb_u32_size(idx)
+        Instr.Call { func_idx } => 1 + leb_u32_size(func_idx)
+        Instr.CallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx) + leb_u32_size(table_idx)
+        Instr.I32Const { v } => 1 + leb_i32_size(v)
+        Instr.I64Const { v } => 1 + leb_i64_size(v)
+        Instr.F32Const { .. } => 5
+        Instr.F64Const { .. } => 9
+        Instr.I32Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.F32Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.F64Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Load8S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Load8U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Load16S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Load16U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load8S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load8U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load16S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load16U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load32S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Load32U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.F32Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.F64Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Store8 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I32Store16 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Store8 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Store16 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.I64Store32 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
+        Instr.MemorySize { .. } => 2
+        Instr.MemoryGrow { .. } => 2
+        Instr.MemoryCopy { .. } => 4
+        Instr.MemoryFill { .. } => 3
+        Instr.I32TruncSatF32S => 2
+        Instr.I32TruncSatF32U => 2
+        Instr.I32TruncSatF64S => 2
+        Instr.I32TruncSatF64U => 2
+        Instr.I64TruncSatF32S => 2
+        Instr.I64TruncSatF32U => 2
+        Instr.I64TruncSatF64S => 2
+        Instr.I64TruncSatF64U => 2
+        Instr.SimdOp { sub } => 1 + leb_u32_size(sub)
+        Instr.SimdLane { sub, .. } => 2 + leb_u32_size(sub)
+        _ => 1
+    }
 }
 
-// Extract canonicalized local map (orig_idx -> param_slot) & exact ValTypes for a candidate span
-priv fn extract_cand_locals(m: Module, c: OutlineCand) -> (Vec<u32>, Vec<ValType>) {
+priv fn extract_range_locals(m: Module, func_di: u32, start: u32, end: u32) -> (Vec<u32>, Vec<ValType>) {
     let orig: Vec<u32> = []
     let vts: Vec<ValType> = []
-    let fi = c.func_di.to_u64()
+    let fi = func_di.to_u64()
     let code = m.funcs[fi].code
-    for pc in c.start.to_u64()..c.end.to_u64() {
+    for pc in start.to_u64()..end.to_u64() {
         if code[pc] is Instr.LocalGet { idx } {
             let found = for i in 0..orig.len() {
                 if orig[i] == idx { break true }
@@ -596,37 +641,28 @@ priv fn extract_cand_locals(m: Module, c: OutlineCand) -> (Vec<u32>, Vec<ValType
     (move orig, move vts)
 }
 
-// Exact structural + type verification that two candidates are 100% canonically identical
-priv fn cands_canonically_eq(m: Module, a: OutlineCand, b: OutlineCand) -> bool {
-    let len_a = a.end - a.start
-    let len_b = b.end - b.start
-    if len_a != len_b || a.n_params != b.n_params || a.has_ret != b.has_ret {
-        return false
-    }
-    if a.has_ret && a.ret_vt != b.ret_vt {
-        return false
-    }
-    let (oa, va) = extract_cand_locals(m, a)
-    let (ob, vb) = extract_cand_locals(m, b)
-    if oa.len() != ob.len() {
-        return false
-    }
+priv fn ranges_canonically_eq(m: Module, fi_a: u32, sa: u32, ea: u32, fi_b: u32, sb: u32, eb: u32) -> bool {
+    let len_a = ea - sa
+    if len_a != eb - sb { return false }
+    let (oa, va) = extract_range_locals(m, fi_a, sa, ea)
+    let (ob, vb) = extract_range_locals(m, fi_b, sb, eb)
+    if oa.len() != ob.len() { return false }
     for i in 0..va.len() {
         if va[i] != vb[i] { return false }
     }
-    let ca = m.funcs[a.func_di.to_u64()].code
-    let cb = m.funcs[b.func_di.to_u64()].code
+    let ca = m.funcs[fi_a.to_u64()].code
+    let cb = m.funcs[fi_b.to_u64()].code
     for k in 0..len_a.to_u64() {
-        let ipa = ca[a.start.to_u64() + k]
-        let ipb = cb[b.start.to_u64() + k]
+        let ipa = ca[sa.to_u64() + k]
+        let ipb = cb[sb.to_u64() + k]
         match ipa {
             Instr.LocalGet { idx: la } => {
                 if ipb is Instr.LocalGet { idx: lb } {
-                    let sa: u64 = 99
-                    let sb: u64 = 98
-                    for i in 0..oa.len() { if oa[i] == la { sa = i; break } }
-                    for i in 0..ob.len() { if ob[i] == lb { sb = i; break } }
-                    if sa != sb { return false }
+                    let sa_i: u64 = 99
+                    let sb_i: u64 = 98
+                    for i in 0..oa.len() { if oa[i] == la { sa_i = i; break } }
+                    for i in 0..ob.len() { if ob[i] == lb { sb_i = i; break } }
+                    if sa_i != sb_i { return false }
                 } else {
                     return false
                 }
@@ -637,6 +673,16 @@ priv fn cands_canonically_eq(m: Module, a: OutlineCand, b: OutlineCand) -> bool 
         }
     }
     true
+}
+
+priv fn extract_cand_locals(m: Module, c: OutlineCand) -> (Vec<u32>, Vec<ValType>) {
+    extract_range_locals(m, c.func_di, c.start, c.end)
+}
+
+priv fn cands_canonically_eq(m: Module, a: OutlineCand, b: OutlineCand) -> bool {
+    if a.n_params != b.n_params || a.has_ret != b.has_ret { return false }
+    if a.has_ret && a.ret_vt != b.ret_vt { return false }
+    ranges_canonically_eq(m, a.func_di, a.start, a.end, b.func_di, b.start, b.end)
 }
 
 @derive(Copy)
@@ -926,12 +972,14 @@ priv fn run_outline_round(mut m: Module) -> bool {
         return false
     }
 
-    // Step 4: Rewrite each affected function in one clean linear pass!
+    rewrite_outlined_sites(mut m, n_funcs, per_func_sites)
+    true
+}
+
+priv fn rewrite_outlined_sites(mut m: Module, n_funcs: u64, per_func_sites: Vec<Vec<SiteReplacement>>) {
     for fi in 0..n_funcs {
         let sites = per_func_sites[fi]
         if sites.is_empty() { continue }
-
-        // Sort sites by `start` ascending
         let s_keys: Vec<u64> = Vec.with_capacity<u64>(sites.len())
         for i in 0..sites.len() { s_keys.push(sites[i].start.to_u64()) }
         let s_order = sort_indices_asc_u64(s_keys)
@@ -941,12 +989,10 @@ priv fn run_outline_round(mut m: Module) -> bool {
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let pc: u64 = 0
         let si: u64 = 0
-
         while pc < clen {
             if si < s_order.len() {
                 let site = sites[s_order[si].to_u64()]
                 if pc == site.start.to_u64() {
-                    // Emit original LocalGet params in first-seen order, then Call(helper)!
                     let seen_locs: Vec<u32> = []
                     for k_pc in site.start.to_u64()..site.end.to_u64() {
                         if old_code[k_pc] is Instr.LocalGet { idx } {
@@ -972,8 +1018,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
         }
         m.funcs[fi].code = move new_code
     }
-
-    true
 }
 
 // ============================================================================
@@ -1395,63 +1439,15 @@ priv struct StructCand {
 }
 
 priv fn struct_cand_locals(m: Module, c: StructCand) -> (Vec<u32>, Vec<ValType>) {
-    let locs: Vec<u32> = []
-    let vts: Vec<ValType> = []
-    let code = m.funcs[c.func_di.to_u64()].code
-    for pc in c.start.to_u64()..c.end.to_u64() {
-        if code[pc] is Instr.LocalGet { idx } {
-            let exists = for i in 0..locs.len() {
-                if locs[i] == idx { break true }
-            } else {
-                false
-            }
-            if !exists {
-                locs.push(idx)
-                if m.local_type(c.func_di.to_u64(), idx) is .Some(vt) {
-                    vts.push(vt)
-                }
-            }
-        }
-    }
-    (move locs, move vts)
+    extract_range_locals(m, c.func_di, c.start, c.end)
 }
 
 priv fn struct_cands_eq(m: Module, a: StructCand, b: StructCand) -> bool {
-    let la = a.end - a.start
-    let lb = b.end - b.start
-    if la != lb || a.is_if != b.is_if || a.has_ret != b.has_ret || a.n_locs != b.n_locs {
+    if a.is_if != b.is_if || a.has_ret != b.has_ret || a.n_locs != b.n_locs {
         return false
     }
     if a.has_ret && a.ret_vt != b.ret_vt { return false }
-    let (oa, va) = struct_cand_locals(m, a)
-    let (ob, vb) = struct_cand_locals(m, b)
-    if oa.len() != ob.len() { return false }
-    for i in 0..va.len() {
-        if va[i] != vb[i] { return false }
-    }
-    let ca = m.funcs[a.func_di.to_u64()].code
-    let cb = m.funcs[b.func_di.to_u64()].code
-    for k in 0..la.to_u64() {
-        let ipa = ca[a.start.to_u64() + k]
-        let ipb = cb[b.start.to_u64() + k]
-        match ipa {
-            Instr.LocalGet { idx: lia } => {
-                if ipb is Instr.LocalGet { idx: lib } {
-                    let sa: u64 = 99
-                    let sb: u64 = 98
-                    for i in 0..oa.len() { if oa[i] == lia { sa = i; break } }
-                    for i in 0..ob.len() { if ob[i] == lib { sb = i; break } }
-                    if sa != sb { return false }
-                } else {
-                    return false
-                }
-            }
-            _ => {
-                if ipa != ipb { return false }
-            }
-        }
-    }
-    true
+    ranges_canonically_eq(m, a.func_di, a.start, a.end, b.func_di, b.start, b.end)
 }
 
 priv fn run_structured_outline(mut m: Module) -> bool {
@@ -1778,49 +1774,7 @@ priv fn run_structured_outline(mut m: Module) -> bool {
 
     if extracted == 0 { return false }
 
-    // Rewrite each affected function cleanly
-    for fi in 0..n_funcs {
-        let sites = per_func_sites[fi]
-        if sites.is_empty() { continue }
-        let s_keys: Vec<u64> = Vec.with_capacity<u64>(sites.len())
-        for i in 0..sites.len() { s_keys.push(sites[i].start.to_u64()) }
-        let s_order = sort_indices_asc_u64(s_keys)
-
-        let old_code = m.funcs[fi].code
-        let clen = old_code.len()
-        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
-        let pc: u64 = 0
-        let si: u64 = 0
-        while pc < clen {
-            if si < s_order.len() {
-                let site = sites[s_order[si].to_u64()]
-                if pc == site.start.to_u64() {
-                    let seen_locs: Vec<u32> = []
-                    for k_pc in site.start.to_u64()..site.end.to_u64() {
-                        if old_code[k_pc] is Instr.LocalGet { idx } {
-                            let exists = for li in 0..seen_locs.len() {
-                                if seen_locs[li] == idx { break true }
-                            } else {
-                                false
-                            }
-                            if !exists {
-                                seen_locs.push(idx)
-                                new_code.push(Instr.LocalGet { idx })
-                            }
-                        }
-                    }
-                    new_code.push(Instr.Call { func_idx: site.helper_func_idx })
-                    pc = site.end.to_u64()
-                    si += 1
-                    continue
-                }
-            }
-            new_code.push(old_code[pc])
-            pc += 1
-        }
-        m.funcs[fi].code = move new_code
-    }
-
+    rewrite_outlined_sites(mut m, n_funcs, per_func_sites)
     true
 }
 

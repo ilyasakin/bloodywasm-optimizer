@@ -123,6 +123,197 @@ priv fn write_memarg(mut out: Vec<u8>, align: u32, offset: u32) {
     write_u32_leb(mut out, offset)
 }
 
+priv fn simple_opcode_byte(op: Instr) -> u8 {
+    match op {
+        Instr.Unreachable => 0x00
+        Instr.Nop => 0x01
+        Instr.Else => 0x05
+        Instr.End => 0x0B
+        Instr.Return => 0x0F
+        Instr.Drop => 0x1A
+        Instr.Select => 0x1B
+        Instr.I32Eqz => 0x45
+        Instr.I32Eq => 0x46
+        Instr.I32Ne => 0x47
+        Instr.I32LtS => 0x48
+        Instr.I32LtU => 0x49
+        Instr.I32GtS => 0x4A
+        Instr.I32GtU => 0x4B
+        Instr.I32LeS => 0x4C
+        Instr.I32LeU => 0x4D
+        Instr.I32GeS => 0x4E
+        Instr.I32GeU => 0x4F
+        Instr.I64Eqz => 0x50
+        Instr.I64Eq => 0x51
+        Instr.I64Ne => 0x52
+        Instr.I64LtS => 0x53
+        Instr.I64LtU => 0x54
+        Instr.I64GtS => 0x55
+        Instr.I64GtU => 0x56
+        Instr.I64LeS => 0x57
+        Instr.I64LeU => 0x58
+        Instr.I64GeS => 0x59
+        Instr.I64GeU => 0x5A
+        Instr.F32Eq => 0x5B
+        Instr.F32Ne => 0x5C
+        Instr.F32Lt => 0x5D
+        Instr.F32Gt => 0x5E
+        Instr.F32Le => 0x5F
+        Instr.F32Ge => 0x60
+        Instr.F64Eq => 0x61
+        Instr.F64Ne => 0x62
+        Instr.F64Lt => 0x63
+        Instr.F64Gt => 0x64
+        Instr.F64Le => 0x65
+        Instr.F64Ge => 0x66
+        Instr.I32Clz => 0x67
+        Instr.I32Ctz => 0x68
+        Instr.I32Popcnt => 0x69
+        Instr.I32Add => 0x6A
+        Instr.I32Sub => 0x6B
+        Instr.I32Mul => 0x6C
+        Instr.I32DivS => 0x6D
+        Instr.I32DivU => 0x6E
+        Instr.I32RemS => 0x6F
+        Instr.I32RemU => 0x70
+        Instr.I32And => 0x71
+        Instr.I32Or => 0x72
+        Instr.I32Xor => 0x73
+        Instr.I32Shl => 0x74
+        Instr.I32ShrS => 0x75
+        Instr.I32ShrU => 0x76
+        Instr.I32Rotl => 0x77
+        Instr.I32Rotr => 0x78
+        Instr.I64Clz => 0x79
+        Instr.I64Ctz => 0x7A
+        Instr.I64Popcnt => 0x7B
+        Instr.I64Add => 0x7C
+        Instr.I64Sub => 0x7D
+        Instr.I64Mul => 0x7E
+        Instr.I64DivS => 0x7F
+        Instr.I64DivU => 0x80
+        Instr.I64RemS => 0x81
+        Instr.I64RemU => 0x82
+        Instr.I64And => 0x83
+        Instr.I64Or => 0x84
+        Instr.I64Xor => 0x85
+        Instr.I64Shl => 0x86
+        Instr.I64ShrS => 0x87
+        Instr.I64ShrU => 0x88
+        Instr.I64Rotl => 0x89
+        Instr.I64Rotr => 0x8A
+        Instr.F32Abs => 0x8B
+        Instr.F32Neg => 0x8C
+        Instr.F32Ceil => 0x8D
+        Instr.F32Floor => 0x8E
+        Instr.F32Trunc => 0x8F
+        Instr.F32Nearest => 0x90
+        Instr.F32Sqrt => 0x91
+        Instr.F32Add => 0x92
+        Instr.F32Sub => 0x93
+        Instr.F32Mul => 0x94
+        Instr.F32Div => 0x95
+        Instr.F32Min => 0x96
+        Instr.F32Max => 0x97
+        Instr.F32Copysign => 0x98
+        Instr.F64Abs => 0x99
+        Instr.F64Neg => 0x9A
+        Instr.F64Ceil => 0x9B
+        Instr.F64Floor => 0x9C
+        Instr.F64Trunc => 0x9D
+        Instr.F64Nearest => 0x9E
+        Instr.F64Sqrt => 0x9F
+        Instr.F64Add => 0xA0
+        Instr.F64Sub => 0xA1
+        Instr.F64Mul => 0xA2
+        Instr.F64Div => 0xA3
+        Instr.F64Min => 0xA4
+        Instr.F64Max => 0xA5
+        Instr.F64Copysign => 0xA6
+        Instr.I32WrapI64 => 0xA7
+        Instr.I32TruncF32S => 0xA8
+        Instr.I32TruncF32U => 0xA9
+        Instr.I32TruncF64S => 0xAA
+        Instr.I32TruncF64U => 0xAB
+        Instr.I64ExtendI32S => 0xAC
+        Instr.I64ExtendI32U => 0xAD
+        Instr.I64TruncF32S => 0xAE
+        Instr.I64TruncF32U => 0xAF
+        Instr.I64TruncF64S => 0xB0
+        Instr.I64TruncF64U => 0xB1
+        Instr.F32ConvertI32S => 0xB2
+        Instr.F32ConvertI32U => 0xB3
+        Instr.F32ConvertI64S => 0xB4
+        Instr.F32ConvertI64U => 0xB5
+        Instr.F32DemoteF64 => 0xB6
+        Instr.F64ConvertI32S => 0xB7
+        Instr.F64ConvertI32U => 0xB8
+        Instr.F64ConvertI64S => 0xB9
+        Instr.F64ConvertI64U => 0xBA
+        Instr.F64PromoteF32 => 0xBB
+        Instr.I32ReinterpretF32 => 0xBC
+        Instr.I64ReinterpretF64 => 0xBD
+        Instr.F32ReinterpretI32 => 0xBE
+        Instr.F64ReinterpretI64 => 0xBF
+        Instr.I32Extend8S => 0xC0
+        Instr.I32Extend16S => 0xC1
+        Instr.I64Extend8S => 0xC2
+        Instr.I64Extend16S => 0xC3
+        Instr.I64Extend32S => 0xC4
+        Instr.RefIsNull => 0xD1
+        _ => 0xFF
+    }
+}
+
+priv fn memarg_opcode_info(op: Instr) -> (u8, u32, u32) {
+    match op {
+        Instr.I32Load { align, offset } => (0x28u8, align, offset)
+        Instr.I64Load { align, offset } => (0x29u8, align, offset)
+        Instr.F32Load { align, offset } => (0x2Au8, align, offset)
+        Instr.F64Load { align, offset } => (0x2Bu8, align, offset)
+        Instr.I32Load8S { align, offset } => (0x2Cu8, align, offset)
+        Instr.I32Load8U { align, offset } => (0x2Du8, align, offset)
+        Instr.I32Load16S { align, offset } => (0x2Eu8, align, offset)
+        Instr.I32Load16U { align, offset } => (0x2Fu8, align, offset)
+        Instr.I64Load8S { align, offset } => (0x30u8, align, offset)
+        Instr.I64Load8U { align, offset } => (0x31u8, align, offset)
+        Instr.I64Load16S { align, offset } => (0x32u8, align, offset)
+        Instr.I64Load16U { align, offset } => (0x33u8, align, offset)
+        Instr.I64Load32S { align, offset } => (0x34u8, align, offset)
+        Instr.I64Load32U { align, offset } => (0x35u8, align, offset)
+        Instr.I32Store { align, offset } => (0x36u8, align, offset)
+        Instr.I64Store { align, offset } => (0x37u8, align, offset)
+        Instr.F32Store { align, offset } => (0x38u8, align, offset)
+        Instr.F64Store { align, offset } => (0x39u8, align, offset)
+        Instr.I32Store8 { align, offset } => (0x3Au8, align, offset)
+        Instr.I32Store16 { align, offset } => (0x3Bu8, align, offset)
+        Instr.I64Store8 { align, offset } => (0x3Cu8, align, offset)
+        Instr.I64Store16 { align, offset } => (0x3Du8, align, offset)
+        Instr.I64Store32 { align, offset } => (0x3Eu8, align, offset)
+        _ => (0xFFu8, 0u32, 0u32)
+    }
+}
+
+priv fn u32_imm_opcode_info(op: Instr) -> (u8, u32) {
+    match op {
+        Instr.Br { depth } => (0x0Cu8, depth)
+        Instr.BrIf { depth } => (0x0Du8, depth)
+        Instr.Call { func_idx } => (0x10u8, func_idx)
+        Instr.ReturnCall { func_idx } => (0x12u8, func_idx)
+        Instr.LocalGet { idx } => (0x20u8, idx)
+        Instr.LocalSet { idx } => (0x21u8, idx)
+        Instr.LocalTee { idx } => (0x22u8, idx)
+        Instr.GlobalGet { idx } => (0x23u8, idx)
+        Instr.GlobalSet { idx } => (0x24u8, idx)
+        Instr.TableGet { table_idx } => (0x25u8, table_idx)
+        Instr.TableSet { table_idx } => (0x26u8, table_idx)
+        Instr.MemorySize { mem_idx } => (0x3Fu8, mem_idx)
+        Instr.MemoryGrow { mem_idx } => (0x40u8, mem_idx)
+        Instr.RefFunc { func_idx } => (0xD2u8, func_idx)
+        _ => (0xFFu8, 0u32)
+    }
+}
+
 priv fn write_instr(
     mut out: Vec<u8>,
     op: Instr,
@@ -131,16 +322,27 @@ priv fn write_instr(
     simd_mem: Vec<SimdMemArg>,
     select_types: Vec<Vec<ValType>>,
 ) {
+    let sb = simple_opcode_byte(op)
+    if sb != 0xFF {
+        out.push(sb)
+        return ()
+    }
+    let (ub, uimm) = u32_imm_opcode_info(op)
+    if ub != 0xFF {
+        out.push(ub)
+        write_u32_leb(mut out, uimm)
+        return ()
+    }
+    let (mb, align, offset) = memarg_opcode_info(op)
+    if mb != 0xFF {
+        out.push(mb)
+        write_memarg(mut out, align, offset)
+        return ()
+    }
     match op {
-        Instr.Unreachable => out.push(0x00)
-        Instr.Nop => out.push(0x01)
         Instr.Block { bt } => { out.push(0x02); write_blocktype(mut out, bt) }
         Instr.Loop { bt } => { out.push(0x03); write_blocktype(mut out, bt) }
         Instr.If { bt } => { out.push(0x04); write_blocktype(mut out, bt) }
-        Instr.Else => out.push(0x05)
-        Instr.End => out.push(0x0B)
-        Instr.Br { depth } => { out.push(0x0C); write_u32_leb(mut out, depth) }
-        Instr.BrIf { depth } => { out.push(0x0D); write_u32_leb(mut out, depth) }
         Instr.BrTable { table_idx, default_depth } => {
             out.push(0x0E)
             let targets = br_tables[table_idx.to_u64()]
@@ -150,196 +352,23 @@ priv fn write_instr(
             }
             write_u32_leb(mut out, default_depth)
         }
-        Instr.Return => out.push(0x0F)
-        Instr.Call { func_idx } => { out.push(0x10); write_u32_leb(mut out, func_idx) }
         Instr.CallIndirect { type_idx, table_idx } => {
-            out.push(0x11)
-            write_u32_leb(mut out, type_idx)
-            write_u32_leb(mut out, table_idx)
+            out.push(0x11); write_u32_leb(mut out, type_idx); write_u32_leb(mut out, table_idx)
         }
-        Instr.ReturnCall { func_idx } => { out.push(0x12); write_u32_leb(mut out, func_idx) }
         Instr.ReturnCallIndirect { type_idx, table_idx } => {
-            out.push(0x13)
-            write_u32_leb(mut out, type_idx)
-            write_u32_leb(mut out, table_idx)
+            out.push(0x13); write_u32_leb(mut out, type_idx); write_u32_leb(mut out, table_idx)
         }
-        Instr.Drop => out.push(0x1A)
-        Instr.Select => out.push(0x1B)
         Instr.SelectTyped { idx } => {
             out.push(0x1C)
             let vts = select_types[idx.to_u64()]
             write_u32_leb(mut out, vts.len().to_u32())
-            for i in 0..vts.len() {
-                out.push(val_type_byte(vts[i]))
-            }
+            for i in 0..vts.len() { out.push(val_type_byte(vts[i])) }
         }
-        Instr.LocalGet { idx } => { out.push(0x20); write_u32_leb(mut out, idx) }
-        Instr.LocalSet { idx } => { out.push(0x21); write_u32_leb(mut out, idx) }
-        Instr.LocalTee { idx } => { out.push(0x22); write_u32_leb(mut out, idx) }
-        Instr.GlobalGet { idx } => { out.push(0x23); write_u32_leb(mut out, idx) }
-        Instr.GlobalSet { idx } => { out.push(0x24); write_u32_leb(mut out, idx) }
-        Instr.TableGet { table_idx } => { out.push(0x25); write_u32_leb(mut out, table_idx) }
-        Instr.TableSet { table_idx } => { out.push(0x26); write_u32_leb(mut out, table_idx) }
-        Instr.I32Load { align, offset } => { out.push(0x28); write_memarg(mut out, align, offset) }
-        Instr.I64Load { align, offset } => { out.push(0x29); write_memarg(mut out, align, offset) }
-        Instr.F32Load { align, offset } => { out.push(0x2A); write_memarg(mut out, align, offset) }
-        Instr.F64Load { align, offset } => { out.push(0x2B); write_memarg(mut out, align, offset) }
-        Instr.I32Load8S { align, offset } => { out.push(0x2C); write_memarg(mut out, align, offset) }
-        Instr.I32Load8U { align, offset } => { out.push(0x2D); write_memarg(mut out, align, offset) }
-        Instr.I32Load16S { align, offset } => { out.push(0x2E); write_memarg(mut out, align, offset) }
-        Instr.I32Load16U { align, offset } => { out.push(0x2F); write_memarg(mut out, align, offset) }
-        Instr.I64Load8S { align, offset } => { out.push(0x30); write_memarg(mut out, align, offset) }
-        Instr.I64Load8U { align, offset } => { out.push(0x31); write_memarg(mut out, align, offset) }
-        Instr.I64Load16S { align, offset } => { out.push(0x32); write_memarg(mut out, align, offset) }
-        Instr.I64Load16U { align, offset } => { out.push(0x33); write_memarg(mut out, align, offset) }
-        Instr.I64Load32S { align, offset } => { out.push(0x34); write_memarg(mut out, align, offset) }
-        Instr.I64Load32U { align, offset } => { out.push(0x35); write_memarg(mut out, align, offset) }
-        Instr.I32Store { align, offset } => { out.push(0x36); write_memarg(mut out, align, offset) }
-        Instr.I64Store { align, offset } => { out.push(0x37); write_memarg(mut out, align, offset) }
-        Instr.F32Store { align, offset } => { out.push(0x38); write_memarg(mut out, align, offset) }
-        Instr.F64Store { align, offset } => { out.push(0x39); write_memarg(mut out, align, offset) }
-        Instr.I32Store8 { align, offset } => { out.push(0x3A); write_memarg(mut out, align, offset) }
-        Instr.I32Store16 { align, offset } => { out.push(0x3B); write_memarg(mut out, align, offset) }
-        Instr.I64Store8 { align, offset } => { out.push(0x3C); write_memarg(mut out, align, offset) }
-        Instr.I64Store16 { align, offset } => { out.push(0x3D); write_memarg(mut out, align, offset) }
-        Instr.I64Store32 { align, offset } => { out.push(0x3E); write_memarg(mut out, align, offset) }
-        Instr.MemorySize { mem_idx } => { out.push(0x3F); write_u32_leb(mut out, mem_idx) }
-        Instr.MemoryGrow { mem_idx } => { out.push(0x40); write_u32_leb(mut out, mem_idx) }
         Instr.I32Const { v } => { out.push(0x41); write_i32_leb(mut out, v) }
         Instr.I64Const { v } => { out.push(0x42); write_i64_leb(mut out, v) }
         Instr.F32Const { bits } => { out.push(0x43); write_f32_bits(mut out, bits) }
         Instr.F64Const { bits } => { out.push(0x44); write_f64_bits(mut out, bits) }
-        Instr.I32Eqz => out.push(0x45)
-        Instr.I32Eq => out.push(0x46)
-        Instr.I32Ne => out.push(0x47)
-        Instr.I32LtS => out.push(0x48)
-        Instr.I32LtU => out.push(0x49)
-        Instr.I32GtS => out.push(0x4A)
-        Instr.I32GtU => out.push(0x4B)
-        Instr.I32LeS => out.push(0x4C)
-        Instr.I32LeU => out.push(0x4D)
-        Instr.I32GeS => out.push(0x4E)
-        Instr.I32GeU => out.push(0x4F)
-        Instr.I64Eqz => out.push(0x50)
-        Instr.I64Eq => out.push(0x51)
-        Instr.I64Ne => out.push(0x52)
-        Instr.I64LtS => out.push(0x53)
-        Instr.I64LtU => out.push(0x54)
-        Instr.I64GtS => out.push(0x55)
-        Instr.I64GtU => out.push(0x56)
-        Instr.I64LeS => out.push(0x57)
-        Instr.I64LeU => out.push(0x58)
-        Instr.I64GeS => out.push(0x59)
-        Instr.I64GeU => out.push(0x5A)
-        Instr.F32Eq => out.push(0x5B)
-        Instr.F32Ne => out.push(0x5C)
-        Instr.F32Lt => out.push(0x5D)
-        Instr.F32Gt => out.push(0x5E)
-        Instr.F32Le => out.push(0x5F)
-        Instr.F32Ge => out.push(0x60)
-        Instr.F64Eq => out.push(0x61)
-        Instr.F64Ne => out.push(0x62)
-        Instr.F64Lt => out.push(0x63)
-        Instr.F64Gt => out.push(0x64)
-        Instr.F64Le => out.push(0x65)
-        Instr.F64Ge => out.push(0x66)
-        Instr.I32Clz => out.push(0x67)
-        Instr.I32Ctz => out.push(0x68)
-        Instr.I32Popcnt => out.push(0x69)
-        Instr.I32Add => out.push(0x6A)
-        Instr.I32Sub => out.push(0x6B)
-        Instr.I32Mul => out.push(0x6C)
-        Instr.I32DivS => out.push(0x6D)
-        Instr.I32DivU => out.push(0x6E)
-        Instr.I32RemS => out.push(0x6F)
-        Instr.I32RemU => out.push(0x70)
-        Instr.I32And => out.push(0x71)
-        Instr.I32Or => out.push(0x72)
-        Instr.I32Xor => out.push(0x73)
-        Instr.I32Shl => out.push(0x74)
-        Instr.I32ShrS => out.push(0x75)
-        Instr.I32ShrU => out.push(0x76)
-        Instr.I32Rotl => out.push(0x77)
-        Instr.I32Rotr => out.push(0x78)
-        Instr.I64Clz => out.push(0x79)
-        Instr.I64Ctz => out.push(0x7A)
-        Instr.I64Popcnt => out.push(0x7B)
-        Instr.I64Add => out.push(0x7C)
-        Instr.I64Sub => out.push(0x7D)
-        Instr.I64Mul => out.push(0x7E)
-        Instr.I64DivS => out.push(0x7F)
-        Instr.I64DivU => out.push(0x80)
-        Instr.I64RemS => out.push(0x81)
-        Instr.I64RemU => out.push(0x82)
-        Instr.I64And => out.push(0x83)
-        Instr.I64Or => out.push(0x84)
-        Instr.I64Xor => out.push(0x85)
-        Instr.I64Shl => out.push(0x86)
-        Instr.I64ShrS => out.push(0x87)
-        Instr.I64ShrU => out.push(0x88)
-        Instr.I64Rotl => out.push(0x89)
-        Instr.I64Rotr => out.push(0x8A)
-        Instr.F32Abs => out.push(0x8B)
-        Instr.F32Neg => out.push(0x8C)
-        Instr.F32Ceil => out.push(0x8D)
-        Instr.F32Floor => out.push(0x8E)
-        Instr.F32Trunc => out.push(0x8F)
-        Instr.F32Nearest => out.push(0x90)
-        Instr.F32Sqrt => out.push(0x91)
-        Instr.F32Add => out.push(0x92)
-        Instr.F32Sub => out.push(0x93)
-        Instr.F32Mul => out.push(0x94)
-        Instr.F32Div => out.push(0x95)
-        Instr.F32Min => out.push(0x96)
-        Instr.F32Max => out.push(0x97)
-        Instr.F32Copysign => out.push(0x98)
-        Instr.F64Abs => out.push(0x99)
-        Instr.F64Neg => out.push(0x9A)
-        Instr.F64Ceil => out.push(0x9B)
-        Instr.F64Floor => out.push(0x9C)
-        Instr.F64Trunc => out.push(0x9D)
-        Instr.F64Nearest => out.push(0x9E)
-        Instr.F64Sqrt => out.push(0x9F)
-        Instr.F64Add => out.push(0xA0)
-        Instr.F64Sub => out.push(0xA1)
-        Instr.F64Mul => out.push(0xA2)
-        Instr.F64Div => out.push(0xA3)
-        Instr.F64Min => out.push(0xA4)
-        Instr.F64Max => out.push(0xA5)
-        Instr.F64Copysign => out.push(0xA6)
-        Instr.I32WrapI64 => out.push(0xA7)
-        Instr.I32TruncF32S => out.push(0xA8)
-        Instr.I32TruncF32U => out.push(0xA9)
-        Instr.I32TruncF64S => out.push(0xAA)
-        Instr.I32TruncF64U => out.push(0xAB)
-        Instr.I64ExtendI32S => out.push(0xAC)
-        Instr.I64ExtendI32U => out.push(0xAD)
-        Instr.I64TruncF32S => out.push(0xAE)
-        Instr.I64TruncF32U => out.push(0xAF)
-        Instr.I64TruncF64S => out.push(0xB0)
-        Instr.I64TruncF64U => out.push(0xB1)
-        Instr.F32ConvertI32S => out.push(0xB2)
-        Instr.F32ConvertI32U => out.push(0xB3)
-        Instr.F32ConvertI64S => out.push(0xB4)
-        Instr.F32ConvertI64U => out.push(0xB5)
-        Instr.F32DemoteF64 => out.push(0xB6)
-        Instr.F64ConvertI32S => out.push(0xB7)
-        Instr.F64ConvertI32U => out.push(0xB8)
-        Instr.F64ConvertI64S => out.push(0xB9)
-        Instr.F64ConvertI64U => out.push(0xBA)
-        Instr.F64PromoteF32 => out.push(0xBB)
-        Instr.I32ReinterpretF32 => out.push(0xBC)
-        Instr.I64ReinterpretF64 => out.push(0xBD)
-        Instr.F32ReinterpretI32 => out.push(0xBE)
-        Instr.F64ReinterpretI64 => out.push(0xBF)
-        Instr.I32Extend8S => out.push(0xC0)
-        Instr.I32Extend16S => out.push(0xC1)
-        Instr.I64Extend8S => out.push(0xC2)
-        Instr.I64Extend16S => out.push(0xC3)
-        Instr.I64Extend32S => out.push(0xC4)
         Instr.RefNull { rt } => { out.push(0xD0); out.push(val_type_byte(rt)) }
-        Instr.RefIsNull => out.push(0xD1)
-        Instr.RefFunc { func_idx } => { out.push(0xD2); write_u32_leb(mut out, func_idx) }
         Instr.I32TruncSatF32S => { out.push(0xFC); out.push(0) }
         Instr.I32TruncSatF32U => { out.push(0xFC); out.push(1) }
         Instr.I32TruncSatF64S => { out.push(0xFC); out.push(2) }
@@ -348,79 +377,36 @@ priv fn write_instr(
         Instr.I64TruncSatF32U => { out.push(0xFC); out.push(5) }
         Instr.I64TruncSatF64S => { out.push(0xFC); out.push(6) }
         Instr.I64TruncSatF64U => { out.push(0xFC); out.push(7) }
-        Instr.MemoryInit { data_idx, mem_idx } => {
-            out.push(0xFC); out.push(8)
-            write_u32_leb(mut out, data_idx)
-            write_u32_leb(mut out, mem_idx)
-        }
-        Instr.DataDrop { data_idx } => {
-            out.push(0xFC); out.push(9)
-            write_u32_leb(mut out, data_idx)
-        }
-        Instr.MemoryCopy { dst_mem, src_mem } => {
-            out.push(0xFC); out.push(10)
-            write_u32_leb(mut out, dst_mem)
-            write_u32_leb(mut out, src_mem)
-        }
-        Instr.MemoryFill { mem_idx } => {
-            out.push(0xFC); out.push(11)
-            write_u32_leb(mut out, mem_idx)
-        }
-        Instr.TableInit { elem_idx, table_idx } => {
-            out.push(0xFC); out.push(12)
-            write_u32_leb(mut out, elem_idx)
-            write_u32_leb(mut out, table_idx)
-        }
-        Instr.ElemDrop { elem_idx } => {
-            out.push(0xFC); out.push(13)
-            write_u32_leb(mut out, elem_idx)
-        }
-        Instr.TableCopy { dst_table, src_table } => {
-            out.push(0xFC); out.push(14)
-            write_u32_leb(mut out, dst_table)
-            write_u32_leb(mut out, src_table)
-        }
-        Instr.TableGrow { table_idx } => {
-            out.push(0xFC); out.push(15)
-            write_u32_leb(mut out, table_idx)
-        }
-        Instr.TableSize { table_idx } => {
-            out.push(0xFC); out.push(16)
-            write_u32_leb(mut out, table_idx)
-        }
-        Instr.TableFill { table_idx } => {
-            out.push(0xFC); out.push(17)
-            write_u32_leb(mut out, table_idx)
-        }
-        Instr.SimdOp { sub } => {
-            out.push(0xFD)
-            write_u32_leb(mut out, sub)
-        }
+        Instr.MemoryInit { data_idx, mem_idx } => { out.push(0xFC); out.push(8); write_u32_leb(mut out, data_idx); write_u32_leb(mut out, mem_idx) }
+        Instr.DataDrop { data_idx } => { out.push(0xFC); out.push(9); write_u32_leb(mut out, data_idx) }
+        Instr.MemoryCopy { dst_mem, src_mem } => { out.push(0xFC); out.push(10); write_u32_leb(mut out, dst_mem); write_u32_leb(mut out, src_mem) }
+        Instr.MemoryFill { mem_idx } => { out.push(0xFC); out.push(11); write_u32_leb(mut out, mem_idx) }
+        Instr.TableInit { elem_idx, table_idx } => { out.push(0xFC); out.push(12); write_u32_leb(mut out, elem_idx); write_u32_leb(mut out, table_idx) }
+        Instr.ElemDrop { elem_idx } => { out.push(0xFC); out.push(13); write_u32_leb(mut out, elem_idx) }
+        Instr.TableCopy { dst_table, src_table } => { out.push(0xFC); out.push(14); write_u32_leb(mut out, dst_table); write_u32_leb(mut out, src_table) }
+        Instr.TableGrow { table_idx } => { out.push(0xFC); out.push(15); write_u32_leb(mut out, table_idx) }
+        Instr.TableSize { table_idx } => { out.push(0xFC); out.push(16); write_u32_leb(mut out, table_idx) }
+        Instr.TableFill { table_idx } => { out.push(0xFC); out.push(17); write_u32_leb(mut out, table_idx) }
+        Instr.SimdOp { sub } => { out.push(0xFD); write_u32_leb(mut out, sub) }
         Instr.SimdConst { sub, idx } => {
-            out.push(0xFD)
-            write_u32_leb(mut out, sub)
+            out.push(0xFD); write_u32_leb(mut out, sub)
             let bits = v128_consts[idx.to_u64()]
             write_f64_bits(mut out, bits.lo)
             write_f64_bits(mut out, bits.hi)
         }
-        Instr.SimdLane { sub, lane } => {
-            out.push(0xFD)
-            write_u32_leb(mut out, sub)
-            out.push(lane)
-        }
+        Instr.SimdLane { sub, lane } => { out.push(0xFD); write_u32_leb(mut out, sub); out.push(lane) }
         Instr.SimdMem { sub, aux_idx } => {
-            out.push(0xFD)
-            write_u32_leb(mut out, sub)
+            out.push(0xFD); write_u32_leb(mut out, sub)
             let ma = simd_mem[aux_idx.to_u64()]
             write_memarg(mut out, ma.align, ma.offset)
         }
         Instr.SimdMemLane { sub, aux_idx } => {
-            out.push(0xFD)
-            write_u32_leb(mut out, sub)
+            out.push(0xFD); write_u32_leb(mut out, sub)
             let ma = simd_mem[aux_idx.to_u64()]
             write_memarg(mut out, ma.align, ma.offset)
             out.push(ma.lane)
         }
+        _ => ()
     }
 }
 

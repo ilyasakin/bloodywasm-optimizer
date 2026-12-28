@@ -23,6 +23,8 @@ priv struct CalleeInfo {
     has_calls: bool
     has_loop_or_indirect: bool
     has_br_table: bool
+    has_mem_write: bool
+    all_non_trap_calls_nested: bool
     non_trap_calls: u32
     needs_wrapper: bool
     direct_stack_params: bool
@@ -88,6 +90,8 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
             has_calls: true
             has_loop_or_indirect: true
             has_br_table: true
+            has_mem_write: false
+            all_non_trap_calls_nested: false
             non_trap_calls: 99
             needs_wrapper: true
             direct_stack_params: false
@@ -105,6 +109,8 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
     let has_calls = false
     let has_loop_or_indirect = false
     let has_br_table = false
+    let has_mem_write = false
+    let all_non_trap_calls_nested = true
     let non_trap_calls: u32 = 0
     let needs_wrapper = false
     let code_bytes: u64 = 0
@@ -113,6 +119,7 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
     for i in 0..eff_body_len {
         let op = f.code[i]
         code_bytes += instr_encoded_size(op, f.br_tables, f.simd_mem, f.select_types)
+        if instr_writes_memory(op) { has_mem_write = true }
         match op {
             Instr.Block { .. } => depth += 1
             Instr.Loop { .. } => {
@@ -153,11 +160,13 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
                 }
                 if !followed_by_unr && !target_is_trap {
                     non_trap_calls += 1
+                    if depth == 0 { all_non_trap_calls_nested = false }
                 }
             }
             Instr.CallIndirect { .. } => {
                 has_calls = true
                 has_loop_or_indirect = true
+                all_non_trap_calls_nested = false
                 non_trap_calls += 1
             }
             Instr.ReturnCall { .. } => {
@@ -206,6 +215,8 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
         has_calls
         has_loop_or_indirect
         has_br_table
+        has_mem_write
+        all_non_trap_calls_nested
         non_trap_calls
         needs_wrapper
         direct_stack_params
@@ -340,13 +351,14 @@ priv fn inline_eligibility_tier(
     }
     if helper_round {
         // Round 0 in -O3: inline hot effective-leaves (`non_trap_calls == 0`, no br_table)
-        // PLUS tiny 1-cold-call loop-free helpers (<= 52 ops, e.g. BCE-fused psx_write32!)
-        // BEFORE single-caller loop-bodies fold into outer loops (0 recursive cascade!).
+        // PLUS cold-guarded 1-call memory writers (`all_non_trap_calls_nested`, e.g. bloodpsx #46
+        // psx_write32 whose ONLY call is cold `if (cap == 0) realloc`!) BEFORE loop-body folding,
+        // while strictly rejecting unconditional depth-0 wrappers (0 bloodkit/bloodywasm bloat!).
         if !info.has_br_table {
             if info.non_trap_calls == 0 && info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 {
                 return 1
             }
-            if info.non_trap_calls == 1 && !info.has_loop_or_indirect && info.n_locals <= 5 && info.instr_count <= 52 && call_count <= 200 {
+            if info.non_trap_calls == 1 && info.all_non_trap_calls_nested && info.has_mem_write && !info.has_loop_or_indirect && info.n_locals <= 6 && info.instr_count <= 82 && call_count <= 200 {
                 return 1
             }
         }
@@ -402,9 +414,14 @@ priv fn inline_eligibility_tier(
         }
         OptLevel.O3 => {
             // Rounds 1..4: strictly effective-leaf (`non_trap_calls == 0`, no br_table duplication!)
+            // Also inline medium trap-stripped loop helpers (<= 260 ops, <= 8 locals, <= 80 calls)
+            // strictly inside hot loops (`called_in_loop` -> tier 2) for post-TNH super-inlining!
             if info.non_trap_calls == 0 && !info.has_br_table {
                 if info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 { return 1 }
-                if called_in_loop && info.n_locals <= 6 && info.instr_count <= 180 && call_count <= 220 { return 2 }
+                if called_in_loop {
+                    if info.n_locals <= 6 && info.instr_count <= 180 && call_count <= 220 { return 2 }
+                    if info.n_locals <= 8 && info.instr_count <= 260 && call_count <= 80 { return 2 }
+                }
             }
             0
         }

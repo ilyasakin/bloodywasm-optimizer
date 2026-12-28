@@ -72,6 +72,213 @@ priv fn push_blocktype_wat(mut b: std.bytes.Bytes, bt: BlockType) {
     }
 }
 
+priv fn simple_op_wat_name(op: Instr) -> str {
+    match op {
+        Instr.Unreachable => "unreachable"
+        Instr.Nop => "nop"
+        Instr.Else => "else"
+        Instr.End => "end"
+        Instr.Return => "return"
+        Instr.Drop => "drop"
+        Instr.Select => "select"
+        Instr.MemorySize { .. } => "memory.size"
+        Instr.MemoryGrow { .. } => "memory.grow"
+        Instr.MemoryCopy { .. } => "memory.copy"
+        Instr.MemoryFill { .. } => "memory.fill"
+        Instr.RefIsNull => "ref.is_null"
+        Instr.I32Eqz => "i32.eqz"
+        Instr.I32Eq => "i32.eq"
+        Instr.I32Ne => "i32.ne"
+        Instr.I32LtS => "i32.lt_s"
+        Instr.I32LtU => "i32.lt_u"
+        Instr.I32GtS => "i32.gt_s"
+        Instr.I32GtU => "i32.gt_u"
+        Instr.I32LeS => "i32.le_s"
+        Instr.I32LeU => "i32.le_u"
+        Instr.I32GeS => "i32.ge_s"
+        Instr.I32GeU => "i32.ge_u"
+        Instr.I64Eqz => "i64.eqz"
+        Instr.I64Eq => "i64.eq"
+        Instr.I64Ne => "i64.ne"
+        Instr.I64LtS => "i64.lt_s"
+        Instr.I64LtU => "i64.lt_u"
+        Instr.I64GtS => "i64.gt_s"
+        Instr.I64GtU => "i64.gt_u"
+        Instr.I64LeS => "i64.le_s"
+        Instr.I64LeU => "i64.le_u"
+        Instr.I64GeS => "i64.ge_s"
+        Instr.I64GeU => "i64.ge_u"
+        Instr.F32Eq => "f32.eq"
+        Instr.F32Ne => "f32.ne"
+        Instr.F32Lt => "f32.lt"
+        Instr.F32Gt => "f32.gt"
+        Instr.F32Le => "f32.le"
+        Instr.F32Ge => "f32.ge"
+        Instr.F64Eq => "f64.eq"
+        Instr.F64Ne => "f64.ne"
+        Instr.F64Lt => "f64.lt"
+        Instr.F64Gt => "f64.gt"
+        Instr.F64Le => "f64.le"
+        Instr.F64Ge => "f64.ge"
+        Instr.I32Clz => "i32.clz"
+        Instr.I32Ctz => "i32.ctz"
+        Instr.I32Popcnt => "i32.popcnt"
+        Instr.I32Add => "i32.add"
+        Instr.I32Sub => "i32.sub"
+        Instr.I32Mul => "i32.mul"
+        Instr.I32DivS => "i32.div_s"
+        Instr.I32DivU => "i32.div_u"
+        Instr.I32RemS => "i32.rem_s"
+        Instr.I32RemU => "i32.rem_u"
+        Instr.I32And => "i32.and"
+        Instr.I32Or => "i32.or"
+        Instr.I32Xor => "i32.xor"
+        Instr.I32Shl => "i32.shl"
+        Instr.I32ShrS => "i32.shr_s"
+        Instr.I32ShrU => "i32.shr_u"
+        Instr.I32Rotl => "i32.rotl"
+        Instr.I32Rotr => "i32.rotr"
+        Instr.I64Clz => "i64.clz"
+        Instr.I64Ctz => "i64.ctz"
+        Instr.I64Popcnt => "i64.popcnt"
+        Instr.I64Add => "i64.add"
+        Instr.I64Sub => "i64.sub"
+        Instr.I64Mul => "i64.mul"
+        Instr.I64DivS => "i64.div_s"
+        Instr.I64DivU => "i64.div_u"
+        Instr.I64RemS => "i64.rem_s"
+        Instr.I64RemU => "i64.rem_u"
+        Instr.I64And => "i64.and"
+        Instr.I64Or => "i64.or"
+        Instr.I64Xor => "i64.xor"
+        Instr.I64Shl => "i64.shl"
+        Instr.I64ShrS => "i64.shr_s"
+        Instr.I64ShrU => "i64.shr_u"
+        Instr.I64Rotl => "i64.rotl"
+        Instr.I64Rotr => "i64.rotr"
+        Instr.F32Abs => "f32.abs"
+        Instr.F32Neg => "f32.neg"
+        Instr.F32Ceil => "f32.ceil"
+        Instr.F32Floor => "f32.floor"
+        Instr.F32Trunc => "f32.trunc"
+        Instr.F32Nearest => "f32.nearest"
+        Instr.F32Sqrt => "f32.sqrt"
+        Instr.F32Add => "f32.add"
+        Instr.F32Sub => "f32.sub"
+        Instr.F32Mul => "f32.mul"
+        Instr.F32Div => "f32.div"
+        Instr.F32Min => "f32.min"
+        Instr.F32Max => "f32.max"
+        Instr.F32Copysign => "f32.copysign"
+        Instr.F64Abs => "f64.abs"
+        Instr.F64Neg => "f64.neg"
+        Instr.F64Ceil => "f64.ceil"
+        Instr.F64Floor => "f64.floor"
+        Instr.F64Trunc => "f64.trunc"
+        Instr.F64Nearest => "f64.nearest"
+        Instr.F64Sqrt => "f64.sqrt"
+        Instr.F64Add => "f64.add"
+        Instr.F64Sub => "f64.sub"
+        Instr.F64Mul => "f64.mul"
+        Instr.F64Div => "f64.div"
+        Instr.F64Min => "f64.min"
+        Instr.F64Max => "f64.max"
+        Instr.F64Copysign => "f64.copysign"
+        Instr.I32WrapI64 => "i32.wrap_i64"
+        Instr.I32TruncF32S => "i32.trunc_f32_s"
+        Instr.I32TruncF32U => "i32.trunc_f32_u"
+        Instr.I32TruncF64S => "i32.trunc_f64_s"
+        Instr.I32TruncF64U => "i32.trunc_f64_u"
+        Instr.I64ExtendI32S => "i64.extend_i32_s"
+        Instr.I64ExtendI32U => "i64.extend_i32_u"
+        Instr.I64TruncF32S => "i64.trunc_f32_s"
+        Instr.I64TruncF32U => "i64.trunc_f32_u"
+        Instr.I64TruncF64S => "i64.trunc_f64_s"
+        Instr.I64TruncF64U => "i64.trunc_f64_u"
+        Instr.F32ConvertI32S => "f32.convert_i32_s"
+        Instr.F32ConvertI32U => "f32.convert_i32_u"
+        Instr.F32ConvertI64S => "f32.convert_i64_s"
+        Instr.F32ConvertI64U => "f32.convert_i64_u"
+        Instr.F32DemoteF64 => "f32.demote_f64"
+        Instr.F64ConvertI32S => "f64.convert_i32_s"
+        Instr.F64ConvertI32U => "f64.convert_i32_u"
+        Instr.F64ConvertI64S => "f64.convert_i64_s"
+        Instr.F64ConvertI64U => "f64.convert_i64_u"
+        Instr.F64PromoteF32 => "f64.promote_f32"
+        Instr.I32ReinterpretF32 => "i32.reinterpret_f32"
+        Instr.I64ReinterpretF64 => "i64.reinterpret_f64"
+        Instr.F32ReinterpretI32 => "f32.reinterpret_i32"
+        Instr.F64ReinterpretI64 => "f64.reinterpret_i64"
+        Instr.I32Extend8S => "i32.extend8_s"
+        Instr.I32Extend16S => "i32.extend16_s"
+        Instr.I64Extend8S => "i64.extend8_s"
+        Instr.I64Extend16S => "i64.extend16_s"
+        Instr.I64Extend32S => "i64.extend32_s"
+        Instr.I32TruncSatF32S => "i32.trunc_sat_f32_s"
+        Instr.I32TruncSatF32U => "i32.trunc_sat_f32_u"
+        Instr.I32TruncSatF64S => "i32.trunc_sat_f64_s"
+        Instr.I32TruncSatF64U => "i32.trunc_sat_f64_u"
+        Instr.I64TruncSatF32S => "i64.trunc_sat_f32_s"
+        Instr.I64TruncSatF32U => "i64.trunc_sat_f32_u"
+        Instr.I64TruncSatF64S => "i64.trunc_sat_f64_s"
+        Instr.I64TruncSatF64U => "i64.trunc_sat_f64_u"
+        _ => ""
+    }
+}
+
+priv fn mem_op_wat_info(op: Instr) -> (str, u32, u32) {
+    match op {
+        Instr.I32Load { align, offset } => ("i32.load", align, offset)
+        Instr.I64Load { align, offset } => ("i64.load", align, offset)
+        Instr.F32Load { align, offset } => ("f32.load", align, offset)
+        Instr.F64Load { align, offset } => ("f64.load", align, offset)
+        Instr.I32Load8S { align, offset } => ("i32.load8_s", align, offset)
+        Instr.I32Load8U { align, offset } => ("i32.load8_u", align, offset)
+        Instr.I32Load16S { align, offset } => ("i32.load16_s", align, offset)
+        Instr.I32Load16U { align, offset } => ("i32.load16_u", align, offset)
+        Instr.I64Load8S { align, offset } => ("i64.load8_s", align, offset)
+        Instr.I64Load8U { align, offset } => ("i64.load8_u", align, offset)
+        Instr.I64Load16S { align, offset } => ("i64.load16_s", align, offset)
+        Instr.I64Load16U { align, offset } => ("i64.load16_u", align, offset)
+        Instr.I64Load32S { align, offset } => ("i64.load32_s", align, offset)
+        Instr.I64Load32U { align, offset } => ("i64.load32_u", align, offset)
+        Instr.I32Store { align, offset } => ("i32.store", align, offset)
+        Instr.I64Store { align, offset } => ("i64.store", align, offset)
+        Instr.F32Store { align, offset } => ("f32.store", align, offset)
+        Instr.F64Store { align, offset } => ("f64.store", align, offset)
+        Instr.I32Store8 { align, offset } => ("i32.store8", align, offset)
+        Instr.I32Store16 { align, offset } => ("i32.store16", align, offset)
+        Instr.I64Store8 { align, offset } => ("i64.store8", align, offset)
+        Instr.I64Store16 { align, offset } => ("i64.store16", align, offset)
+        Instr.I64Store32 { align, offset } => ("i64.store32", align, offset)
+        _ => ("", 0u32, 0u32)
+    }
+}
+
+priv fn u32_op_wat_info(op: Instr) -> (str, u32) {
+    match op {
+        Instr.Br { depth } => ("br ", depth)
+        Instr.BrIf { depth } => ("br_if ", depth)
+        Instr.Call { func_idx } => ("call ", func_idx)
+        Instr.ReturnCall { func_idx } => ("return_call ", func_idx)
+        Instr.LocalGet { idx } => ("local.get ", idx)
+        Instr.LocalSet { idx } => ("local.set ", idx)
+        Instr.LocalTee { idx } => ("local.tee ", idx)
+        Instr.GlobalGet { idx } => ("global.get ", idx)
+        Instr.GlobalSet { idx } => ("global.set ", idx)
+        Instr.TableGet { table_idx } => ("table.get ", table_idx)
+        Instr.TableSet { table_idx } => ("table.set ", table_idx)
+        Instr.RefFunc { func_idx } => ("ref.func ", func_idx)
+        Instr.MemoryInit { data_idx, .. } => ("memory.init ", data_idx)
+        Instr.DataDrop { data_idx } => ("data.drop ", data_idx)
+        Instr.ElemDrop { elem_idx } => ("elem.drop ", elem_idx)
+        Instr.TableGrow { table_idx } => ("table.grow ", table_idx)
+        Instr.TableSize { table_idx } => ("table.size ", table_idx)
+        Instr.TableFill { table_idx } => ("table.fill ", table_idx)
+        _ => ("", 0u32)
+    }
+}
+
 priv fn push_instr_wat(
     mut b: std.bytes.Bytes,
     op: Instr,
@@ -80,16 +287,27 @@ priv fn push_instr_wat(
     simd_mem: Vec<SimdMemArg>,
     select_types: Vec<Vec<ValType>>,
 ) {
+    let sname = simple_op_wat_name(op)
+    if !sname.is_empty() {
+        b.push_str(sname)
+        return ()
+    }
+    let (uname, uval) = u32_op_wat_info(op)
+    if !uname.is_empty() {
+        b.push_str(uname)
+        b.push_u64(uval.to_u64())
+        return ()
+    }
+    let (mname, align, offset) = mem_op_wat_info(op)
+    if !mname.is_empty() {
+        b.push_str(mname)
+        push_memarg_wat(mut b, align, offset)
+        return ()
+    }
     match op {
-        Instr.Unreachable => b.push_str("unreachable")
-        Instr.Nop => b.push_str("nop")
         Instr.Block { bt } => { b.push_str("block"); push_blocktype_wat(mut b, bt) }
         Instr.Loop { bt } => { b.push_str("loop"); push_blocktype_wat(mut b, bt) }
         Instr.If { bt } => { b.push_str("if"); push_blocktype_wat(mut b, bt) }
-        Instr.Else => b.push_str("else")
-        Instr.End => b.push_str("end")
-        Instr.Br { depth } => { b.push_str("br "); b.push_u64(depth.to_u64()) }
-        Instr.BrIf { depth } => { b.push_str("br_if "); b.push_u64(depth.to_u64()) }
         Instr.BrTable { table_idx, default_depth } => {
             b.push_str("br_table")
             if table_idx.to_u64() < br_tables.len() {
@@ -102,29 +320,18 @@ priv fn push_instr_wat(
             b.push_byte(32u8)
             b.push_u64(default_depth.to_u64())
         }
-        Instr.Return => b.push_str("return")
-        Instr.Call { func_idx } => { b.push_str("call "); b.push_u64(func_idx.to_u64()) }
         Instr.CallIndirect { type_idx, table_idx } => {
             b.push_str("call_indirect (type ")
             b.push_u64(type_idx.to_u64())
             b.push_str(")")
-            if table_idx != 0 {
-                b.push_byte(32u8)
-                b.push_u64(table_idx.to_u64())
-            }
+            if table_idx != 0 { b.push_byte(32u8); b.push_u64(table_idx.to_u64()) }
         }
-        Instr.ReturnCall { func_idx } => { b.push_str("return_call "); b.push_u64(func_idx.to_u64()) }
         Instr.ReturnCallIndirect { type_idx, table_idx } => {
             b.push_str("return_call_indirect (type ")
             b.push_u64(type_idx.to_u64())
             b.push_str(")")
-            if table_idx != 0 {
-                b.push_byte(32u8)
-                b.push_u64(table_idx.to_u64())
-            }
+            if table_idx != 0 { b.push_byte(32u8); b.push_u64(table_idx.to_u64()) }
         }
-        Instr.Drop => b.push_str("drop")
-        Instr.Select => b.push_str("select")
         Instr.SelectTyped { idx } => {
             b.push_str("select")
             if idx.to_u64() < select_types.len() {
@@ -136,209 +343,23 @@ priv fn push_instr_wat(
                 }
             }
         }
-        Instr.LocalGet { idx } => { b.push_str("local.get "); b.push_u64(idx.to_u64()) }
-        Instr.LocalSet { idx } => { b.push_str("local.set "); b.push_u64(idx.to_u64()) }
-        Instr.LocalTee { idx } => { b.push_str("local.tee "); b.push_u64(idx.to_u64()) }
-        Instr.GlobalGet { idx } => { b.push_str("global.get "); b.push_u64(idx.to_u64()) }
-        Instr.GlobalSet { idx } => { b.push_str("global.set "); b.push_u64(idx.to_u64()) }
-        Instr.TableGet { table_idx } => { b.push_str("table.get "); b.push_u64(table_idx.to_u64()) }
-        Instr.TableSet { table_idx } => { b.push_str("table.set "); b.push_u64(table_idx.to_u64()) }
-        Instr.I32Load { align, offset } => { b.push_str("i32.load"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load { align, offset } => { b.push_str("i64.load"); push_memarg_wat(mut b, align, offset) }
-        Instr.F32Load { align, offset } => { b.push_str("f32.load"); push_memarg_wat(mut b, align, offset) }
-        Instr.F64Load { align, offset } => { b.push_str("f64.load"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Load8S { align, offset } => { b.push_str("i32.load8_s"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Load8U { align, offset } => { b.push_str("i32.load8_u"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Load16S { align, offset } => { b.push_str("i32.load16_s"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Load16U { align, offset } => { b.push_str("i32.load16_u"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load8S { align, offset } => { b.push_str("i64.load8_s"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load8U { align, offset } => { b.push_str("i64.load8_u"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load16S { align, offset } => { b.push_str("i64.load16_s"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load16U { align, offset } => { b.push_str("i64.load16_u"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load32S { align, offset } => { b.push_str("i64.load32_s"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Load32U { align, offset } => { b.push_str("i64.load32_u"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Store { align, offset } => { b.push_str("i32.store"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Store { align, offset } => { b.push_str("i64.store"); push_memarg_wat(mut b, align, offset) }
-        Instr.F32Store { align, offset } => { b.push_str("f32.store"); push_memarg_wat(mut b, align, offset) }
-        Instr.F64Store { align, offset } => { b.push_str("f64.store"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Store8 { align, offset } => { b.push_str("i32.store8"); push_memarg_wat(mut b, align, offset) }
-        Instr.I32Store16 { align, offset } => { b.push_str("i32.store16"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Store8 { align, offset } => { b.push_str("i64.store8"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Store16 { align, offset } => { b.push_str("i64.store16"); push_memarg_wat(mut b, align, offset) }
-        Instr.I64Store32 { align, offset } => { b.push_str("i64.store32"); push_memarg_wat(mut b, align, offset) }
-        Instr.MemorySize { .. } => b.push_str("memory.size")
-        Instr.MemoryGrow { .. } => b.push_str("memory.grow")
         Instr.I32Const { v } => { b.push_str("i32.const "); push_i64_dec(mut b, v.to_i64()) }
         Instr.I64Const { v } => { b.push_str("i64.const "); push_i64_dec(mut b, v) }
         Instr.F32Const { bits } => { b.push_str("f32.const (;bits="); push_hex_u32(mut b, bits); b.push_str(";)") }
         Instr.F64Const { bits } => { b.push_str("f64.const (;bits="); push_hex_u64(mut b, bits); b.push_str(";)") }
-        Instr.I32Eqz => b.push_str("i32.eqz")
-        Instr.I32Eq => b.push_str("i32.eq")
-        Instr.I32Ne => b.push_str("i32.ne")
-        Instr.I32LtS => b.push_str("i32.lt_s")
-        Instr.I32LtU => b.push_str("i32.lt_u")
-        Instr.I32GtS => b.push_str("i32.gt_s")
-        Instr.I32GtU => b.push_str("i32.gt_u")
-        Instr.I32LeS => b.push_str("i32.le_s")
-        Instr.I32LeU => b.push_str("i32.le_u")
-        Instr.I32GeS => b.push_str("i32.ge_s")
-        Instr.I32GeU => b.push_str("i32.ge_u")
-        Instr.I64Eqz => b.push_str("i64.eqz")
-        Instr.I64Eq => b.push_str("i64.eq")
-        Instr.I64Ne => b.push_str("i64.ne")
-        Instr.I64LtS => b.push_str("i64.lt_s")
-        Instr.I64LtU => b.push_str("i64.lt_u")
-        Instr.I64GtS => b.push_str("i64.gt_s")
-        Instr.I64GtU => b.push_str("i64.gt_u")
-        Instr.I64LeS => b.push_str("i64.le_s")
-        Instr.I64LeU => b.push_str("i64.le_u")
-        Instr.I64GeS => b.push_str("i64.ge_s")
-        Instr.I64GeU => b.push_str("i64.ge_u")
-        Instr.F32Eq => b.push_str("f32.eq")
-        Instr.F32Ne => b.push_str("f32.ne")
-        Instr.F32Lt => b.push_str("f32.lt")
-        Instr.F32Gt => b.push_str("f32.gt")
-        Instr.F32Le => b.push_str("f32.le")
-        Instr.F32Ge => b.push_str("f32.ge")
-        Instr.F64Eq => b.push_str("f64.eq")
-        Instr.F64Ne => b.push_str("f64.ne")
-        Instr.F64Lt => b.push_str("f64.lt")
-        Instr.F64Gt => b.push_str("f64.gt")
-        Instr.F64Le => b.push_str("f64.le")
-        Instr.F64Ge => b.push_str("f64.ge")
-        Instr.I32Clz => b.push_str("i32.clz")
-        Instr.I32Ctz => b.push_str("i32.ctz")
-        Instr.I32Popcnt => b.push_str("i32.popcnt")
-        Instr.I32Add => b.push_str("i32.add")
-        Instr.I32Sub => b.push_str("i32.sub")
-        Instr.I32Mul => b.push_str("i32.mul")
-        Instr.I32DivS => b.push_str("i32.div_s")
-        Instr.I32DivU => b.push_str("i32.div_u")
-        Instr.I32RemS => b.push_str("i32.rem_s")
-        Instr.I32RemU => b.push_str("i32.rem_u")
-        Instr.I32And => b.push_str("i32.and")
-        Instr.I32Or => b.push_str("i32.or")
-        Instr.I32Xor => b.push_str("i32.xor")
-        Instr.I32Shl => b.push_str("i32.shl")
-        Instr.I32ShrS => b.push_str("i32.shr_s")
-        Instr.I32ShrU => b.push_str("i32.shr_u")
-        Instr.I32Rotl => b.push_str("i32.rotl")
-        Instr.I32Rotr => b.push_str("i32.rotr")
-        Instr.I64Clz => b.push_str("i64.clz")
-        Instr.I64Ctz => b.push_str("i64.ctz")
-        Instr.I64Popcnt => b.push_str("i64.popcnt")
-        Instr.I64Add => b.push_str("i64.add")
-        Instr.I64Sub => b.push_str("i64.sub")
-        Instr.I64Mul => b.push_str("i64.mul")
-        Instr.I64DivS => b.push_str("i64.div_s")
-        Instr.I64DivU => b.push_str("i64.div_u")
-        Instr.I64RemS => b.push_str("i64.rem_s")
-        Instr.I64RemU => b.push_str("i64.rem_u")
-        Instr.I64And => b.push_str("i64.and")
-        Instr.I64Or => b.push_str("i64.or")
-        Instr.I64Xor => b.push_str("i64.xor")
-        Instr.I64Shl => b.push_str("i64.shl")
-        Instr.I64ShrS => b.push_str("i64.shr_s")
-        Instr.I64ShrU => b.push_str("i64.shr_u")
-        Instr.I64Rotl => b.push_str("i64.rotl")
-        Instr.I64Rotr => b.push_str("i64.rotr")
-        Instr.F32Abs => b.push_str("f32.abs")
-        Instr.F32Neg => b.push_str("f32.neg")
-        Instr.F32Ceil => b.push_str("f32.ceil")
-        Instr.F32Floor => b.push_str("f32.floor")
-        Instr.F32Trunc => b.push_str("f32.trunc")
-        Instr.F32Nearest => b.push_str("f32.nearest")
-        Instr.F32Sqrt => b.push_str("f32.sqrt")
-        Instr.F32Add => b.push_str("f32.add")
-        Instr.F32Sub => b.push_str("f32.sub")
-        Instr.F32Mul => b.push_str("f32.mul")
-        Instr.F32Div => b.push_str("f32.div")
-        Instr.F32Min => b.push_str("f32.min")
-        Instr.F32Max => b.push_str("f32.max")
-        Instr.F32Copysign => b.push_str("f32.copysign")
-        Instr.F64Abs => b.push_str("f64.abs")
-        Instr.F64Neg => b.push_str("f64.neg")
-        Instr.F64Ceil => b.push_str("f64.ceil")
-        Instr.F64Floor => b.push_str("f64.floor")
-        Instr.F64Trunc => b.push_str("f64.trunc")
-        Instr.F64Nearest => b.push_str("f64.nearest")
-        Instr.F64Sqrt => b.push_str("f64.sqrt")
-        Instr.F64Add => b.push_str("f64.add")
-        Instr.F64Sub => b.push_str("f64.sub")
-        Instr.F64Mul => b.push_str("f64.mul")
-        Instr.F64Div => b.push_str("f64.div")
-        Instr.F64Min => b.push_str("f64.min")
-        Instr.F64Max => b.push_str("f64.max")
-        Instr.F64Copysign => b.push_str("f64.copysign")
-        Instr.I32WrapI64 => b.push_str("i32.wrap_i64")
-        Instr.I32TruncF32S => b.push_str("i32.trunc_f32_s")
-        Instr.I32TruncF32U => b.push_str("i32.trunc_f32_u")
-        Instr.I32TruncF64S => b.push_str("i32.trunc_f64_s")
-        Instr.I32TruncF64U => b.push_str("i32.trunc_f64_u")
-        Instr.I64ExtendI32S => b.push_str("i64.extend_i32_s")
-        Instr.I64ExtendI32U => b.push_str("i64.extend_i32_u")
-        Instr.I64TruncF32S => b.push_str("i64.trunc_f32_s")
-        Instr.I64TruncF32U => b.push_str("i64.trunc_f32_u")
-        Instr.I64TruncF64S => b.push_str("i64.trunc_f64_s")
-        Instr.I64TruncF64U => b.push_str("i64.trunc_f64_u")
-        Instr.F32ConvertI32S => b.push_str("f32.convert_i32_s")
-        Instr.F32ConvertI32U => b.push_str("f32.convert_i32_u")
-        Instr.F32ConvertI64S => b.push_str("f32.convert_i64_s")
-        Instr.F32ConvertI64U => b.push_str("f32.convert_i64_u")
-        Instr.F32DemoteF64 => b.push_str("f32.demote_f64")
-        Instr.F64ConvertI32S => b.push_str("f64.convert_i32_s")
-        Instr.F64ConvertI32U => b.push_str("f64.convert_i32_u")
-        Instr.F64ConvertI64S => b.push_str("f64.convert_i64_s")
-        Instr.F64ConvertI64U => b.push_str("f64.convert_i64_u")
-        Instr.F64PromoteF32 => b.push_str("f64.promote_f32")
-        Instr.I32ReinterpretF32 => b.push_str("i32.reinterpret_f32")
-        Instr.I64ReinterpretF64 => b.push_str("i64.reinterpret_f64")
-        Instr.F32ReinterpretI32 => b.push_str("f32.reinterpret_i32")
-        Instr.F64ReinterpretI64 => b.push_str("f64.reinterpret_i64")
-        Instr.I32Extend8S => b.push_str("i32.extend8_s")
-        Instr.I32Extend16S => b.push_str("i32.extend16_s")
-        Instr.I64Extend8S => b.push_str("i64.extend8_s")
-        Instr.I64Extend16S => b.push_str("i64.extend16_s")
-        Instr.I64Extend32S => b.push_str("i64.extend32_s")
         Instr.RefNull { rt } => { b.push_str("ref.null "); b.push_str(val_type_name(rt)) }
-        Instr.RefIsNull => b.push_str("ref.is_null")
-        Instr.RefFunc { func_idx } => { b.push_str("ref.func "); b.push_u64(func_idx.to_u64()) }
-        Instr.I32TruncSatF32S => b.push_str("i32.trunc_sat_f32_s")
-        Instr.I32TruncSatF32U => b.push_str("i32.trunc_sat_f32_u")
-        Instr.I32TruncSatF64S => b.push_str("i32.trunc_sat_f64_s")
-        Instr.I32TruncSatF64U => b.push_str("i32.trunc_sat_f64_u")
-        Instr.I64TruncSatF32S => b.push_str("i64.trunc_sat_f32_s")
-        Instr.I64TruncSatF32U => b.push_str("i64.trunc_sat_f32_u")
-        Instr.I64TruncSatF64S => b.push_str("i64.trunc_sat_f64_s")
-        Instr.I64TruncSatF64U => b.push_str("i64.trunc_sat_f64_u")
-        Instr.MemoryInit { data_idx, .. } => { b.push_str("memory.init "); b.push_u64(data_idx.to_u64()) }
-        Instr.DataDrop { data_idx } => { b.push_str("data.drop "); b.push_u64(data_idx.to_u64()) }
-        Instr.MemoryCopy { .. } => b.push_str("memory.copy")
-        Instr.MemoryFill { .. } => b.push_str("memory.fill")
         Instr.TableInit { elem_idx, table_idx } => {
-            b.push_str("table.init ")
-            b.push_u64(table_idx.to_u64())
-            b.push_byte(32u8)
-            b.push_u64(elem_idx.to_u64())
+            b.push_str("table.init "); b.push_u64(table_idx.to_u64()); b.push_byte(32u8); b.push_u64(elem_idx.to_u64())
         }
-        Instr.ElemDrop { elem_idx } => { b.push_str("elem.drop "); b.push_u64(elem_idx.to_u64()) }
         Instr.TableCopy { dst_table, src_table } => {
-            b.push_str("table.copy ")
-            b.push_u64(dst_table.to_u64())
-            b.push_byte(32u8)
-            b.push_u64(src_table.to_u64())
+            b.push_str("table.copy "); b.push_u64(dst_table.to_u64()); b.push_byte(32u8); b.push_u64(src_table.to_u64())
         }
-        Instr.TableGrow { table_idx } => { b.push_str("table.grow "); b.push_u64(table_idx.to_u64()) }
-        Instr.TableSize { table_idx } => { b.push_str("table.size "); b.push_u64(table_idx.to_u64()) }
-        Instr.TableFill { table_idx } => { b.push_str("table.fill "); b.push_u64(table_idx.to_u64()) }
         Instr.SimdOp { sub } => { b.push_str("simd.0xfd_"); b.push_u64(sub.to_u64()) }
         Instr.SimdConst { sub, idx } => {
             if sub == 12 { b.push_str("v128.const ") } else { b.push_str("i8x16.shuffle ") }
             if idx.to_u64() < v128_consts.len() {
                 let bits = v128_consts[idx.to_u64()]
-                push_hex_u64(mut b, bits.lo)
-                b.push_byte(32u8)
-                push_hex_u64(mut b, bits.hi)
+                push_hex_u64(mut b, bits.lo); b.push_byte(32u8); push_hex_u64(mut b, bits.hi)
             }
         }
         Instr.SimdLane { sub, lane } => {
@@ -365,6 +386,7 @@ priv fn push_instr_wat(
                 b.push_u64(ma.lane.to_u64())
             }
         }
+        _ => ()
     }
 }
 

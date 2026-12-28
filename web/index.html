@@ -24,7 +24,7 @@
   <meta name="twitter:title" content="bloodywasm-optimizer — Pure-Blood Drop-a-Wasm Studio" />
   <meta
     name="twitter:description"
-    content="Drop any .wasm binary and optimize it in milliseconds right inside your browser — 0 Wasm host imports, 9.8× faster and -149.3 KB smaller than Binaryen wasm-opt -Oz --converge."
+    content="Drop any .wasm binary and optimize it in milliseconds right inside your browser — 0 Wasm host imports, 10.0× faster, -149.3 KB smaller, and up to 2.16× faster V8 runtime."
   />
   <meta name="twitter:image" content="https://ilyasakin.dev/bloodywasm-optimizer/assets/banner.png" />
 
@@ -211,6 +211,17 @@
               <span class="chip-copy">
                 <strong class="mono">--enable-tail-call</strong>
                 <small>Wasm 2.0 return_call</small>
+              </span>
+            </label>
+            <label
+              class="toggle-chip toggle-chip-optin"
+              title="Opt-in aggressive speed mode: assumes traps never execute at runtime and strips trap-only guard branches"
+            >
+              <input id="flag-traps-never-happen" type="checkbox" />
+              <span class="chip-box"></span>
+              <span class="chip-copy">
+                <strong class="mono">--traps-never-happen</strong>
+                <small>Opt-in aggressive speed</small>
               </span>
             </label>
           </div>
