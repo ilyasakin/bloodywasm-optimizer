@@ -1,0 +1,457 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Weapon V5-2: Post-Link Heap Escape Analysis & Scalar Replacement (SRA)
+// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+//
+// Detects non-escaping short-lived heap allocations:
+//   p = call $alloc(const K [, const A])    (1 <= K <= 128)
+//   ... only non-overlapping constant-offset scalar loads/stores on p ...
+//   call $free(p [, const K])
+// inside a straight-line basic region (with zero uses of p before alloc or
+// after free, and every slot written or zero-filled before read), promotes
+// every field directly into Wasm local registers, and deletes BOTH heap calls!
+// ============================================================================
+
+@derive(Copy)
+priv struct SraSlot {
+    off: u32
+    width: u32
+    vt: ValType
+    local_idx: u32
+    def_written: bool
+}
+
+priv fn sra_load_spec(op: Instr) -> Option<(ValType, u32, u32)> {
+    match op {
+        Instr.I32Load { offset, .. } => .Some((ValType.I32, offset, 4))
+        Instr.I64Load { offset, .. } => .Some((ValType.I64, offset, 8))
+        Instr.F32Load { offset, .. } => .Some((ValType.F32, offset, 4))
+        Instr.F64Load { offset, .. } => .Some((ValType.F64, offset, 8))
+        _ => .None
+    }
+}
+
+priv fn sra_store_spec(op: Instr) -> Option<(ValType, u32, u32)> {
+    match op {
+        Instr.I32Store { offset, .. } => .Some((ValType.I32, offset, 4))
+        Instr.I64Store { offset, .. } => .Some((ValType.I64, offset, 8))
+        Instr.F32Store { offset, .. } => .Some((ValType.F32, offset, 4))
+        Instr.F64Store { offset, .. } => .Some((ValType.F64, offset, 8))
+        _ => .None
+    }
+}
+
+priv fn sra_zero_op(vt: ValType) -> Instr {
+    match vt {
+        ValType.I32 => Instr.I32Const { v: 0 }
+        ValType.I64 => Instr.I64Const { v: 0 }
+        ValType.F32 => Instr.F32Const { bits: 0 }
+        ValType.F64 => Instr.F64Const { bits: 0 }
+        _ => Instr.I32Const { v: 0 }
+    }
+}
+
+priv fn sra_is_alloc_export_name(name: str) -> bool {
+    name == "blood_alloc" || name == "__blood_alloc" || name == "malloc" || name == "alloc"
+}
+
+priv fn sra_is_free_export_name(name: str) -> bool {
+    name == "blood_free" || name == "__blood_free" || name == "free" || name == "dealloc"
+}
+
+// Identify genuine internal allocator (kind 1 = 1-arg, 2 = 2-arg) and deallocator (kind 1 = 1-arg, 2 = 2-arg).
+priv fn identify_alloc_free(m: Module) -> (Vec<u8>, Vec<u8>) {
+    let n = m.funcs.len()
+    let num_imp = m.num_imported_funcs()
+    let alloc_k: Vec<u8> = Vec.with_capacity<u8>(n)
+    let free_k: Vec<u8> = Vec.with_capacity<u8>(n)
+    let has_grow: Vec<bool> = Vec.with_capacity<bool>(n)
+    let has_loop: Vec<bool> = Vec.with_capacity<bool>(n)
+    let has_write: Vec<bool> = Vec.with_capacity<bool>(n)
+    let writes_exp_g: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n {
+        alloc_k.push(0)
+        free_k.push(0)
+        has_grow.push(false)
+        has_loop.push(false)
+        has_write.push(false)
+        writes_exp_g.push(false)
+    }
+
+    for di in 0..n {
+        let code = m.funcs[di].code
+        for pc in 0..code.len() {
+            let op = code[pc]
+            if op is Instr.MemoryGrow { .. } { has_grow[di] = true }
+            if op is Instr.Loop { .. } { has_loop[di] = true }
+            if instr_writes_memory(op) { has_write[di] = true }
+            if op is Instr.GlobalSet { idx } {
+                if m.is_global_exported(idx) { writes_exp_g[di] = true }
+            }
+        }
+    }
+
+    // Export-name hints (always verified against exact Wasm signature!)
+    let exp_alloc: Vec<bool> = Vec.with_capacity<bool>(n)
+    let exp_free: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { exp_alloc.push(false); exp_free.push(false) }
+    for ei in 0..m.exports.len() {
+        let ex = m.exports[ei]
+        if ex.kind == ExportKind.Func && ex.index >= num_imp {
+            let di = (ex.index - num_imp).to_u64()
+            if di < n {
+                if sra_is_alloc_export_name(ex.name) { exp_alloc[di] = true }
+                if sra_is_free_export_name(ex.name) { exp_free[di] = true }
+            }
+        }
+    }
+
+    for di in 0..n {
+        let f = m.funcs[di]
+        let ft_idx = f.type_idx.to_u64()
+        if ft_idx >= m.types.len() { continue }
+        let ft = m.types[ft_idx]
+        let np = ft.params.len()
+        let nr = ft.results.len()
+
+        // Allocator: (i32)->i32 or (i32, i32)->i32; exported alloc name OR >= 40 ops calling/containing memory.grow
+        if nr == 1 && ft.results[0] == ValType.I32 && (np == 1 || np == 2) {
+            let all_i32 = ft.params[0] == ValType.I32 && (np == 1 || ft.params[1] == ValType.I32)
+            if all_i32 {
+                let calls_grow = has_grow[di] || for pc in 0..f.code.len() {
+                    if f.code[pc] is Instr.Call { func_idx } {
+                        if func_idx >= num_imp {
+                            let tdi = (func_idx - num_imp).to_u64()
+                            if tdi < n && has_grow[tdi] { break true }
+                        }
+                    }
+                } else {
+                    false
+                }
+                if exp_alloc[di] || (calls_grow && has_loop[di] && !writes_exp_g[di] && f.code.len() >= 180) {
+                    alloc_k[di] = np.to_u8()
+                }
+            }
+        }
+
+        // Deallocator: (i32)->void or (i32, i32)->void; exported free name OR >= 15 ops writing memory w/o memory.grow/exp global
+        if nr == 0 && (np == 1 || np == 2) && !has_grow[di] {
+            let all_i32 = ft.params[0] == ValType.I32 && (np == 1 || ft.params[1] == ValType.I32)
+            if all_i32 && (exp_free[di] || (has_write[di] && !writes_exp_g[di] && f.code.len() >= 15)) {
+                free_k[di] = np.to_u8()
+            }
+        }
+    }
+
+    (move alloc_k, move free_k)
+}
+
+priv fn sra_find_or_add_slot(mut slots: Vec<SraSlot>, off: u32, width: u32, vt: ValType, is_write: bool, zero_filled: bool) -> Option<u64> {
+    let a0 = off.to_u64()
+    let a1 = a0 + width.to_u64()
+    for i in 0..slots.len() {
+        let s = slots[i]
+        if s.off == off && s.width == width && s.vt == vt {
+            if is_write { slots[i].def_written = true }
+            else if !s.def_written && !zero_filled { return .None }
+            return .Some(i)
+        }
+        let b0 = s.off.to_u64()
+        let b1 = b0 + s.width.to_u64()
+        if a0 < b1 && b0 < a1 {
+            return .None // Overlapping mixed-width access -> bail out soundly!
+        }
+    }
+    if slots.len() >= 8 { return .None }
+    if !is_write && !zero_filled { return .None }
+    let idx = slots.len()
+    slots.push(SraSlot { off, width, vt, local_idx: NO_INDEX, def_written: is_write })
+    .Some(idx)
+}
+
+priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>, free_k: Vec<u8>) -> bool {
+    let n_funcs = m.funcs.len()
+    let f_code = m.funcs[fi].code
+    let clen = f_code.len()
+    if clen < 8 { return false }
+    let n_params = m.func_param_count(fi)
+    let total_locs = n_params.to_u64() + m.funcs[fi].locals.len()
+    if total_locs + 8 > 112 { return false }
+
+    // Count total LocalSet/LocalTee per local in this function so we only pick single-def locals
+    let set_cnt: Vec<u32> = Vec.with_capacity<u32>(total_locs)
+    for _ in 0..total_locs { set_cnt.push(0) }
+    for pc in 0..clen {
+        match f_code[pc] {
+            Instr.LocalSet { idx } => { if idx.to_u64() < total_locs { set_cnt[idx.to_u64()] = set_cnt[idx.to_u64()] + 1 } }
+            Instr.LocalTee { idx } => { if idx.to_u64() < total_locs { set_cnt[idx.to_u64()] = set_cnt[idx.to_u64()] + 1 } }
+            _ => ()
+        }
+    }
+
+    // Scan for non-escaping straight-line `p = alloc(K[,A]) ... free(p[,K])`
+    let pc: u64 = 0
+    while pc + 4 < clen {
+        if f_code[pc] is Instr.Call { func_idx } {
+            if func_idx < num_imp { pc += 1; continue }
+            let adi = (func_idx - num_imp).to_u64()
+            if adi >= n_funcs || alloc_k[adi] == 0 { pc += 1; continue }
+            let ak = alloc_k[adi].to_u64()
+            if pc < ak || pc + 1 >= clen { pc += 1; continue }
+
+            // Match constant size K (1..128) and optional constant alignment A
+            let alloc_start = pc - ak
+            let alloc_size: u64 = 0
+            if f_code[alloc_start] is Instr.I32Const { v } {
+                if v < 1 || v > 128 { pc += 1; continue }
+                alloc_size = v.to_u64()
+            } else {
+                pc += 1; continue
+            }
+            if ak == 2 && !(f_code[alloc_start + 1] is Instr.I32Const { .. }) {
+                pc += 1; continue
+            }
+
+            // Must immediately store result into a single-def non-param local `p`
+            let p_loc: u32 = NO_INDEX
+            if f_code[pc + 1] is Instr.LocalSet { idx } {
+                if idx >= n_params && idx.to_u64() < total_locs && set_cnt[idx.to_u64()] == 1 {
+                    p_loc = idx
+                }
+            }
+            if p_loc == NO_INDEX { pc += 1; continue }
+
+            // Verify zero uses of `p_loc` BEFORE `alloc_start`
+            let used_before = for k in 0..alloc_start {
+                if f_code[k] == (Instr.LocalGet { idx: p_loc }) { break true }
+            } else {
+                false
+            }
+            if used_before { pc += 1; continue }
+
+            // Walk forward in straight-line basic region from `pc + 2` until matching `free(p_loc[, K])`
+            let slots: Vec<SraSlot> = []
+            let load_pcs: Vec<u64> = []
+            let load_slots: Vec<u64> = []
+            let store_get_pcs: Vec<u64> = []
+            let store_op_pcs: Vec<u64> = []
+            let store_slots: Vec<u64> = []
+            let fill_start: u64 = NO_SPAN
+            let fill_end: u64 = 0
+            let zero_filled = false
+            let free_start: u64 = NO_SPAN
+            let free_end: u64 = 0
+
+            let q = pc + 2
+            let region_ok = true
+            while q < clen {
+                let op = f_code[q]
+                // Stop if control flow crosses basic region
+                match op {
+                    Instr.Block { .. } => { region_ok = false; break }
+                    Instr.Loop { .. } => { region_ok = false; break }
+                    Instr.If { .. } => { region_ok = false; break }
+                    Instr.Else => { region_ok = false; break }
+                    Instr.End => { region_ok = false; break }
+                    Instr.Br { .. } => { region_ok = false; break }
+                    Instr.BrIf { .. } => { region_ok = false; break }
+                    Instr.BrTable { .. } => { region_ok = false; break }
+                    Instr.Return => { region_ok = false; break }
+                    Instr.ReturnCall { .. } => { region_ok = false; break }
+                    Instr.ReturnCallIndirect { .. } => { region_ok = false; break }
+                    Instr.Unreachable => { region_ok = false; break }
+                    _ => ()
+                }
+
+                if op == (Instr.LocalGet { idx: p_loc }) {
+                    // Check 1: `LocalGet p; Call $free` (1-arg free)
+                    if q + 1 < clen {
+                        if f_code[q + 1] is Instr.Call { func_idx: fidx } {
+                            if fidx >= num_imp {
+                                let fdi = (fidx - num_imp).to_u64()
+                                if fdi < n_funcs && free_k[fdi] == 1 {
+                                    free_start = q
+                                    free_end = q + 2
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    // Check 2: `LocalGet p; I32Const K; Call $free` (2-arg free)
+                    if q + 2 < clen && f_code[q + 1] == (Instr.I32Const { v: alloc_size.to_i32() }) {
+                        if f_code[q + 2] is Instr.Call { func_idx: fidx } {
+                            if fidx >= num_imp {
+                                let fdi = (fidx - num_imp).to_u64()
+                                if fdi < n_funcs && free_k[fdi] == 2 {
+                                    free_start = q
+                                    free_end = q + 3
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    // Check 3: `LocalGet p; I32Const 0; I32Const K; MemoryFill`
+                    if q + 3 < clen && !zero_filled && slots.is_empty()
+                        && f_code[q + 1] == (Instr.I32Const { v: 0 })
+                        && f_code[q + 2] == (Instr.I32Const { v: alloc_size.to_i32() })
+                        && (f_code[q + 3] is Instr.MemoryFill { .. })
+                    {
+                        fill_start = q
+                        fill_end = q + 4
+                        zero_filled = true
+                        q += 4
+                        continue
+                    }
+                    // Check 4: `LocalGet p; Load(off)`
+                    if q + 1 < clen {
+                        if sra_load_spec(f_code[q + 1]) is .Some((vt, off, w)) {
+                            if off.to_u64() + w.to_u64() <= alloc_size {
+                                if sra_find_or_add_slot(mut slots, off, w, vt, false, zero_filled) is .Some(si) {
+                                    load_pcs.push(q)
+                                    load_slots.push(si)
+                                    q += 2
+                                    continue
+                                }
+                            }
+                            region_ok = false
+                            break
+                        }
+                    }
+                    // Check 5: `LocalGet p; <pure/val expr not using p>; Store(off)`
+                    let sq = q + 1
+                    let stk_h: u32 = 1
+                    let matched_st = false
+                    while sq < clen {
+                        let sop = f_code[sq]
+                        if sop == (Instr.LocalGet { idx: p_loc }) { break }
+                        if sra_store_spec(sop) is .Some((vt, off, w)) {
+                            if stk_h == 2 && off.to_u64() + w.to_u64() <= alloc_size {
+                                if sra_find_or_add_slot(mut slots, off, w, vt, true, zero_filled) is .Some(si) {
+                                    store_get_pcs.push(q)
+                                    store_op_pcs.push(sq)
+                                    store_slots.push(si)
+                                    q = sq + 1
+                                    matched_st = true
+                                }
+                            }
+                            break
+                        }
+                        if !instr_is_pure(sop) && !(sra_load_spec(sop) is .Some(_)) { break }
+                        if instr_stack_delta(sop, m) is .Some((pops, pushes)) {
+                            if pops > stk_h - 1 { break }
+                            stk_h = stk_h - pops + pushes
+                        } else {
+                            break
+                        }
+                        sq += 1
+                    }
+                    if matched_st { continue }
+                    region_ok = false
+                    break
+                }
+                q += 1
+            }
+
+            if !region_ok || free_start == NO_SPAN { pc += 1; continue }
+
+            // Verify zero uses of `p_loc` AFTER `free_end` anywhere in the function
+            let used_after = for k in free_end..clen {
+                if f_code[k] == (Instr.LocalGet { idx: p_loc }) { break true }
+            } else {
+                false
+            }
+            if used_after { pc += 1; continue }
+
+            // Commit SRA! Allocate 1 fresh local per slot & rewrite function cleanly
+            let new_locals = m.funcs[fi].locals.clone()
+            for si in 0..slots.len() {
+                let lidx = n_params + new_locals.len().to_u32()
+                new_locals.push(slots[si].vt)
+                slots[si].local_idx = lidx
+            }
+
+            let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + slots.len() * 2)
+            let li: u64 = 0
+            let sgi: u64 = 0
+            let soi: u64 = 0
+            let k: u64 = 0
+            while k < clen {
+                if k == alloc_start {
+                    // Delete `const K [; const A]; call $alloc; local.set p` and zero-init if needed
+                    if zero_filled {
+                        for si in 0..slots.len() {
+                            new_code.push(sra_zero_op(slots[si].vt))
+                            new_code.push(Instr.LocalSet { idx: slots[si].local_idx })
+                        }
+                    }
+                    k = pc + 2
+                    continue
+                }
+                if fill_start != NO_SPAN && k == fill_start {
+                    k = fill_end
+                    continue
+                }
+                if k == free_start {
+                    k = free_end
+                    continue
+                }
+                if li < load_pcs.len() && k == load_pcs[li] {
+                    new_code.push(Instr.LocalGet { idx: slots[load_slots[li]].local_idx })
+                    li += 1
+                    k += 2
+                    continue
+                }
+                if sgi < store_get_pcs.len() && k == store_get_pcs[sgi] {
+                    sgi += 1
+                    k += 1
+                    continue
+                }
+                if soi < store_op_pcs.len() && k == store_op_pcs[soi] {
+                    new_code.push(Instr.LocalSet { idx: slots[store_slots[soi]].local_idx })
+                    soi += 1
+                    k += 1
+                    continue
+                }
+                new_code.push(f_code[k])
+                k += 1
+            }
+
+            m.funcs[fi].locals = move new_locals
+            m.funcs[fi].code = move new_code
+            return true
+        }
+        pc += 1
+    }
+    false
+}
+
+pub fn pass_escape_sra(mut m: Module, level: OptLevel) -> bool {
+    if level != OptLevel.O2 && level != OptLevel.O3 {
+        return false
+    }
+    let n_funcs = m.funcs.len()
+    if n_funcs <= 1 { return false }
+    let num_imp = m.num_imported_funcs()
+    let (alloc_k, free_k) = identify_alloc_free(m)
+
+    let has_any_pair = for di in 0..n_funcs {
+        if alloc_k[di] != 0 { break true }
+    } else {
+        false
+    }
+    if !has_any_pair { return false }
+
+    let changed = false
+    for fi in 0..n_funcs {
+        // Iterate up to 4 allocations per function
+        for _ in 0..4 {
+            if sra_optimize_func(mut m, fi, num_imp, alloc_k, free_k) {
+                changed = true
+            } else {
+                break
+            }
+        }
+    }
+    changed
+}

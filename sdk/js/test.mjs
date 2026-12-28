@@ -15,9 +15,11 @@
  *  - Strict SHA-256 determinism across repeated runs and independent optimizer instances
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
@@ -32,6 +34,8 @@ import {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..', '..');
 const distWasmPath = resolve(repoRoot, 'dist', 'bloodywasm-optimizer.wasm');
+const distCliPath = resolve(repoRoot, 'dist', 'bloodywasm-optimizer');
+const binCliPath = resolve(__dirname, 'bin.mjs');
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -499,6 +503,81 @@ async function main() {
     const tnhInst = await WebAssembly.instantiate(tnhRes.bytes, {});
     assert.equal(tnhInst.instance.exports.guarded(0), 7);
     assert.equal(tnhInst.instance.exports.guarded(1), 8, 'TNH -O3 should have eliminated the trap guard');
+  });
+
+  await test('zero-install npx CLI (sdk/js/bin.mjs) matches native CLI SHA-256 and supports all flags', async () => {
+    const ver = execFileSync(process.execPath, [binCliPath, '--version'], { encoding: 'utf8' }).trim();
+    assert.equal(ver, 'bloodywasm-optimizer 2.0.0');
+
+    const help = execFileSync(process.execPath, [binCliPath, '--help'], { encoding: 'utf8' });
+    assert.ok(help.includes('--traps-never-happen') && help.includes('--optimize-for-wire'));
+
+    const workDir = mkdtempSync(join(tmpdir(), 'bwo-bin-test-'));
+    try {
+      const inPath = join(workDir, 'sample.wasm');
+      const outJsPath = join(workDir, 'out-js.wasm');
+      const outNativePath = join(workDir, 'out-native.wasm');
+      const outTnhPath = join(workDir, 'out-tnh.wasm');
+      writeFileSync(inPath, sampleWasm);
+
+      // 1. -Oz --converge + --stats + --print-passes
+      const statsOut = execFileSync(
+        process.execPath,
+        [binCliPath, inPath, '-Oz', '--converge', '--stats', '--print-passes', '-o', outJsPath],
+        { encoding: 'utf8' }
+      );
+      assert.ok(statsOut.includes('bloodywasm-optimizer -Oz --converge:'), `Unexpected stats: ${statsOut}`);
+      assert.ok(statsOut.includes('Passes (level=-Oz, converge'), 'Expected pass table');
+      const jsOutBytes = new Uint8Array(readFileSync(outJsPath));
+      assert.ok(WebAssembly.validate(jsOutBytes), 'CLI -Oz output must validate');
+
+      // 2. Assert SHA-256 bit-identical parity with native dist/bloodywasm-optimizer (when built)
+      if (existsSync(distCliPath)) {
+        execFileSync(distCliPath, [inPath, '-Oz', '--converge', '-o', outNativePath]);
+        const nativeOutBytes = new Uint8Array(readFileSync(outNativePath));
+        assert.equal(
+          sha256(jsOutBytes),
+          sha256(nativeOutBytes),
+          'npx CLI output must be SHA-256 bit-identical to native dist/bloodywasm-optimizer'
+        );
+      }
+
+      // 3. --inspect --json
+      const inspJson = execFileSync(
+        process.execPath,
+        [binCliPath, '--inspect', '--json', inPath],
+        { encoding: 'utf8' }
+      );
+      const insp = JSON.parse(inspJson);
+      assert.equal(insp.ok, true);
+      assert.equal(insp.func_count, 3);
+
+      // 4. -O3 --traps-never-happen via file and stdin/stdout '-'
+      const expName = Array.from(new TextEncoder().encode('guarded'));
+      const gBody = [0, 0x20, 0, 0x04, 0x40, 0x00, 0x0b, 0x20, 0, 0x41, 7, 0x6a, 0x0b];
+      const guardedWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        ...makeSection(1, [1, 0x60, 1, 0x7f, 1, 0x7f]),
+        ...makeSection(3, [1, 0]),
+        ...makeSection(7, [1, expName.length, ...expName, 0x00, 0]),
+        ...makeSection(10, [1, ...encodeU32Leb(gBody.length), ...gBody]),
+      ]);
+      const gInPath = join(workDir, 'guarded.wasm');
+      writeFileSync(gInPath, guardedWasm);
+      execFileSync(process.execPath, [binCliPath, gInPath, '-O3', '--traps-never-happen', '-o', outTnhPath]);
+      const tnhBytes = new Uint8Array(readFileSync(outTnhPath));
+      assert.ok(WebAssembly.validate(tnhBytes));
+      const tnhInst = await WebAssembly.instantiate(tnhBytes, {});
+      assert.equal(tnhInst.instance.exports.guarded(1), 8);
+
+      // 5. stdin '-' -> stdout '-'
+      const piped = execFileSync(process.execPath, [binCliPath, '-', '-Oz', '--converge', '-o', '-'], {
+        input: sampleWasm,
+      });
+      assert.equal(sha256(piped), sha256(jsOutBytes), 'stdin/stdout pipe must match file output');
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
   });
 
   await test('supports reset() and dispose() lifecycle', async () => {

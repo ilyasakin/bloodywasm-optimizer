@@ -1168,142 +1168,66 @@ pub fn instr_stack_delta(op: Instr, m: Module) -> Option<(u32, u32)> {
 // Index Remapping Helpers (Deterministic, Linear, In-Place)
 // ============================================================================
 
+priv fn map_idx(old: u32, idx_map: Vec<u32>) -> u32 {
+    let i = old.to_u64()
+    if i < idx_map.len() {
+        let nv = idx_map[i]
+        if nv != NO_INDEX { return nv }
+    }
+    old
+}
+
 priv fn remap_instrs_func(mut code: Vec<Instr>, func_map: Vec<u32>) {
-    let map_len = func_map.len()
     for i in 0..code.len() {
         match code[i] {
-            Instr.Call { func_idx } => {
-                if func_idx.to_u64() < map_len {
-                    let nf = func_map[func_idx.to_u64()]
-                    if nf != NO_INDEX {
-                        code[i] = Instr.Call { func_idx: nf }
-                    }
-                }
-            }
-            Instr.ReturnCall { func_idx } => {
-                if func_idx.to_u64() < map_len {
-                    let nf = func_map[func_idx.to_u64()]
-                    if nf != NO_INDEX {
-                        code[i] = Instr.ReturnCall { func_idx: nf }
-                    }
-                }
-            }
-            Instr.RefFunc { func_idx } => {
-                if func_idx.to_u64() < map_len {
-                    let nf = func_map[func_idx.to_u64()]
-                    if nf != NO_INDEX {
-                        code[i] = Instr.RefFunc { func_idx: nf }
-                    }
-                }
-            }
+            Instr.Call { func_idx } => code[i] = Instr.Call { func_idx: map_idx(func_idx, func_map) }
+            Instr.ReturnCall { func_idx } => code[i] = Instr.ReturnCall { func_idx: map_idx(func_idx, func_map) }
+            Instr.RefFunc { func_idx } => code[i] = Instr.RefFunc { func_idx: map_idx(func_idx, func_map) }
             _ => ()
         }
     }
 }
 
 pub fn remap_func_indices(mut m: Module, func_map: Vec<u32>) {
-    let map_len = func_map.len()
-    for f in mut m.funcs {
-        remap_instrs_func(mut f.code, func_map)
+    for f in mut m.funcs { remap_instrs_func(mut f.code, func_map) }
+    for g in mut m.globals { remap_instrs_func(mut g.init, func_map) }
+    for e in mut m.exports {
+        if e.kind == ExportKind.Func { e.index = map_idx(e.index, func_map) }
     }
-    for g in mut m.globals {
-        remap_instrs_func(mut g.init, func_map)
-    }
-    for i in 0..m.exports.len() {
-        let e = m.exports[i]
-        if e.kind == ExportKind.Func && e.index.to_u64() < map_len {
-            let nf = func_map[e.index.to_u64()]
-            if nf != NO_INDEX {
-                m.exports[i].index = nf
-            }
-        }
-    }
-    if m.start is .Some(s) {
-        if s.to_u64() < map_len {
-            let ns = func_map[s.to_u64()]
-            if ns != NO_INDEX {
-                m.start = .Some(ns)
-            }
-        }
-    }
+    if m.start is .Some(s) { m.start = .Some(map_idx(s, func_map)) }
     for el in mut m.elems {
         remap_instrs_func(mut el.offset_expr, func_map)
-        for j in 0..el.func_idxs.len() {
-            let old = el.func_idxs[j]
-            if old.to_u64() < map_len {
-                let nf = func_map[old.to_u64()]
-                if nf != NO_INDEX {
-                    el.func_idxs[j] = nf
-                }
-            }
-        }
-        for expr in mut el.init_exprs {
-            remap_instrs_func(mut expr, func_map)
-        }
+        for j in 0..el.func_idxs.len() { el.func_idxs[j] = map_idx(el.func_idxs[j], func_map) }
+        for expr in mut el.init_exprs { remap_instrs_func(mut expr, func_map) }
     }
-    for d in mut m.data {
-        remap_instrs_func(mut d.offset_expr, func_map)
-    }
+    for d in mut m.data { remap_instrs_func(mut d.offset_expr, func_map) }
 }
 
 priv fn remap_blocktype(bt: BlockType, type_map: Vec<u32>) -> BlockType {
     if bt is BlockType.TypeIdx { idx } {
-        if idx.to_u64() < type_map.len() {
-            let nt = type_map[idx.to_u64()]
-            if nt != NO_INDEX {
-                return BlockType.TypeIdx { idx: nt }
-            }
-        }
+        return BlockType.TypeIdx { idx: map_idx(idx, type_map) }
     }
     bt
 }
 
 pub fn remap_type_indices(mut m: Module, type_map: Vec<u32>) {
-    let map_len = type_map.len()
-    for i in 0..m.imports.len() {
-        if m.imports[i].desc is ImportDesc.Func { type_idx } {
-            if type_idx.to_u64() < map_len {
-                let nt = type_map[type_idx.to_u64()]
-                if nt != NO_INDEX {
-                    m.imports[i].desc = ImportDesc.Func { type_idx: nt }
-                }
-            }
+    for imp in mut m.imports {
+        if imp.desc is ImportDesc.Func { type_idx } {
+            imp.desc = ImportDesc.Func { type_idx: map_idx(type_idx, type_map) }
         }
     }
-    for i in 0..m.funcs.len() {
-        let old_t = m.funcs[i].type_idx
-        if old_t.to_u64() < map_len {
-            let nt = type_map[old_t.to_u64()]
-            if nt != NO_INDEX {
-                m.funcs[i].type_idx = nt
-            }
-        }
-        for j in 0..m.funcs[i].code.len() {
-            match m.funcs[i].code[j] {
-                Instr.Block { bt } => {
-                    m.funcs[i].code[j] = Instr.Block { bt: remap_blocktype(bt, type_map) }
-                }
-                Instr.Loop { bt } => {
-                    m.funcs[i].code[j] = Instr.Loop { bt: remap_blocktype(bt, type_map) }
-                }
-                Instr.If { bt } => {
-                    m.funcs[i].code[j] = Instr.If { bt: remap_blocktype(bt, type_map) }
-                }
+    for f in mut m.funcs {
+        f.type_idx = map_idx(f.type_idx, type_map)
+        for j in 0..f.code.len() {
+            match f.code[j] {
+                Instr.Block { bt } => f.code[j] = Instr.Block { bt: remap_blocktype(bt, type_map) }
+                Instr.Loop { bt } => f.code[j] = Instr.Loop { bt: remap_blocktype(bt, type_map) }
+                Instr.If { bt } => f.code[j] = Instr.If { bt: remap_blocktype(bt, type_map) }
                 Instr.CallIndirect { type_idx, table_idx } => {
-                    if type_idx.to_u64() < map_len {
-                        let nt = type_map[type_idx.to_u64()]
-                        if nt != NO_INDEX {
-                            m.funcs[i].code[j] = Instr.CallIndirect { type_idx: nt, table_idx }
-                        }
-                    }
+                    f.code[j] = Instr.CallIndirect { type_idx: map_idx(type_idx, type_map), table_idx }
                 }
                 Instr.ReturnCallIndirect { type_idx, table_idx } => {
-                    if type_idx.to_u64() < map_len {
-                        let nt = type_map[type_idx.to_u64()]
-                        if nt != NO_INDEX {
-                            m.funcs[i].code[j] = Instr.ReturnCallIndirect { type_idx: nt, table_idx }
-                        }
-                    }
+                    f.code[j] = Instr.ReturnCallIndirect { type_idx: map_idx(type_idx, type_map), table_idx }
                 }
                 _ => ()
             }
@@ -1312,209 +1236,94 @@ pub fn remap_type_indices(mut m: Module, type_map: Vec<u32>) {
 }
 
 priv fn remap_instrs_global(mut code: Vec<Instr>, global_map: Vec<u32>) {
-    let map_len = global_map.len()
     for i in 0..code.len() {
         match code[i] {
-            Instr.GlobalGet { idx } => {
-                if idx.to_u64() < map_len {
-                    let ng = global_map[idx.to_u64()]
-                    if ng != NO_INDEX {
-                        code[i] = Instr.GlobalGet { idx: ng }
-                    }
-                }
-            }
-            Instr.GlobalSet { idx } => {
-                if idx.to_u64() < map_len {
-                    let ng = global_map[idx.to_u64()]
-                    if ng != NO_INDEX {
-                        code[i] = Instr.GlobalSet { idx: ng }
-                    }
-                }
-            }
+            Instr.GlobalGet { idx } => code[i] = Instr.GlobalGet { idx: map_idx(idx, global_map) }
+            Instr.GlobalSet { idx } => code[i] = Instr.GlobalSet { idx: map_idx(idx, global_map) }
             _ => ()
         }
     }
 }
 
 pub fn remap_global_indices(mut m: Module, global_map: Vec<u32>) {
-    let map_len = global_map.len()
-    for f in mut m.funcs {
-        remap_instrs_global(mut f.code, global_map)
-    }
-    for g in mut m.globals {
-        remap_instrs_global(mut g.init, global_map)
-    }
-    for i in 0..m.exports.len() {
-        let e = m.exports[i]
-        if e.kind == ExportKind.Global && e.index.to_u64() < map_len {
-            let ng = global_map[e.index.to_u64()]
-            if ng != NO_INDEX {
-                m.exports[i].index = ng
-            }
-        }
+    for f in mut m.funcs { remap_instrs_global(mut f.code, global_map) }
+    for g in mut m.globals { remap_instrs_global(mut g.init, global_map) }
+    for e in mut m.exports {
+        if e.kind == ExportKind.Global { e.index = map_idx(e.index, global_map) }
     }
     for el in mut m.elems {
         remap_instrs_global(mut el.offset_expr, global_map)
-        for expr in mut el.init_exprs {
-            remap_instrs_global(mut expr, global_map)
-        }
+        for expr in mut el.init_exprs { remap_instrs_global(mut expr, global_map) }
     }
-    for d in mut m.data {
-        remap_instrs_global(mut d.offset_expr, global_map)
-    }
+    for d in mut m.data { remap_instrs_global(mut d.offset_expr, global_map) }
 }
 
 pub fn remap_table_indices(mut m: Module, table_map: Vec<u32>) {
-    let map_len = table_map.len()
-    for i in 0..m.funcs.len() {
-        for j in 0..m.funcs[i].code.len() {
-            match m.funcs[i].code[j] {
+    for f in mut m.funcs {
+        for j in 0..f.code.len() {
+            match f.code[j] {
                 Instr.CallIndirect { type_idx, table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.CallIndirect { type_idx, table_idx: table_map[table_idx.to_u64()] }
-                    }
+                    f.code[j] = Instr.CallIndirect { type_idx, table_idx: map_idx(table_idx, table_map) }
                 }
                 Instr.ReturnCallIndirect { type_idx, table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.ReturnCallIndirect { type_idx, table_idx: table_map[table_idx.to_u64()] }
-                    }
+                    f.code[j] = Instr.ReturnCallIndirect { type_idx, table_idx: map_idx(table_idx, table_map) }
                 }
-                Instr.TableGet { table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableGet { table_idx: table_map[table_idx.to_u64()] }
-                    }
-                }
-                Instr.TableSet { table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableSet { table_idx: table_map[table_idx.to_u64()] }
-                    }
-                }
+                Instr.TableGet { table_idx } => f.code[j] = Instr.TableGet { table_idx: map_idx(table_idx, table_map) }
+                Instr.TableSet { table_idx } => f.code[j] = Instr.TableSet { table_idx: map_idx(table_idx, table_map) }
                 Instr.TableInit { elem_idx, table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableInit { elem_idx, table_idx: table_map[table_idx.to_u64()] }
-                    }
+                    f.code[j] = Instr.TableInit { elem_idx, table_idx: map_idx(table_idx, table_map) }
                 }
                 Instr.TableCopy { dst_table, src_table } => {
-                    let nd = if dst_table.to_u64() < map_len && table_map[dst_table.to_u64()] != NO_INDEX {
-                        table_map[dst_table.to_u64()]
-                    } else {
-                        dst_table
-                    }
-                    let ns = if src_table.to_u64() < map_len && table_map[src_table.to_u64()] != NO_INDEX {
-                        table_map[src_table.to_u64()]
-                    } else {
-                        src_table
-                    }
-                    m.funcs[i].code[j] = Instr.TableCopy { dst_table: nd, src_table: ns }
+                    f.code[j] = Instr.TableCopy { dst_table: map_idx(dst_table, table_map), src_table: map_idx(src_table, table_map) }
                 }
-                Instr.TableGrow { table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableGrow { table_idx: table_map[table_idx.to_u64()] }
-                    }
-                }
-                Instr.TableSize { table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableSize { table_idx: table_map[table_idx.to_u64()] }
-                    }
-                }
-                Instr.TableFill { table_idx } => {
-                    if table_idx.to_u64() < map_len && table_map[table_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableFill { table_idx: table_map[table_idx.to_u64()] }
-                    }
-                }
+                Instr.TableGrow { table_idx } => f.code[j] = Instr.TableGrow { table_idx: map_idx(table_idx, table_map) }
+                Instr.TableSize { table_idx } => f.code[j] = Instr.TableSize { table_idx: map_idx(table_idx, table_map) }
+                Instr.TableFill { table_idx } => f.code[j] = Instr.TableFill { table_idx: map_idx(table_idx, table_map) }
                 _ => ()
             }
         }
     }
-    for i in 0..m.exports.len() {
-        let e = m.exports[i]
-        if e.kind == ExportKind.Table && e.index.to_u64() < map_len && table_map[e.index.to_u64()] != NO_INDEX {
-            m.exports[i].index = table_map[e.index.to_u64()]
-        }
+    for e in mut m.exports {
+        if e.kind == ExportKind.Table { e.index = map_idx(e.index, table_map) }
     }
-    for i in 0..m.elems.len() {
-        if m.elems[i].mode == ElemMode.Active {
-            let ti = m.elems[i].table_idx
-            if ti.to_u64() < map_len && table_map[ti.to_u64()] != NO_INDEX {
-                m.elems[i].table_idx = table_map[ti.to_u64()]
-            }
-        }
+    for el in mut m.elems {
+        if el.mode == ElemMode.Active { el.table_idx = map_idx(el.table_idx, table_map) }
     }
 }
 
 pub fn remap_memory_indices(mut m: Module, mem_map: Vec<u32>) {
-    let map_len = mem_map.len()
-    for i in 0..m.funcs.len() {
-        for j in 0..m.funcs[i].code.len() {
-            match m.funcs[i].code[j] {
-                Instr.MemorySize { mem_idx } => {
-                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.MemorySize { mem_idx: mem_map[mem_idx.to_u64()] }
-                    }
-                }
-                Instr.MemoryGrow { mem_idx } => {
-                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.MemoryGrow { mem_idx: mem_map[mem_idx.to_u64()] }
-                    }
-                }
+    for f in mut m.funcs {
+        for j in 0..f.code.len() {
+            match f.code[j] {
+                Instr.MemorySize { mem_idx } => f.code[j] = Instr.MemorySize { mem_idx: map_idx(mem_idx, mem_map) }
+                Instr.MemoryGrow { mem_idx } => f.code[j] = Instr.MemoryGrow { mem_idx: map_idx(mem_idx, mem_map) }
                 Instr.MemoryInit { data_idx, mem_idx } => {
-                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.MemoryInit { data_idx, mem_idx: mem_map[mem_idx.to_u64()] }
-                    }
+                    f.code[j] = Instr.MemoryInit { data_idx, mem_idx: map_idx(mem_idx, mem_map) }
                 }
                 Instr.MemoryCopy { dst_mem, src_mem } => {
-                    let nd = if dst_mem.to_u64() < map_len && mem_map[dst_mem.to_u64()] != NO_INDEX {
-                        mem_map[dst_mem.to_u64()]
-                    } else {
-                        dst_mem
-                    }
-                    let ns = if src_mem.to_u64() < map_len && mem_map[src_mem.to_u64()] != NO_INDEX {
-                        mem_map[src_mem.to_u64()]
-                    } else {
-                        src_mem
-                    }
-                    m.funcs[i].code[j] = Instr.MemoryCopy { dst_mem: nd, src_mem: ns }
+                    f.code[j] = Instr.MemoryCopy { dst_mem: map_idx(dst_mem, mem_map), src_mem: map_idx(src_mem, mem_map) }
                 }
-                Instr.MemoryFill { mem_idx } => {
-                    if mem_idx.to_u64() < map_len && mem_map[mem_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.MemoryFill { mem_idx: mem_map[mem_idx.to_u64()] }
-                    }
-                }
+                Instr.MemoryFill { mem_idx } => f.code[j] = Instr.MemoryFill { mem_idx: map_idx(mem_idx, mem_map) }
                 _ => ()
             }
         }
     }
-    for i in 0..m.exports.len() {
-        let e = m.exports[i]
-        if e.kind == ExportKind.Memory && e.index.to_u64() < map_len && mem_map[e.index.to_u64()] != NO_INDEX {
-            m.exports[i].index = mem_map[e.index.to_u64()]
-        }
+    for e in mut m.exports {
+        if e.kind == ExportKind.Memory { e.index = map_idx(e.index, mem_map) }
     }
-    for i in 0..m.data.len() {
-        if !m.data[i].passive {
-            let mi = m.data[i].mem_idx
-            if mi.to_u64() < map_len && mem_map[mi.to_u64()] != NO_INDEX {
-                m.data[i].mem_idx = mem_map[mi.to_u64()]
-            }
-        }
+    for d in mut m.data {
+        if !d.passive { d.mem_idx = map_idx(d.mem_idx, mem_map) }
     }
 }
 
 pub fn remap_data_indices(mut m: Module, data_map: Vec<u32>) {
-    let map_len = data_map.len()
-    for i in 0..m.funcs.len() {
-        for j in 0..m.funcs[i].code.len() {
-            match m.funcs[i].code[j] {
+    for f in mut m.funcs {
+        for j in 0..f.code.len() {
+            match f.code[j] {
                 Instr.MemoryInit { data_idx, mem_idx } => {
-                    if data_idx.to_u64() < map_len && data_map[data_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.MemoryInit { data_idx: data_map[data_idx.to_u64()], mem_idx }
-                    }
+                    f.code[j] = Instr.MemoryInit { data_idx: map_idx(data_idx, data_map), mem_idx }
                 }
-                Instr.DataDrop { data_idx } => {
-                    if data_idx.to_u64() < map_len && data_map[data_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.DataDrop { data_idx: data_map[data_idx.to_u64()] }
-                    }
-                }
+                Instr.DataDrop { data_idx } => f.code[j] = Instr.DataDrop { data_idx: map_idx(data_idx, data_map) }
                 _ => ()
             }
         }
@@ -1522,20 +1331,13 @@ pub fn remap_data_indices(mut m: Module, data_map: Vec<u32>) {
 }
 
 pub fn remap_elem_indices(mut m: Module, elem_map: Vec<u32>) {
-    let map_len = elem_map.len()
-    for i in 0..m.funcs.len() {
-        for j in 0..m.funcs[i].code.len() {
-            match m.funcs[i].code[j] {
+    for f in mut m.funcs {
+        for j in 0..f.code.len() {
+            match f.code[j] {
                 Instr.TableInit { elem_idx, table_idx } => {
-                    if elem_idx.to_u64() < map_len && elem_map[elem_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.TableInit { elem_idx: elem_map[elem_idx.to_u64()], table_idx }
-                    }
+                    f.code[j] = Instr.TableInit { elem_idx: map_idx(elem_idx, elem_map), table_idx }
                 }
-                Instr.ElemDrop { elem_idx } => {
-                    if elem_idx.to_u64() < map_len && elem_map[elem_idx.to_u64()] != NO_INDEX {
-                        m.funcs[i].code[j] = Instr.ElemDrop { elem_idx: elem_map[elem_idx.to_u64()] }
-                    }
-                }
+                Instr.ElemDrop { elem_idx } => f.code[j] = Instr.ElemDrop { elem_idx: map_idx(elem_idx, elem_map) }
                 _ => ()
             }
         }
@@ -1543,24 +1345,11 @@ pub fn remap_elem_indices(mut m: Module, elem_map: Vec<u32>) {
 }
 
 pub fn remap_local_indices(mut func: FuncBody, local_map: Vec<u32>) {
-    let map_len = local_map.len()
     for i in 0..func.code.len() {
         match func.code[i] {
-            Instr.LocalGet { idx } => {
-                if idx.to_u64() < map_len && local_map[idx.to_u64()] != NO_INDEX {
-                    func.code[i] = Instr.LocalGet { idx: local_map[idx.to_u64()] }
-                }
-            }
-            Instr.LocalSet { idx } => {
-                if idx.to_u64() < map_len && local_map[idx.to_u64()] != NO_INDEX {
-                    func.code[i] = Instr.LocalSet { idx: local_map[idx.to_u64()] }
-                }
-            }
-            Instr.LocalTee { idx } => {
-                if idx.to_u64() < map_len && local_map[idx.to_u64()] != NO_INDEX {
-                    func.code[i] = Instr.LocalTee { idx: local_map[idx.to_u64()] }
-                }
-            }
+            Instr.LocalGet { idx } => func.code[i] = Instr.LocalGet { idx: map_idx(idx, local_map) }
+            Instr.LocalSet { idx } => func.code[i] = Instr.LocalSet { idx: map_idx(idx, local_map) }
+            Instr.LocalTee { idx } => func.code[i] = Instr.LocalTee { idx: map_idx(idx, local_map) }
             _ => ()
         }
     }

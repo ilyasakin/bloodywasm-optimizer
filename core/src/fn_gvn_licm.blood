@@ -435,10 +435,10 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
     while i < n {
         let op = code[i]
 
-        // Control-flow boundaries: forward into Block/If preserves facts (only DSE flags cleared
-        // since inner block may branch/trap); Loop/Else/End/Br/Return/Unreachable clears all!
+        // Control-flow boundaries: forward into Block/If/BrIf preserves facts (only DSE flags cleared
+        // since inner block or branch may observe memory); Loop/Else/End/Br/Return/Unreachable clears all!
         if is_gvn_ctrl(op) {
-            if (op is Instr.Block { .. }) || (op is Instr.If { .. }) {
+            if (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. }) {
                 clear_dse_flags(mut mem_facts)
             } else {
                 clear_mem_facts(mut mem_facts)
@@ -863,9 +863,389 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
     true
 }
 
+// ============================================================================
+// Sub-pass 4 (Weapon V5-4, `-O2`/`-O3`): Dispatch-Loop / Big-Loop Invariant
+// Field Write-Through Register Cache (100% Sound, Zero-Flush, Trap-Exact!)
+// Targets `bloodpsx #169/#166`, `bloodywasm #202`, and Rust/C/Zig interpreters!
+// Exploits the Wasm Non-Shrinking Memory Theorem: if `base_l` is unconditionally
+// dereferenced at `off' + w' >= off + w` before the loop (or derived via
+// `base_l = src + D` with `src` proven up to `D + off + w`), then `[base_l+off]`
+// is mathematically guaranteed NEVER to trap anywhere in the loop!
+// Write-through (`local.tee $reg; store`) keeps memory 100% coherent at every
+// call, store, trap, and exit; reloads `$reg` ONLY after calls & non-disjoint stores!
+// Strictly budgeted (`total_locals < 56`, `load_count >= 10`, `reloads * 2 < loads`).
+// ============================================================================
+@derive(Copy)
+priv struct FieldCand {
+    base_l: u32
+    offset: u32
+    width: u32
+    vt: ValType
+    load_op: Instr
+    loads: u32
+    reloads: u32
+    bad_mixed: bool
+    reg_l: u32
+}
+
+// Helper: find `LocalGet { idx: base_l }` immediately below the value operand of a store at `st_pc`
+// by walking backward up to 8 pure/non-ctrl ops tracking exact stack height.
+priv fn store_direct_base_local(out: Vec<Instr>, bb_start: u64, at: ArityTables) -> u32 {
+    let len = out.len()
+    if len < bb_start + 2 { return NO_INDEX }
+    let scan_min = if len > bb_start + 9 { len - 9 } else { bb_start }
+    // Need to pop 1 value (`val`), leaving `base` directly below it!
+    let need: i32 = 1
+    let k = len
+    while k > scan_min && need > 0 {
+        k -= 1
+        if fast_stack_delta(out[k], at) is .Some((pops, pushes)) {
+            let pu = pushes.to_i32()
+            if need < pu { return NO_INDEX }
+            need = need - pu + pops.to_i32()
+        } else {
+            return NO_INDEX
+        }
+    }
+    if need == 0 && k > bb_start {
+        if out[k - 1] is Instr.LocalGet { idx } {
+            return idx
+        }
+    }
+    NO_INDEX
+}
+
+priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let total_locals = num_params + func.locals.len().to_u32()
+    if total_locals >= 56 || func.code.len() < 60 {
+        return false
+    }
+    let code = func.code
+    let n = code.len()
+    let has_loop = for i in 0..n {
+        if code[i] is Instr.Loop { .. } { break true }
+    } else { false }
+    if !has_loop { return false }
+
+    let bmap = compute_block_map(code)
+    let tl = total_locals.to_u64()
+
+    // 1. Scan unconditional entry prologue before the first loop/branch to prove in-bounds `[l + 0 .. max_end[l])`!
+    //    Also track `l = src + D` (`D >= 0`) so `max_end[src] >= D + end` proves `l` zero-wrap & in-bounds!
+    let max_end: Vec<u64> = Vec.with_capacity<u64>(tl)
+    let der_src: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let der_off: Vec<u64> = Vec.with_capacity<u64>(tl)
+    for _ in 0..tl {
+        max_end.push(0)
+        der_src.push(NO_INDEX)
+        der_off.push(0)
+    }
+
+    let first_loop: u64 = NO_INDEX.to_u64()
+    let pi: u64 = 0
+    while pi < n {
+        let op = code[pi]
+        if op is Instr.Loop { .. } {
+            first_loop = pi
+            break
+        }
+        // Entering `Block` or `If` doesn't invalidate prior entry-executed facts,
+        // but anything INSIDE `If`/`Else`/`Br`/`BrIf`/`BrTable` is conditional — skip to its matching End!
+        if op is Instr.If { .. } {
+            let ep = bmap.match_end[pi]
+            if ep == NO_INDEX { break }
+            // Conservatively clear facts for any local written inside the skipped If
+            let epu = ep.to_u64()
+            for q in (pi + 1)..epu {
+                match code[q] {
+                    Instr.LocalSet { idx } => if idx.to_u64() < tl { max_end[idx.to_u64()] = 0; der_src[idx.to_u64()] = NO_INDEX }
+                    Instr.LocalTee { idx } => if idx.to_u64() < tl { max_end[idx.to_u64()] = 0; der_src[idx.to_u64()] = NO_INDEX }
+                    _ => ()
+                }
+            }
+            pi = epu + 1
+            continue
+        }
+        if op is Instr.Block { .. } {
+            let ep = bmap.match_end[pi]
+            if ep == NO_INDEX { break }
+            let epu = ep.to_u64()
+            for q in (pi + 1)..epu {
+                match code[q] {
+                    Instr.LocalSet { idx } => if idx.to_u64() < tl { max_end[idx.to_u64()] = 0; der_src[idx.to_u64()] = NO_INDEX }
+                    Instr.LocalTee { idx } => if idx.to_u64() < tl { max_end[idx.to_u64()] = 0; der_src[idx.to_u64()] = NO_INDEX }
+                    _ => ()
+                }
+            }
+            pi = epu + 1
+            continue
+        }
+        if is_gvn_ctrl(op) { break }
+        // Record `local.get $b; load/store` unconditionally executed!
+        if pi >= 1 && code[pi - 1] is Instr.LocalGet { idx: bl } && bl.to_u64() < tl {
+            let end_b: u64 = if load_full_info(op) is .Some((w, off, _)) {
+                off.to_u64() + w.to_u64()
+            } else if store_full_info(op) is .Some((w, off, _)) {
+                off.to_u64() + w.to_u64()
+            } else {
+                0
+            }
+            if end_b > max_end[bl.to_u64()] {
+                max_end[bl.to_u64()] = end_b
+            }
+        }
+        // Record `local.get $src; i32.const D; i32.add; local.set/tee $dst`
+        let wr_l: u32 = match op {
+            Instr.LocalSet { idx } => idx
+            Instr.LocalTee { idx } => idx
+            _ => NO_INDEX
+        }
+        if wr_l != NO_INDEX && wr_l.to_u64() < tl {
+            let wu = wr_l.to_u64()
+            max_end[wu] = 0
+            der_src[wu] = NO_INDEX
+            if pi >= 3
+                && code[pi - 1] == Instr.I32Add
+                && code[pi - 2] is Instr.I32Const { v: dv } && dv >= 0
+                && code[pi - 3] is Instr.LocalGet { idx: srcl }
+                && srcl != wr_l && srcl.to_u64() < tl
+            {
+                der_src[wu] = srcl
+                der_off[wu] = dv.to_u64()
+            }
+            // Invalidate any local derived from `wr_l`
+            for u in 0..tl {
+                if der_src[u] == wr_l { der_src[u] = NO_INDEX }
+            }
+        }
+        pi += 1
+    }
+
+    if first_loop == NO_INDEX.to_u64() || bmap.match_end[first_loop] == NO_INDEX {
+        return false
+    }
+    let ls = first_loop
+    let le = bmap.match_end[ls].to_u64()
+    if le < ls + 50 { return false }
+
+    // Propagate derived bounds: `l = src + D` with `max_end[src] > D` -> `max_end[l] >= max_end[src] - D`!
+    for u in 0..tl {
+        let s = der_src[u]
+        if s != NO_INDEX && max_end[s.to_u64()] > der_off[u] {
+            let prov = max_end[s.to_u64()] - der_off[u]
+            if prov > max_end[u] { max_end[u] = prov }
+        }
+    }
+
+    // 2. Find locals written inside `L = [ls..le]`
+    let written: Vec<bool> = Vec.with_capacity<bool>(tl)
+    for _ in 0..tl { written.push(false) }
+    for p in (ls + 1)..le {
+        match code[p] {
+            Instr.LocalSet { idx } => if idx.to_u64() < tl { written[idx.to_u64()] = true }
+            Instr.LocalTee { idx } => if idx.to_u64() < tl { written[idx.to_u64()] = true }
+            _ => ()
+        }
+    }
+
+    // 3. Collect up to 12 invariant-base `(base_l, offset, width, vt)` load candidates inside `L`
+    let cands: Vec<FieldCand> = []
+    let total_calls_or_writes: u32 = 0
+    for p in (ls + 1)..le {
+        let op = code[p]
+        if (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+            || (op is Instr.MemoryCopy { .. }) || (op is Instr.MemoryFill { .. }) || (op is Instr.MemoryInit { .. })
+        {
+            total_calls_or_writes += 1
+        }
+        if p > ls + 1 && code[p - 1] is Instr.LocalGet { idx: bl }
+            && bl.to_u64() < tl && !written[bl.to_u64()]
+        {
+            if load_full_info(op) is .Some((w, off, vt)) {
+                let end_b = off.to_u64() + w.to_u64()
+                if max_end[bl.to_u64()] >= end_b {
+                    let found_c: u32 = NO_INDEX
+                    for c in 0..cands.len() {
+                        if cands[c].base_l == bl {
+                            let cs = cands[c].offset.to_u64()
+                            let ce = cs + cands[c].width.to_u64()
+                            if cands[c].offset == off && cands[c].width == w && cands[c].vt == vt {
+                                found_c = c.to_u32()
+                                break
+                            } else if !(end_b <= cs || ce <= off.to_u64()) {
+                                cands[c].bad_mixed = true
+                            }
+                        }
+                    }
+                    if found_c != NO_INDEX {
+                        cands[found_c.to_u64()].loads += 1
+                    } else if cands.len() < 12 {
+                        cands.push(FieldCand {
+                            base_l: bl, offset: off, width: w, vt, load_op: op,
+                            loads: 1, reloads: 0, bad_mixed: false, reg_l: NO_INDEX
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if cands.is_empty() { return false }
+
+    // Count non-disjoint stores & overlapping mixed-width accesses per candidate
+    let p = ls + 1
+    while p < le {
+        let op = code[p]
+        if instr_writes_memory(op) {
+            if store_full_info(op) is .Some((sw, soff, svt)) {
+                let is_leaf_st = p >= ls + 3 && code[p - 2] is Instr.LocalGet { .. } && is_pure_leaf(code[p - 1])
+                let st_bl = if is_leaf_st { leaf_local_idx(code[p - 2]) } else { NO_INDEX }
+                for c in 0..cands.len() {
+                    if st_bl == cands[c].base_l {
+                        let s1 = soff.to_u64()
+                        let e1 = s1 + sw.to_u64()
+                        let s2 = cands[c].offset.to_u64()
+                        let e2 = s2 + cands[c].width.to_u64()
+                        if e1 <= s2 || e2 <= s1 {
+                            continue // provably disjoint on same base!
+                        }
+                        if soff == cands[c].offset && sw == cands[c].width && svt == cands[c].vt {
+                            continue // direct store handled via `local.tee $reg; store`!
+                        }
+                        cands[c].bad_mixed = true
+                    } else {
+                        cands[c].reloads += 1
+                    }
+                }
+            } else {
+                // Sub-word store or bulk memory write -> mark all candidates needing reload
+                for c in 0..cands.len() { cands[c].reloads += 1 }
+            }
+        }
+        p += 1
+    }
+
+    // Pick top 1..2 strictly profitable fields (`loads >= 10` and `(reloads + calls) * 2 < loads`)!
+    let picked: Vec<FieldCand> = []
+    let next_loc = total_locals
+    for c in 0..cands.len() {
+        if picked.len() >= 2 || next_loc >= 56 { break }
+        let fc = cands[c]
+        let tot_rel = fc.reloads + total_calls_or_writes
+        if !fc.bad_mixed && fc.loads >= 10 && tot_rel * 2 < fc.loads {
+            let reg_l = next_loc
+            next_loc += 1
+            func.locals.push(fc.vt)
+            picked.push(FieldCand {
+                base_l: fc.base_l, offset: fc.offset, width: fc.width, vt: fc.vt,
+                load_op: fc.load_op, loads: fc.loads, reloads: fc.reloads,
+                bad_mixed: false, reg_l
+            })
+        }
+    }
+    if picked.is_empty() { return false }
+
+    // 4. Rewrite function: pre-loop load + loop read/write-through/reload!
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + picked.len() * 16)
+    let bb_start: u64 = 0
+    let idx: u64 = 0
+    while idx < n {
+        if idx == ls {
+            for k in 0..picked.len() {
+                out.push(Instr.LocalGet { idx: picked[k].base_l })
+                out.push(picked[k].load_op)
+                out.push(Instr.LocalSet { idx: picked[k].reg_l })
+            }
+            out.push(code[idx])
+            bb_start = out.len()
+            idx += 1
+            continue
+        }
+        let op = code[idx]
+        if idx > ls && idx < le {
+            if is_gvn_ctrl(op) {
+                out.push(op)
+                bb_start = out.len()
+                idx += 1
+                continue
+            }
+            // Rewrite matching `local.get base_l; load_op` -> `local.get $reg`
+            if out.len() > bb_start && out[out.len() - 1] is Instr.LocalGet { idx: bl } {
+                let hit_k = for k in 0..picked.len() {
+                    if picked[k].base_l == bl && picked[k].load_op == op { break k }
+                } else { NO_INDEX.to_u64() }
+                if hit_k != NO_INDEX.to_u64() {
+                    out[out.len() - 1] = Instr.LocalGet { idx: picked[hit_k].reg_l }
+                    idx += 1
+                    continue
+                }
+            }
+            // Handle stores inside `L`: direct write-through OR disjoint skip OR reload after!
+            if instr_writes_memory(op) {
+                if store_full_info(op) is .Some((sw, soff, svt)) {
+                    let st_bl = store_direct_base_local(out, bb_start, at)
+                    // Check direct write-through first (emit `local.tee $reg` right before `store`)
+                    let direct_mask: u32 = 0
+                    for k in 0..picked.len() {
+                        if st_bl == picked[k].base_l && soff == picked[k].offset
+                            && sw == picked[k].width && svt == picked[k].vt
+                        {
+                            out.push(Instr.LocalTee { idx: picked[k].reg_l })
+                            direct_mask = direct_mask | (1u32 << k.to_u32())
+                        }
+                    }
+                    out.push(op)
+                    // Reload any promoted field NOT proven disjoint or directly written!
+                    for k in 0..picked.len() {
+                        if (direct_mask & (1u32 << k.to_u32())) != 0 { continue }
+                        if st_bl == picked[k].base_l {
+                            let s1 = soff.to_u64()
+                            let e1 = s1 + sw.to_u64()
+                            let s2 = picked[k].offset.to_u64()
+                            let e2 = s2 + picked[k].width.to_u64()
+                            if e1 <= s2 || e2 <= s1 { continue }
+                        }
+                        out.push(Instr.LocalGet { idx: picked[k].base_l })
+                        out.push(picked[k].load_op)
+                        out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                    }
+                    idx += 1
+                    continue
+                }
+                // Non-full-width store / bulk memory write -> emit & reload all promoted fields
+                out.push(op)
+                for k in 0..picked.len() {
+                    out.push(Instr.LocalGet { idx: picked[k].base_l })
+                    out.push(picked[k].load_op)
+                    out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                }
+                idx += 1
+                continue
+            }
+            // Calls inside `L` -> emit call & reload all promoted fields
+            if (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. }) {
+                out.push(op)
+                for k in 0..picked.len() {
+                    out.push(Instr.LocalGet { idx: picked[k].base_l })
+                    out.push(picked[k].load_op)
+                    out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                }
+                idx += 1
+                continue
+            }
+        }
+        out.push(op)
+        idx += 1
+    }
+
+    func.code = move out
+    true
+}
+
 pub fn pass_gvn_rle_dse_licm(mut m: Module, level: OptLevel) -> bool {
     let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let is_o3 = level == OptLevel.O3
+    let at = build_arity_tables(m)
     let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
     for i in 0..m.funcs.len() {
         param_counts.push(m.func_param_count(i))
@@ -877,6 +1257,7 @@ pub fn pass_gvn_rle_dse_licm(mut m: Module, level: OptLevel) -> bool {
         let fc = false
         if fold_range_checks_func(mut f) { fc = true }
         if rle_dse_gvn_func(mut f, size_mode) { fc = true }
+        if speed_mode && promote_loop_fields_func(mut f, param_counts[idx], at) { fc = true }
         if licm_func(mut f, param_counts[idx], is_o3) { fc = true }
         if fc {
             any_changed = true

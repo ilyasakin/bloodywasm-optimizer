@@ -176,6 +176,9 @@ priv fn run_one_iteration(
             let _ = finish_pass(m, mut passes, "vacuum-dce-tnh", pass_vacuum_dce(mut m), rec, mut any_changed, mut cur_bytes)
         }
     }
+    if speed_mode {
+        let _ = finish_pass(m, mut passes, "escape-sra", pass_escape_sra(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+    }
     if lvl != OptLevel.O1 {
         let _ = finish_pass(m, mut passes, "mem2reg", pass_mem2reg(mut m, lvl), rec, mut any_changed, mut cur_bytes)
     }
@@ -215,6 +218,9 @@ priv fn run_one_iteration(
             if tnh2 {
                 let _ = finish_pass(m, mut passes, "vacuum-dce-tnh-post", pass_vacuum_dce(mut m), rec, mut any_changed, mut cur_bytes)
             }
+        }
+        if speed_mode {
+            let _ = finish_pass(m, mut passes, "escape-sra-post", pass_escape_sra(mut m, lvl), rec, mut any_changed, mut cur_bytes)
         }
         let _ = finish_pass(m, mut passes, "mem2reg-post", pass_mem2reg(mut m, lvl), rec, mut any_changed, mut cur_bytes)
     }

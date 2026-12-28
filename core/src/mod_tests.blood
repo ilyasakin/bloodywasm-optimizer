@@ -744,3 +744,64 @@ test "mod v4 hot-loop constant-argument specialization clones branch-driving cal
     assert m.funcs.len() == 3
     assert m.types[m.funcs[2].type_idx.to_u64()].params.len() == 1
 }
+
+test "mod v5 escape SRA promotes non-escaping alloc/free struct to locals and deletes heap calls" {
+    let m = empty_test_module()
+    m.memories.push(Limits { min: 1, max: .None })
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 0: alloc(sz, align)->ptr
+    m.types.push(FuncType { params: [ValType.I32], results: [] })                         // 1: free(ptr)
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })              // 2: worker(x)
+    // func 0: exported blood_alloc
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 1024 }, Instr.End]))
+    // func 1: exported blood_free
+    m.funcs.push(make_func(1, [], [Instr.End]))
+    // func 2: allocates 16B struct, stores [0]=x+1 and [8]=x*2, reads both, sums, frees!
+    m.funcs.push(make_func(2, [ValType.I32], [
+        Instr.I32Const { v: 16 }, Instr.I32Const { v: 8 },
+        Instr.Call { func_idx: 0 }, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 2 }, Instr.I32Mul,
+        Instr.I32Store { align: 2, offset: 8 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 8 },
+        Instr.I32Add,
+        Instr.LocalGet { idx: 1 }, Instr.Call { func_idx: 1 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "blood_alloc", kind: ExportKind.Func, index: 0 })
+    m.exports.push(ExportEntry { name: "blood_free", kind: ExportKind.Func, index: 1 })
+    m.exports.push(ExportEntry { name: "work", kind: ExportKind.Func, index: 2 })
+
+    let ch = pass_escape_sra(mut m, OptLevel.O3)
+    assert ch
+    // Both alloc & free calls MUST be completely eliminated from func 2!
+    let has_call = for pc in 0..m.funcs[2].code.len() {
+        if m.funcs[2].code[pc] is Instr.Call { .. } { break true }
+    } else {
+        false
+    }
+    assert !has_call
+}
+
+test "mod v5 escape SRA rejects escaping pointer stored to memory or returned" {
+    let m = empty_test_module()
+    m.memories.push(Limits { min: 1, max: .None })
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0: malloc / worker
+    m.types.push(FuncType { params: [ValType.I32], results: [] })            // 1: free
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 1024 }, Instr.End]))
+    m.funcs.push(make_func(1, [], [Instr.End]))
+    // func 2: escapes pointer by returning it (and no free!) -> MUST NOT transform!
+    m.funcs.push(make_func(0, [ValType.I32], [
+        Instr.I32Const { v: 16 }, Instr.Call { func_idx: 0 }, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 0 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "malloc", kind: ExportKind.Func, index: 0 })
+    m.exports.push(ExportEntry { name: "free", kind: ExportKind.Func, index: 1 })
+    m.exports.push(ExportEntry { name: "leak", kind: ExportKind.Func, index: 2 })
+
+    let ch = pass_escape_sra(mut m, OptLevel.O3)
+    assert !ch
+}

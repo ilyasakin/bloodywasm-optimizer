@@ -853,7 +853,8 @@ priv fn param_drives_branch_or_scale(f: FuncBody, p: u32) -> bool {
 
 priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
-    if n_funcs <= 1 { return false }
+    // Skip huge I-cache-bound multi-command binaries (> 700 funcs like bloodkit/bloodpdf)
+    if n_funcs <= 1 || n_funcs > 700 { return false }
     let num_imp = m.num_imported_funcs()
 
     // Identify candidate (callee_di, param_idx, const_op) called inside loops
@@ -881,7 +882,7 @@ priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
                     if cdi >= n_funcs || cdi == fi { continue }
                     let cf = m.funcs[cdi]
                     let c_len = cf.code.len()
-                    if c_len < 20 || c_len > 300 { continue }
+                    if c_len < 20 || c_len > 160 { continue }
                     let n_par = m.func_param_count(cdi)
                     if n_par == 0 || n_par > 8 { continue }
                     let spans = find_call_arg_spans_partial(code, pc, n_par, m)

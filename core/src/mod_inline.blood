@@ -340,6 +340,7 @@ priv fn inline_eligibility_tier(
     called_in_loop: bool,
     is_pinned: bool,
     helper_round: bool,
+    large_module: bool,
     level: OptLevel,
 ) -> u8 {
     if info.calls_self || call_count == 0 {
@@ -353,8 +354,14 @@ priv fn inline_eligibility_tier(
         // Round 0 in -O3: inline hot effective-leaves (`non_trap_calls == 0`, no br_table)
         // PLUS cold-guarded 1-call memory writers (`all_non_trap_calls_nested`, e.g. bloodpsx #46
         // psx_write32 whose ONLY call is cold `if (cap == 0) realloc`!) BEFORE loop-body folding,
-        // while strictly rejecting unconditional depth-0 wrappers (0 bloodkit/bloodywasm bloat!).
+        // while protecting huge I-cache-bound binaries (`large_module`, > 700 funcs like bloodkit!).
         if !info.has_br_table {
+            if large_module {
+                if info.non_trap_calls == 0 && info.n_locals <= 3 && info.instr_count <= 40 && call_count <= 48 {
+                    return 1
+                }
+                return 0
+            }
             if info.non_trap_calls == 0 && info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 {
                 return 1
             }
@@ -380,6 +387,9 @@ priv fn inline_eligibility_tier(
                 return if info.instr_count <= 140 && info.n_locals <= 12 { 1 } else { 0 }
             }
             OptLevel.O3 => {
+                if large_module {
+                    return if info.instr_count <= 160 && info.n_locals <= 12 { 1 } else { 0 }
+                }
                 if info.instr_count <= 240 && info.n_locals <= 16 { return 1 }
                 if called_in_loop {
                     if info.instr_count <= 360 && info.n_locals <= 20 { return 2 }
@@ -414,9 +424,10 @@ priv fn inline_eligibility_tier(
         }
         OptLevel.O3 => {
             // Rounds 1..4: strictly effective-leaf (`non_trap_calls == 0`, no br_table duplication!)
-            // Also inline medium trap-stripped loop helpers (<= 260 ops, <= 8 locals, <= 80 calls)
-            // strictly inside hot loops (`called_in_loop` -> tier 2) for post-TNH super-inlining!
             if info.non_trap_calls == 0 && !info.has_br_table {
+                if large_module {
+                    return if info.n_locals <= 3 && info.instr_count <= 40 && call_count <= 48 { 1 } else { 0 }
+                }
                 if info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 { return 1 }
                 if called_in_loop {
                     if info.n_locals <= 6 && info.instr_count <= 180 && call_count <= 220 { return 2 }
@@ -791,13 +802,14 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
             }
         }
 
+        let large_module = n_funcs > 700
         let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
         let elig_tier: Vec<u8> = Vec.with_capacity<u8>(n_funcs)
         let any_eligible = false
         for di in 0..n_funcs {
             let info = analyze_callee(m, di, num_imp, is_trap_func)
             let f_idx = num_imp + di.to_u32()
-            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, level)
+            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, large_module, level)
             if tier != 0 { any_eligible = true }
             infos.push(info)
             elig_tier.push(tier)
@@ -810,14 +822,14 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
         let round_changed = false
         let max_caller_code: u64 = match level {
             OptLevel.O2 => 14000
-            OptLevel.O3 => 46000
+            OptLevel.O3 => if large_module { 16000 } else { 46000 }
             OptLevel.Os => 1600
             OptLevel.Oz => 1200
             _ => 600
         }
         let max_caller_locals: u64 = match level {
             OptLevel.O2 => 56
-            OptLevel.O3 => 64
+            OptLevel.O3 => if large_module { 52 } else { 64 }
             OptLevel.Os => 36
             OptLevel.Oz => 28
             _ => 32

@@ -772,12 +772,18 @@ pub fn instr_encoded_size(
     simd_mem: Vec<SimdMemArg>,
     select_types: Vec<Vec<ValType>>,
 ) -> u64 {
+    let (ub, uimm) = u32_imm_opcode_info(op)
+    if ub != 0xFF {
+        return 1 + leb_u32_size(uimm).to_u64()
+    }
+    let (mb, align, offset) = memarg_opcode_info(op)
+    if mb != 0xFF {
+        return 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
+    }
     match op {
         Instr.Block { bt } => 1 + blocktype_size(bt)
         Instr.Loop { bt } => 1 + blocktype_size(bt)
         Instr.If { bt } => 1 + blocktype_size(bt)
-        Instr.Br { depth } => 1 + leb_u32_size(depth).to_u64()
-        Instr.BrIf { depth } => 1 + leb_u32_size(depth).to_u64()
         Instr.BrTable { table_idx, default_depth } => {
             let targets = br_tables[table_idx.to_u64()]
             let sz = 1u64 + leb_u32_size(targets.len().to_u32()).to_u64() + leb_u32_size(default_depth).to_u64()
@@ -786,52 +792,17 @@ pub fn instr_encoded_size(
             }
             sz
         }
-        Instr.Call { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
         Instr.CallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
-        Instr.ReturnCall { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
         Instr.ReturnCallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
         Instr.SelectTyped { idx } => {
             let vts = select_types[idx.to_u64()]
             1 + leb_u32_size(vts.len().to_u32()).to_u64() + vts.len()
         }
-        Instr.LocalGet { idx } => 1 + leb_u32_size(idx).to_u64()
-        Instr.LocalSet { idx } => 1 + leb_u32_size(idx).to_u64()
-        Instr.LocalTee { idx } => 1 + leb_u32_size(idx).to_u64()
-        Instr.GlobalGet { idx } => 1 + leb_u32_size(idx).to_u64()
-        Instr.GlobalSet { idx } => 1 + leb_u32_size(idx).to_u64()
-        Instr.TableGet { table_idx } => 1 + leb_u32_size(table_idx).to_u64()
-        Instr.TableSet { table_idx } => 1 + leb_u32_size(table_idx).to_u64()
-        Instr.I32Load { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.F32Load { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.F64Load { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Load8S { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Load8U { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Load16S { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Load16U { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load8S { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load8U { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load16S { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load16U { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load32S { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Load32U { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Store { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Store { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.F32Store { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.F64Store { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Store8 { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I32Store16 { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Store8 { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Store16 { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.I64Store32 { align, offset } => 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
-        Instr.MemorySize { mem_idx } => 1 + leb_u32_size(mem_idx).to_u64()
-        Instr.MemoryGrow { mem_idx } => 1 + leb_u32_size(mem_idx).to_u64()
         Instr.I32Const { v } => 1 + leb_i32_size(v).to_u64()
         Instr.I64Const { v } => 1 + leb_i64_size(v).to_u64()
         Instr.F32Const { .. } => 5
         Instr.F64Const { .. } => 9
         Instr.RefNull { .. } => 2
-        Instr.RefFunc { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
         Instr.I32TruncSatF32S => 2
         Instr.I32TruncSatF32U => 2
         Instr.I32TruncSatF64S => 2

@@ -250,6 +250,89 @@ priv fn find_4x_i64_load8u_chain(
     .None
 }
 
+// Emit one 4-byte step of `code[body_s..body_e]` reading bytes from `w_local`:
+// `hi_half == false` -> shifts 0,8,16,24 (mask byte 3 iff `mask_b3`);
+// `hi_half == true`  -> shifts 32,40,48,56 (byte 7 needs no mask!).
+priv fn emit_4byte_from_w(
+    code: Vec<Instr>,
+    body_s: u64,
+    body_e: u64,
+    p0: u64,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+    w_local: u32,
+    hi_half: bool,
+    mask_b3: bool,
+    mut out: Vec<Instr>,
+) {
+    let sh0: i64 = if hi_half { 32 } else { 0 }
+    let q = body_s
+    while q < body_e {
+        if q == p0 || q == p1 || q == p2 || q == p3 {
+            let lane: i64 = if q == p0 { 0 } else if q == p1 { 8 } else if q == p2 { 16 } else { 24 }
+            let sh = sh0 + lane
+            out.push(Instr.LocalGet { idx: w_local })
+            if sh > 0 {
+                out.push(Instr.I64Const { v: sh })
+                out.push(Instr.I64ShrU)
+            }
+            if q != p3 || (!hi_half && mask_b3) {
+                out.push(Instr.I64Const { v: 255 })
+                out.push(Instr.I64And)
+            }
+            q += if q == p0 { 2 } else { 4 }
+            continue
+        }
+        out.push(code[q])
+        q += 1
+    }
+}
+
+// Check if `code[le-11..le]` is `ptr += 4; idx += 4; idx != end; br_if 0` with straight-line body.
+// Returns Some((idx_l, end_l)) when eligible for 16-byte (`2× i64.load`) unrolling!
+priv fn match_4byte_unroll_tail(code: Vec<Instr>, ls: u64, le: u64, ptr_l: u32) -> Option<(u32, u32)> {
+    if le < ls + 20 { return .None }
+    let body_e = le - 11
+    if code[body_e] != (Instr.LocalGet { idx: ptr_l })
+        || code[body_e + 1] != (Instr.I32Const { v: 4 })
+        || code[body_e + 2] != Instr.I32Add
+        || code[body_e + 3] != (Instr.LocalSet { idx: ptr_l })
+        || code[le - 2] != Instr.I64Ne
+        || code[le - 1] != (Instr.BrIf { depth: 0 })
+    { return .None }
+    let idx_l: u32 = NO_INDEX
+    let end_l: u32 = NO_INDEX
+    if code[le - 7] is Instr.LocalGet { idx: el }
+        && code[le - 6] is Instr.LocalGet { idx: il }
+        && code[le - 5] == (Instr.I64Const { v: 4 })
+        && code[le - 4] == Instr.I64Add
+        && code[le - 3] == (Instr.LocalTee { idx: il })
+    {
+        idx_l = il; end_l = el
+    } else if code[le - 7] is Instr.LocalGet { idx: il }
+        && code[le - 6] == (Instr.I64Const { v: 4 })
+        && code[le - 5] == Instr.I64Add
+        && code[le - 4] == (Instr.LocalTee { idx: il })
+        && code[le - 3] is Instr.LocalGet { idx: el }
+    {
+        idx_l = il; end_l = el
+    }
+    if idx_l == NO_INDEX || idx_l == end_l || idx_l == ptr_l || end_l == ptr_l { return .None }
+    // Verify straight-line body `ls+1..body_e` has no control ops and doesn't touch `idx_l`/`end_l`
+    for k in (ls + 1)..body_e {
+        let op = code[k]
+        if is_bf_ctrl(op) { return .None }
+        match op {
+            Instr.LocalGet { idx } => if idx == idx_l || idx == end_l { return .None }
+            Instr.LocalSet { idx } => if idx == idx_l || idx == end_l || idx == ptr_l { return .None }
+            Instr.LocalTee { idx } => if idx == idx_l || idx == end_l || idx == ptr_l { return .None }
+            _ => ()
+        }
+    }
+    .Some((idx_l, end_l))
+}
+
 priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always_lt_4g: bool) -> bool {
     let code = func.code
     let n = code.len()
@@ -311,11 +394,11 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
         return false
     }
 
-    // Allocate ONE shared `i64` temp local `$w` for the fused 32-bit word load
+    // Allocate ONE shared `i64` temp local `$w` for the fused 32-bit/64-bit word loads
     let w_local = num_params + func.locals.len().to_u32()
     func.locals.push(ValType.I64)
 
-    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + loop_pcs.len() * 64)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + loop_pcs.len() * 128)
     let new_br_tables: Vec<Vec<u32>> = []
     let cur_l: u64 = 0
     let pc: u64 = 0
@@ -330,53 +413,76 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
             let p3 = p3s[cur_l]
             let ptr_l = ptrs[cur_l]
 
-            // Build fused loop body (replacing the 4 `i64.load8_u` with 1 `i64.load32_u align=0`!)
-            let fast_body: Vec<Instr> = Vec.with_capacity<Instr>(le - ls + 20)
-            let q = ls
-            while q <= le {
-                if q == ins_pc {
+            // Build fused fast path: 16-byte (`2× i64.load`, offset=0 & 8) unrolled loop + 4-byte `i64.load32_u` tail!
+            let fast_body: Vec<Instr> = Vec.with_capacity<Instr>((le - ls) * 4 + 64)
+            let has_unroll16 = false
+            if match_4byte_unroll_tail(code, ls, le, ptr_l) is .Some((idx_l, end_l)) {
+                has_unroll16 = true
+                let body_e = le - 11
+                fast_body.push(Instr.Block { bt: BlockType.Empty }) // $done
+                fast_body.push(Instr.Block { bt: BlockType.Empty }) // $to_tail
+                fast_body.push(Instr.LocalGet { idx: idx_l })
+                fast_body.push(Instr.LocalGet { idx: end_l })
+                fast_body.push(Instr.I64GeU)
+                fast_body.push(Instr.BrIf { depth: 0 })
+                fast_body.push(Instr.LocalGet { idx: end_l })
+                fast_body.push(Instr.LocalGet { idx: idx_l })
+                fast_body.push(Instr.I64Sub)
+                fast_body.push(Instr.I64Const { v: 16 })
+                fast_body.push(Instr.I64LtU)
+                fast_body.push(Instr.BrIf { depth: 0 })
+                fast_body.push(Instr.LocalGet { idx: end_l })
+                fast_body.push(Instr.LocalGet { idx: idx_l })
+                fast_body.push(Instr.I64Sub)
+                fast_body.push(Instr.I64Const { v: 3 })
+                fast_body.push(Instr.I64And)
+                fast_body.push(Instr.I64Eqz)
+                fast_body.push(Instr.I32Eqz)
+                fast_body.push(Instr.BrIf { depth: 0 })
+                // 16-byte unrolled loop (`2× i64.load align=0`: offset=0 & offset=8 -> 4× fewer branches & 2× fewer loads!)
+                fast_body.push(Instr.Loop { bt: BlockType.Empty })
+                for off8 in 0..2u32 {
                     fast_body.push(Instr.LocalGet { idx: ptr_l })
-                    fast_body.push(Instr.I64Load32U { align: 0, offset: 0 })
+                    fast_body.push(Instr.I64Load { align: 0, offset: off8 * 8 })
                     fast_body.push(Instr.LocalSet { idx: w_local })
+                    emit_4byte_from_w(code, ls + 1, body_e, p0, p1, p2, p3, w_local, false, true, mut fast_body)
+                    emit_4byte_from_w(code, ls + 1, body_e, p0, p1, p2, p3, w_local, true, false, mut fast_body)
                 }
-                if q == p0 {
-                    fast_body.push(Instr.LocalGet { idx: w_local })
-                    fast_body.push(Instr.I64Const { v: 255 })
-                    fast_body.push(Instr.I64And)
-                    q += 2
-                    continue
-                }
-                if q == p1 {
-                    fast_body.push(Instr.LocalGet { idx: w_local })
-                    fast_body.push(Instr.I64Const { v: 8 })
-                    fast_body.push(Instr.I64ShrU)
-                    fast_body.push(Instr.I64Const { v: 255 })
-                    fast_body.push(Instr.I64And)
-                    q += 4
-                    continue
-                }
-                if q == p2 {
-                    fast_body.push(Instr.LocalGet { idx: w_local })
-                    fast_body.push(Instr.I64Const { v: 16 })
-                    fast_body.push(Instr.I64ShrU)
-                    fast_body.push(Instr.I64Const { v: 255 })
-                    fast_body.push(Instr.I64And)
-                    q += 4
-                    continue
-                }
-                if q == p3 {
-                    fast_body.push(Instr.LocalGet { idx: w_local })
-                    fast_body.push(Instr.I64Const { v: 24 })
-                    fast_body.push(Instr.I64ShrU)
-                    q += 4
-                    continue
-                }
-                fast_body.push(code[q])
-                q += 1
+                fast_body.push(Instr.LocalGet { idx: ptr_l })
+                fast_body.push(Instr.I32Const { v: 16 })
+                fast_body.push(Instr.I32Add)
+                fast_body.push(Instr.LocalSet { idx: ptr_l })
+                fast_body.push(Instr.LocalGet { idx: idx_l })
+                fast_body.push(Instr.I64Const { v: 16 })
+                fast_body.push(Instr.I64Add)
+                fast_body.push(Instr.LocalTee { idx: idx_l })
+                fast_body.push(Instr.LocalGet { idx: end_l })
+                fast_body.push(Instr.I64Eq)
+                fast_body.push(Instr.BrIf { depth: 2 }) // exact multiple of 16 -> skip tail!
+                fast_body.push(Instr.LocalGet { idx: end_l })
+                fast_body.push(Instr.LocalGet { idx: idx_l })
+                fast_body.push(Instr.I64Sub)
+                fast_body.push(Instr.I64Const { v: 16 })
+                fast_body.push(Instr.I64GeU)
+                fast_body.push(Instr.BrIf { depth: 0 })
+                fast_body.push(Instr.End) // end fast16 loop
+                fast_body.push(Instr.End) // end $to_tail
+            }
+
+            // 4-byte `i64.load32_u` loop (either standalone or 0..12B tail after fast16!)
+            fast_body.push(code[ls])
+            if ins_pc > ls + 1 {
+                for k in (ls + 1)..ins_pc { fast_body.push(code[k]) }
+            }
+            fast_body.push(Instr.LocalGet { idx: ptr_l })
+            fast_body.push(Instr.I64Load32U { align: 0, offset: 0 })
+            fast_body.push(Instr.LocalSet { idx: w_local })
+            emit_4byte_from_w(code, ins_pc, le + 1, p0, p1, p2, p3, w_local, false, false, mut fast_body)
+            if has_unroll16 {
+                fast_body.push(Instr.End) // end $done
             }
 
             if mem_always_lt_4g {
-                // Memory statically proven < 4 GiB -> emit fused loop directly (0 guard!)
                 for k in 0..fast_body.len() {
                     let fop = fast_body[k]
                     if fop is Instr.BrTable { table_idx, default_depth } {
@@ -388,7 +494,6 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
                     }
                 }
             } else {
-                // Dynamic 1-op guard ONCE outside loop: `memory.size 0 < 65536`!
                 out.push(Instr.MemorySize { mem_idx: 0 })
                 out.push(Instr.I32Const { v: 65536 })
                 out.push(Instr.I32LtU)
