@@ -88,93 +88,15 @@ priv fn Cursor.read_u32_leb(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeE
     }
 }
 
-priv fn Cursor.read_i32_leb(mut c: Cursor, data: Vec<u8>) -> i32 fails { DecodeError } {
-    if c.pos >= c.end {
-        fail DecodeError { message: "unexpected end" }
-    }
-    let b0 = data[c.pos]
-    c.pos += 1
-    if b0 < 0x80 {
-        if (b0 & 0x40) != 0 {
-            return (b0.to_u32() | 0xFFFF_FF80u32).to_i32()
-        }
-        return b0.to_i32()
-    }
-    let result: u64 = (b0 & 0x7F).to_u64()
-    let shift: u32 = 7
-    let last_byte: u8 = b0
-    loop (i: u32 = 1) {
-        let b = c.read_u8(data)?
-        last_byte = b
-        if i == 4 {
-            if (b & 0x80) != 0 {
-                fail DecodeError { message: "integer representation too long" }
-            }
-            let sign_and_unused = b & 0x78
-            if sign_and_unused != 0x00 && sign_and_unused != 0x78 {
-                fail DecodeError { message: "integer too large" }
-            }
-            let low = (b & 0x0F).to_u64()
-            result = result | (low << 28)
-            shift = 35
-            break ()
-        }
-        let low = (b & 0x7F).to_u64()
-        result = result | (low << shift.to_u64())
-        shift += 7
-        if (b & 0x80) == 0 {
-            break ()
-        }
-        continue(i + 1)
-    }
-    let masked = result & 0xFFFF_FFFF
-    let one: u64 = 1
-    let signed = if shift < 32 && (last_byte & 0x40) != 0 {
-        masked | (0xFFFF_FFFF & (~((one << shift.to_u64()) - one)))
-    } else {
-        masked
-    }
-    signed.to_u32().to_i32()
-}
-
-priv fn Cursor.read_s33_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeError } {
-    let result: u64 = 0
-    let shift: u32 = 0
-    let last_byte: u8 = 0
-    loop (i: u32 = 0) {
-        let b = c.read_u8(data)?
-        last_byte = b
-        if i == 4 {
-            if (b & 0x80) != 0 {
-                fail DecodeError { message: "integer representation too long" }
-            }
-            let sign_and_unused = b & 0x70
-            if sign_and_unused != 0x00 && sign_and_unused != 0x70 {
-                fail DecodeError { message: "integer too large" }
-            }
-            let low = (b & 0x1F).to_u64()
-            result = result | (low << 28)
-            shift = 33
-            break ()
-        }
-        let low = (b & 0x7F).to_u64()
-        result = result | (low << shift.to_u64())
-        shift += 7
-        if (b & 0x80) == 0 {
-            break ()
-        }
-        continue(i + 1)
-    }
-    let one: u64 = 1
-    let signed = if shift < 64 && (last_byte & 0x40) != 0 {
-        result | (~((one << shift.to_u64()) - one))
-    } else {
-        result
-    }
-    signed.to_i64()
-}
-
-priv fn Cursor.read_i64_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeError } {
+priv fn Cursor.read_signed_leb(
+    mut c: Cursor,
+    data: Vec<u8>,
+    max_idx: u32,
+    check_mask: u8,
+    low_mask: u8,
+    last_shift: u64,
+    final_shift: u32,
+) -> i64 fails { DecodeError } {
     if c.pos >= c.end {
         fail DecodeError { message: "unexpected end" }
     }
@@ -192,20 +114,19 @@ priv fn Cursor.read_i64_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeE
     loop (i: u32 = 1) {
         let b = c.read_u8(data)?
         last_byte = b
-        if i == 9 {
+        if i == max_idx {
             if (b & 0x80) != 0 {
                 fail DecodeError { message: "integer representation too long" }
             }
-            if b != 0x00 && b != 0x7F {
+            let sign_and_unused = b & check_mask
+            if sign_and_unused != 0x00 && sign_and_unused != check_mask {
                 fail DecodeError { message: "integer too large" }
             }
-            let low = (b & 0x01).to_u64()
-            result = result | (low << 63)
-            shift = 70
+            result = result | ((b & low_mask).to_u64() << last_shift)
+            shift = final_shift
             break ()
         }
-        let low = (b & 0x7F).to_u64()
-        result = result | (low << shift.to_u64())
+        result = result | ((b & 0x7F).to_u64() << shift.to_u64())
         shift += 7
         if (b & 0x80) == 0 {
             break ()
@@ -219,6 +140,19 @@ priv fn Cursor.read_i64_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeE
         result
     }
     signed.to_i64()
+}
+
+priv fn Cursor.read_i32_leb(mut c: Cursor, data: Vec<u8>) -> i32 fails { DecodeError } {
+    let v = c.read_signed_leb(data, 4, 0x78, 0x0F, 28, 35)?
+    v.to_u64().to_u32().to_i32()
+}
+
+priv fn Cursor.read_s33_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeError } {
+    c.read_signed_leb(data, 4, 0x70, 0x1F, 28, 33)?
+}
+
+priv fn Cursor.read_i64_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeError } {
+    c.read_signed_leb(data, 9, 0x7F, 0x01, 63, 70)?
 }
 
 priv fn Cursor.read_f32_bits(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeError } {
@@ -976,6 +910,7 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
                     v128_consts: move v128_consts
                     simd_mem: move simd_mem
                     select_types: move select_types
+                    pgo_id: idx
                 })
             }
             c.end = sec_end

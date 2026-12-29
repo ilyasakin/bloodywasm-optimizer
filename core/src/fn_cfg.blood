@@ -1631,18 +1631,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
 
         let op = code[i]
         match op {
-            Instr.Block { bt } => {
-                let (params, results) = fast_block_arity(at, bt)
-                if !poly_stack[top_i] {
-                    if height_stack[top_i] >= params.to_i32() { height_stack[top_i] -= params.to_i32() }
-                    else { height_stack[top_i] = -1 }
-                }
-                param_stack.push(params)
-                res_stack.push(results)
-                height_stack.push(params.to_i32())
-                poly_stack.push(false)
-            }
-            Instr.Loop { bt } => {
+            Instr.Block { bt } | Instr.Loop { bt } => {
                 let (params, results) = fast_block_arity(at, bt)
                 if !poly_stack[top_i] {
                     if height_stack[top_i] >= params.to_i32() { height_stack[top_i] -= params.to_i32() }
@@ -1680,12 +1669,8 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
                     }
                 }
             }
-            Instr.Br { .. } => { poly_stack[top_i] = true }
-            Instr.Return => { poly_stack[top_i] = true }
-            Instr.ReturnCall { .. } => { poly_stack[top_i] = true }
-            Instr.ReturnCallIndirect { .. } => { poly_stack[top_i] = true }
-            Instr.Unreachable => { poly_stack[top_i] = true }
-            Instr.BrTable { .. } => { poly_stack[top_i] = true }
+            Instr.Br { .. } | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+            | Instr.Unreachable | Instr.BrTable { .. } => { poly_stack[top_i] = true }
             Instr.BrIf { .. } => {
                 if !poly_stack[top_i] {
                     if height_stack[top_i] >= 1 { height_stack[top_i] -= 1 }
@@ -1903,9 +1888,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
         }
         let op = code[i]
         match op {
-            Instr.Block { .. } => { d += 1; out.push(op) }
-            Instr.Loop { .. } => { d += 1; out.push(op) }
-            Instr.If { .. } => { d += 1; out.push(op) }
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => { d += 1; out.push(op) }
             Instr.End => {
                 if d > 0 { d -= 1 }
                 out.push(op)
@@ -2449,56 +2432,87 @@ priv fn longest_balanced_suffix(
     best
 }
 
-priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
+priv fn apply_hoist_edits(mut func: FuncBody, del_pc: Vec<bool>, hoist_start: Vec<u32>, hoist_len: Vec<u32>) {
     let code = func.code
     let n = code.len()
-    if n < 8 { return false }
-    let bmap = compute_block_map(code)
-
-    // Precompute whether any branch inside an If/Else targets that If!
-    let targets_if: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { targets_if.push(false) }
-    let open_pcs: Vec<u32> = []
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
     for i in 0..n {
+        if del_pc[i] { continue }
+        out.push(code[i])
+        let hl = hoist_len[i].to_u64()
+        if hl > 0 {
+            let hs = hoist_start[i].to_u64()
+            for k in 0..hl { out.push(code[hs + k]) }
+        }
+    }
+    func.code = move out
+}
+
+// Single shared branch-target scanner for both `cfg_code_fold_if_else` and `cfg_code_fold_block_tails`!
+priv fn scan_ctrl_br_targets(
+    func: FuncBody,
+    mut has_cond_or_any: Vec<bool>,
+    mut br_count: Vec<u32>,
+    mut br_src_blk: Vec<u32>,
+    count_uncond_blocks: bool,
+) {
+    let code = func.code
+    let open_pcs: Vec<u32> = []
+    for i in 0..code.len() {
         let op = code[i]
         match op {
-            Instr.Block { .. } => open_pcs.push(i.to_u32())
-            Instr.Loop { .. } => open_pcs.push(i.to_u32())
-            Instr.If { .. } => open_pcs.push(i.to_u32())
-            Instr.End => {
-                if !open_pcs.is_empty() { let _ = pop_u32(mut open_pcs) }
-            }
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => open_pcs.push(i.to_u32())
+            Instr.End => { if !open_pcs.is_empty() { let _ = pop_u32(mut open_pcs) } }
             Instr.Br { depth } => {
                 if depth.to_u64() < open_pcs.len() {
                     let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
-                    targets_if[tgt] = true
+                    if count_uncond_blocks {
+                        if code[tgt] == (Instr.Block { bt: BlockType.Empty }) {
+                            br_count[tgt] += 1
+                            br_src_blk[i] = tgt.to_u32()
+                        }
+                    } else {
+                        has_cond_or_any[tgt] = true
+                    }
                 }
             }
             Instr.BrIf { depth } => {
                 if depth.to_u64() < open_pcs.len() {
                     let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
-                    targets_if[tgt] = true
+                    has_cond_or_any[tgt] = true
                 }
             }
             Instr.BrTable { table_idx, default_depth } => {
                 if default_depth.to_u64() < open_pcs.len() {
                     let tgt = open_pcs[open_pcs.len() - 1 - default_depth.to_u64()].to_u64()
-                    targets_if[tgt] = true
+                    has_cond_or_any[tgt] = true
                 }
                 let tbl = func.br_tables[table_idx.to_u64()]
                 for j in 0..tbl.len() {
                     let d = tbl[j].to_u64()
                     if d < open_pcs.len() {
                         let tgt = open_pcs[open_pcs.len() - 1 - d].to_u64()
-                        targets_if[tgt] = true
+                        has_cond_or_any[tgt] = true
                     }
                 }
             }
             _ => ()
         }
     }
+}
 
-    // Collect non-overlapping innermost-compatible If/Else suffix hoists!
+priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 8 { return false }
+    let bmap = compute_block_map(code)
+
+    let targets_if: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { targets_if.push(false) }
+    let dummy_cnt: Vec<u32> = []
+    let dummy_src: Vec<u32> = []
+    scan_ctrl_br_targets(func, mut targets_if, mut dummy_cnt, mut dummy_src, false)
+
     let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
     let hoist_start: Vec<u32> = Vec.with_capacity<u32>(n)
     let hoist_len: Vec<u32> = Vec.with_capacity<u32>(n)
@@ -2528,7 +2542,6 @@ priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
         if t_len == 0 || e_len == 0 { continue }
         let max_m = if t_len < e_len { t_len } else { e_len }
         let cap = if max_m > 24 { 24 } else { max_m }
-        // For Value If, must leave at least 1 op in both arms!
         let eff_cap = if !is_empty && cap == max_m { cap - 1 } else { cap }
         if eff_cap == 0 { continue }
         let common: u64 = 0
@@ -2554,19 +2567,7 @@ priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
     }
 
     if !changed { return false }
-    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
-    for i in 0..n {
-        if del_pc[i] { continue }
-        out.push(code[i])
-        let hl = hoist_len[i].to_u64()
-        if hl > 0 {
-            let hs = hoist_start[i].to_u64()
-            for k in 0..hl {
-                out.push(code[hs + k])
-            }
-        }
-    }
-    func.code = move out
+    apply_hoist_edits(mut func, del_pc, hoist_start, hoist_len)
     true
 }
 
@@ -2576,57 +2577,15 @@ priv fn cfg_code_fold_block_tails(mut func: FuncBody, at: ArityTables) -> bool {
     if n < 10 { return false }
     let bmap = compute_block_map(code)
 
-    // Collect incoming unconditional `Br` sites per `Block { Empty }`; reject any with `BrIf`/`BrTable`!
     let has_cond_br: Vec<bool> = Vec.with_capacity<bool>(n)
     let br_count: Vec<u32> = Vec.with_capacity<u32>(n)
-    let br_src_blk: Vec<u32> = Vec.with_capacity<u32>(n) // for each Br pc, which Block pc it targets
+    let br_src_blk: Vec<u32> = Vec.with_capacity<u32>(n)
     for _ in 0..n {
         has_cond_br.push(false)
         br_count.push(0)
         br_src_blk.push(NO_INDEX)
     }
-    let open_pcs: Vec<u32> = []
-    for i in 0..n {
-        let op = code[i]
-        match op {
-            Instr.Block { .. } => open_pcs.push(i.to_u32())
-            Instr.Loop { .. } => open_pcs.push(i.to_u32())
-            Instr.If { .. } => open_pcs.push(i.to_u32())
-            Instr.End => {
-                if !open_pcs.is_empty() { let _ = pop_u32(mut open_pcs) }
-            }
-            Instr.Br { depth } => {
-                if depth.to_u64() < open_pcs.len() {
-                    let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
-                    if code[tgt] == (Instr.Block { bt: BlockType.Empty }) {
-                        br_count[tgt] += 1
-                        br_src_blk[i] = tgt.to_u32()
-                    }
-                }
-            }
-            Instr.BrIf { depth } => {
-                if depth.to_u64() < open_pcs.len() {
-                    let tgt = open_pcs[open_pcs.len() - 1 - depth.to_u64()].to_u64()
-                    has_cond_br[tgt] = true
-                }
-            }
-            Instr.BrTable { table_idx, default_depth } => {
-                if default_depth.to_u64() < open_pcs.len() {
-                    let tgt = open_pcs[open_pcs.len() - 1 - default_depth.to_u64()].to_u64()
-                    has_cond_br[tgt] = true
-                }
-                let tbl = func.br_tables[table_idx.to_u64()]
-                for j in 0..tbl.len() {
-                    let d = tbl[j].to_u64()
-                    if d < open_pcs.len() {
-                        let tgt = open_pcs[open_pcs.len() - 1 - d].to_u64()
-                        has_cond_br[tgt] = true
-                    }
-                }
-            }
-            _ => ()
-        }
-    }
+    scan_ctrl_br_targets(func, mut has_cond_br, mut br_count, mut br_src_blk, true)
 
     let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
     let hoist_start: Vec<u32> = Vec.with_capacity<u32>(n)
@@ -2660,7 +2619,6 @@ priv fn cfg_code_fold_block_tails(mut func: FuncBody, at: ArityTables) -> bool {
         if fall_reach { ends_buf.push(ep) }
         if ends_buf.len() < 2 { continue }
 
-        // Compute longest common non-control suffix across ALL incoming ends
         let ref_end = ends_buf[0]
         let common: u64 = 0
         while common < 20 {
@@ -2682,9 +2640,7 @@ priv fn cfg_code_fold_block_tails(mut func: FuncBody, at: ArityTables) -> bool {
         if best > 0 {
             for e in 0..ends_buf.len() {
                 let ee = ends_buf[e]
-                for k in 0..best {
-                    del_pc[ee - 1 - k] = true
-                }
+                for k in 0..best { del_pc[ee - 1 - k] = true }
             }
             hoist_start[ep] = (ref_end - best).to_u32()
             hoist_len[ep] = best.to_u32()
@@ -2693,19 +2649,7 @@ priv fn cfg_code_fold_block_tails(mut func: FuncBody, at: ArityTables) -> bool {
     }
 
     if !changed { return false }
-    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
-    for i in 0..n {
-        if del_pc[i] { continue }
-        out.push(code[i])
-        let hl = hoist_len[i].to_u64()
-        if hl > 0 {
-            let hs = hoist_start[i].to_u64()
-            for k in 0..hl {
-                out.push(code[hs + k])
-            }
-        }
-    }
-    func.code = move out
+    apply_hoist_edits(mut func, del_pc, hoist_start, hoist_len)
     true
 }
 

@@ -897,3 +897,218 @@ test "mod v6 sa-lcp const-wildcard outlining extracts repeated sequence differin
     let after = measure_module_bytes(m)
     assert after < before
 }
+
+test "mod v7 table-demanded dce strips dead table island while preserving oob elem trap" {
+    // Part A: Unreachable internal table + active in-bounds elem + dead func -> all stripped!
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [], results: [ValType.I32] })
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 42 }, Instr.End]))
+    m.funcs.push(make_func(0, [], [Instr.I32Const { v: 99 }, Instr.End]))
+    m.tables.push(TableType { elem_type: ValType.FuncRef, limits: Limits { min: 2, max: .Some(2) } })
+    m.elems.push(ElemSegment {
+        mode: ElemMode.Active
+        table_idx: 0
+        offset_expr: [Instr.I32Const { v: 0 }, Instr.End]
+        elem_type: ValType.FuncRef
+        use_exprs: false
+        func_idxs: [1]
+        init_exprs: []
+    })
+    m.exports.push(ExportEntry { name: "main", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_module_dce(mut m)
+    assert ch
+    assert m.funcs.len() == 1
+    assert m.tables.is_empty()
+    assert m.elems.is_empty()
+
+    // Part B: OOB active elem MUST be preserved so instantiation trap is never lost!
+    let m2 = empty_test_module()
+    m2.types.push(FuncType { params: [], results: [ValType.I32] })
+    m2.funcs.push(make_func(0, [], [Instr.I32Const { v: 42 }, Instr.End]))
+    m2.funcs.push(make_func(0, [], [Instr.I32Const { v: 99 }, Instr.End]))
+    m2.tables.push(TableType { elem_type: ValType.FuncRef, limits: Limits { min: 2, max: .Some(2) } })
+    m2.elems.push(ElemSegment {
+        mode: ElemMode.Active
+        table_idx: 0
+        offset_expr: [Instr.I32Const { v: 5 }, Instr.End]
+        elem_type: ValType.FuncRef
+        use_exprs: false
+        func_idxs: [1]
+        init_exprs: []
+    })
+    m2.exports.push(ExportEntry { name: "main", kind: ExportKind.Func, index: 0 })
+
+    let _ = pass_module_dce(mut m2)
+    assert m2.tables.len() == 1
+    assert m2.elems.len() == 1
+    assert m2.funcs.len() == 2
+}
+
+test "mod v7 gufa global-effects eliminates dead pure call and propagates constant param" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [], results: [ValType.I32] }) // 1
+    // func 0: internal pure helper (param 0 always called with 7!)
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 10 }, Instr.I32Add, Instr.End
+    ]))
+    // func 1: exported caller calling func 0(7); drop; func 0(7)
+    m.funcs.push(make_func(1, [], [
+        Instr.I32Const { v: 7 }, Instr.Call { func_idx: 0 }, Instr.Drop,
+        Instr.I32Const { v: 7 }, Instr.Call { func_idx: 0 }, Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_gufa_and_global_effects(mut m, OptLevel.Oz)
+    assert ch
+    // Constant param 7 was propagated into func 0
+    assert m.funcs[0].code[0] == (Instr.I32Const { v: 7 })
+    // Dead pure `call 0; drop` was eliminated (only 1 Call remains in func 1!)
+    let call_cnt: u32 = 0
+    for pc in 0..m.funcs[1].code.len() {
+        if m.funcs[1].code[pc] is Instr.Call { .. } { call_cnt += 1 }
+    }
+    assert call_cnt == 1
+}
+
+test "mod v7 bolt polymorphic pgo top-2 icp promotes hot targets idempotently" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 1
+    // 3 funcs in closed table 0 (too many for static 2-target ICP, so PGO drives it!)
+    for k in 1..4i32 {
+        m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: k }, Instr.I32Add, Instr.End]))
+    }
+    let dispatch = make_func(1, [], [
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 },
+        Instr.CallIndirect { type_idx: 0, table_idx: 0 }, Instr.End
+    ])
+    dispatch.pgo_id = 3
+    m.funcs.push(move dispatch)
+    m.tables.push(TableType { elem_type: ValType.FuncRef, limits: Limits { min: 3, max: .Some(3) } })
+    m.elems.push(ElemSegment {
+        mode: ElemMode.Active
+        table_idx: 0
+        offset_expr: [Instr.I32Const { v: 0 }, Instr.End]
+        elem_type: ValType.FuncRef
+        use_exprs: false
+        func_idxs: [0, 1, 2]
+        init_exprs: []
+    })
+    m.exports.push(ExportEntry { name: "disp", kind: ExportKind.Func, index: 3 })
+
+    let pgo = PgoProfile {
+        func_counts: [10, 5, 80, 100]
+        icp_sites: [PgoIcpSite {
+            func_idx: 3
+            site_ord: 0
+            top1_slot: 2
+            top1_hits: 75
+            top2_slot: 0
+            top2_hits: 25
+            total_hits: 100
+        }]
+        branch_counts: []
+    }
+
+    let ch1 = pass_devirt_with_pgo(mut m, OptLevel.O2, pgo)
+    assert ch1
+    // Must contain direct Call 2 and Call 0 plus exact fallback CallIndirect
+    let saw_c2 = false
+    let saw_c0 = false
+    let saw_ci = false
+    for pc in 0..m.funcs[3].code.len() {
+        match m.funcs[3].code[pc] {
+            Instr.Call { func_idx: 2 } => saw_c2 = true
+            Instr.Call { func_idx: 0 } => saw_c0 = true
+            Instr.CallIndirect { .. } => saw_ci = true
+            _ => ()
+        }
+    }
+    assert saw_c2 && saw_c0 && saw_ci
+    // Second invocation must be 100% idempotent
+    let ch2 = pass_devirt_with_pgo(mut m, OptLevel.O2, pgo)
+    assert !ch2
+}
+
+priv fn push_u32_le_test(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+    out.push(((v >> 16) & 0xFF).to_u8())
+    out.push(((v >> 24) & 0xFF).to_u8())
+}
+
+test "mod v7 auto-pgo instrument zero-import and bpgo binary codec roundtrip" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 0 },
+        Instr.CallIndirect { type_idx: 0, table_idx: 0 }, Instr.End
+    ]))
+    m.tables.push(TableType { elem_type: ValType.FuncRef, limits: Limits { min: 1, max: .Some(1) } })
+    m.elems.push(ElemSegment {
+        mode: ElemMode.Active
+        table_idx: 0
+        offset_expr: [Instr.I32Const { v: 0 }, Instr.End]
+        elem_type: ValType.FuncRef
+        use_exprs: false
+        func_idxs: [0]
+        init_exprs: []
+    })
+    m.exports.push(ExportEntry { name: "go", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_pgo_instrument(mut m)
+    assert ch
+    assert m.imports.is_empty()
+    // Original funcs 0..1 preserved at 0..1; 1 ICP helper + ptr + len appended after!
+    assert m.funcs.len() == 5
+    let has_ptr = false
+    let has_len = false
+    let has_mem = false
+    for i in 0..m.exports.len() {
+        if m.exports[i].name == "__bwo_pgo_ptr" { has_ptr = true }
+        if m.exports[i].name == "__bwo_pgo_len" { has_len = true }
+        if m.exports[i].name == "memory" { has_mem = true }
+    }
+    assert has_ptr && has_len && has_mem
+
+    // Encode + re-decode roundtrip must succeed cleanly
+    let enc = encode_module(m)
+    let dec_ok = try {
+        let _ = decode_module(enc)?
+        true
+    } catch {
+        DecodeError { .. } => false
+    }
+    assert dec_ok
+
+    // BPGO v1 binary codec roundtrip
+    let buf: Vec<u8> = []
+    push_u32_le_test(mut buf, 0x4F47_5042) // "BPGO"
+    push_u32_le_test(mut buf, 1) // version
+    push_u32_le_test(mut buf, 2) // n_funcs
+    push_u32_le_test(mut buf, 1) // n_icp
+    // func 0 count = 1234, func 1 count = 0
+    push_u32_le_test(mut buf, 1234); push_u32_le_test(mut buf, 0)
+    push_u32_le_test(mut buf, 0); push_u32_le_test(mut buf, 0)
+    // icp record 0: di=1, site_ord=0, top1_slot=0, top1_hits=50, top2_slot=2, top2_hits=10, total=60, reserved=0
+    push_u32_le_test(mut buf, 1)
+    push_u32_le_test(mut buf, 0)
+    push_u32_le_test(mut buf, 0)
+    push_u32_le_test(mut buf, 50)
+    push_u32_le_test(mut buf, 2)
+    push_u32_le_test(mut buf, 10)
+    push_u32_le_test(mut buf, 60)
+    push_u32_le_test(mut buf, 0)
+
+    let pgo = decode_pgo_profile(buf)
+    assert pgo.func_counts.len() == 2
+    assert pgo.func_counts[0] == 1234
+    assert pgo.func_counts[1] == 0
+    assert pgo.icp_sites.len() == 1
+    assert pgo.icp_sites[0].func_idx == 1
+    assert pgo.icp_sites[0].top1_hits == 50
+    assert pgo.icp_sites[0].total_hits == 60
+}

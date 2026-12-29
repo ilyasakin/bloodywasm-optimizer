@@ -153,19 +153,36 @@ priv fn pass_hot_cold_split_scan_func(
     }
 }
 
-pub fn pass_hot_cold_split(mut m: Module, level: OptLevel) -> bool {
+pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
     if level != OptLevel.O2 && level != OptLevel.O3 {
         return false
     }
     let n_funcs = m.funcs.len()
     if n_funcs == 0 { return false }
     let num_imp = m.num_imported_funcs()
+    let has_pgo = !pgo.func_counts.is_empty()
 
     let cands: Vec<ColdSplitCand> = []
     for fi in 0..n_funcs {
-        // Only split cold traps out of non-trivial functions (avoid touching tiny helpers)
+        // Under PGO, skip functions that had 0 runtime calls (already cold!)
+        let pgo_fc: u64 = if has_pgo {
+            match pgo_func_count(m.funcs[fi], pgo) {
+                .Some(c) => c
+                .None => 0u64
+            }
+        } else {
+            1u64
+        }
+        if has_pgo && pgo_fc == 0 { continue }
         if m.funcs[fi].code.len() >= 32 {
+            let before_n = cands.len()
             pass_hot_cold_split_scan_func(m, fi, mut cands)
+            if has_pgo {
+                let fc = if pgo_fc > 65536u64 { 65536u64 } else { pgo_fc }
+                for ci in before_n..cands.len() {
+                    cands[ci].score = cands[ci].score * fc
+                }
+            }
         }
     }
     if cands.is_empty() { return false }
@@ -294,4 +311,8 @@ pub fn pass_hot_cold_split(mut m: Module, level: OptLevel) -> bool {
     }
 
     true
+}
+
+pub fn pass_hot_cold_split(mut m: Module, level: OptLevel) -> bool {
+    pass_hot_cold_split_pgo(mut m, level, empty_pgo_profile())
 }

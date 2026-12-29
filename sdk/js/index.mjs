@@ -32,6 +32,7 @@ const LEVEL_TO_CODE = Object.freeze({
 // Bit 9 (0x200): OPTIMIZE_FOR_WIRE (--optimize-for-wire)
 // Bit 10 (0x400): ENABLE_TAIL_CALL (--enable-tail-call)
 // Bit 11 (0x800): TRAPS_NEVER_HAPPEN (--traps-never-happen / --assume-no-traps; opt-in)
+// Bit 12 (0x1000): PGO_INSTRUMENT (--pgo-instrument; zero-import Auto-PGO)
 const FLAG_CONVERGE = 1 << 3;
 const FLAG_STRIP_DEBUG = 1 << 4;
 const FLAG_STRIP_PRODUCERS = 1 << 5;
@@ -41,6 +42,7 @@ const FLAG_KEEP_DEBUG = 1 << 8;
 const FLAG_OPTIMIZE_FOR_WIRE = 1 << 9;
 const FLAG_ENABLE_TAIL_CALL = 1 << 10;
 const FLAG_TRAPS_NEVER_HAPPEN = 1 << 11;
+const FLAG_PGO_INSTRUMENT = 1 << 12;
 
 const WASM_SECTION_NAMES = Object.freeze({
   0: 'Custom',
@@ -123,6 +125,11 @@ function normalizeOptimizeOptions(options = {}) {
   const optimizeForWire = Boolean(options.optimizeForWire);
   const enableTailCall = Boolean(options.enableTailCall);
   const trapsNeverHappen = Boolean(options.trapsNeverHappen);
+  const pgoInstrument = Boolean(options.pgoInstrument);
+  const pgoProfile =
+    options.pgoProfile !== undefined && options.pgoProfile !== null
+      ? toUint8Array(options.pgoProfile)
+      : null;
 
   let flags = LEVEL_TO_CODE[level];
   if (converge) flags |= FLAG_CONVERGE;
@@ -137,6 +144,7 @@ function normalizeOptimizeOptions(options = {}) {
   if (optimizeForWire) flags |= FLAG_OPTIMIZE_FOR_WIRE;
   if (enableTailCall) flags |= FLAG_ENABLE_TAIL_CALL;
   if (trapsNeverHappen) flags |= FLAG_TRAPS_NEVER_HAPPEN;
+  if (pgoInstrument) flags |= FLAG_PGO_INSTRUMENT;
 
   return {
     level,
@@ -148,6 +156,8 @@ function normalizeOptimizeOptions(options = {}) {
     optimizeForWire,
     enableTailCall,
     trapsNeverHappen,
+    pgoInstrument,
+    pgoProfile,
     flags,
   };
 }
@@ -658,8 +668,28 @@ export class BloodyWasmOptimizer {
     const t0 = nowMs();
 
     let inSlice = { ptr: 0, len: 0 };
+    let pgoSlice = { ptr: 0, len: 0 };
+    let pgoProfileSet = false;
     let trapped = false;
     try {
+      if (opts.pgoProfile && opts.pgoProfile.byteLength > 0) {
+        if (typeof this._e.set_pgo_profile !== 'function') {
+          throw new BloodyWasmOptimizerError(
+            'bloodywasm-optimizer.wasm does not export set_pgo_profile (v7.0+ ABI required)'
+          );
+        }
+        pgoSlice = this._writeBytes(opts.pgoProfile);
+        const prc = Number(this._e.set_pgo_profile(this._handle, pgoSlice.ptr, pgoSlice.len));
+        this._dealloc(pgoSlice.ptr, pgoSlice.len);
+        pgoSlice = { ptr: 0, len: 0 };
+        if (prc < 0) {
+          throw new BloodyWasmOptimizerError(`set_pgo_profile failed with code ${prc}`, {
+            code: prc,
+          });
+        }
+        pgoProfileSet = true;
+      }
+
       inSlice = this._writeBytes(bytes);
       const rc = Number(this._e.optimize_wasm(this._handle, inSlice.ptr, inSlice.len, opts.flags));
       if (rc < 0) {
@@ -762,6 +792,16 @@ export class BloodyWasmOptimizer {
       throw err;
     } finally {
       if (!trapped) {
+        if (pgoSlice.ptr !== 0) {
+          this._dealloc(pgoSlice.ptr, pgoSlice.len);
+        }
+        if (pgoProfileSet && typeof this._e.clear_pgo_profile === 'function') {
+          try {
+            this._e.clear_pgo_profile(this._handle);
+          } catch {
+            // Ignore cleanup failure if handle is already torn down
+          }
+        }
         this._dealloc(inSlice.ptr, inSlice.len);
       }
     }
@@ -968,10 +1008,64 @@ export async function inspectWasm(bytes, options = {}) {
   return optimizer.inspect(bytes, options);
 }
 
+/**
+ * Extract the collected zero-import Auto-PGO `.bwo-pgo` profile buffer from an
+ * executed WebAssembly instance instrumented with `{ pgoInstrument: true }`.
+ *
+ * Reads `__bwo_pgo_ptr()` and `__bwo_pgo_len()` out of the instance's exported
+ * linear memory and returns an independent `Uint8Array` copy ready to pass to
+ * `optimize(..., { pgoProfile })`.
+ *
+ * @param {WebAssembly.Instance | WebAssembly.Exports} instanceOrExports
+ * @returns {Uint8Array}
+ */
+export function readPgoProfile(instanceOrExports) {
+  const exports =
+    instanceOrExports instanceof WebAssembly.Instance
+      ? instanceOrExports.exports
+      : instanceOrExports;
+  if (!exports || typeof exports !== 'object') {
+    throw new TypeError('Expected a WebAssembly.Instance or WebAssembly.Exports object');
+  }
+  const ptrFn = exports.__bwo_pgo_ptr;
+  const lenFn = exports.__bwo_pgo_len;
+  if (typeof ptrFn !== 'function' || typeof lenFn !== 'function') {
+    throw new BloodyWasmOptimizerError(
+      'Instrumented Wasm instance is missing __bwo_pgo_ptr() / __bwo_pgo_len() exports'
+    );
+  }
+  let memory = exports.memory;
+  if (!(memory instanceof WebAssembly.Memory)) {
+    for (const val of Object.values(exports)) {
+      if (val instanceof WebAssembly.Memory) {
+        memory = val;
+        break;
+      }
+    }
+  }
+  if (!(memory instanceof WebAssembly.Memory)) {
+    throw new BloodyWasmOptimizerError(
+      'Instrumented Wasm instance does not export WebAssembly.Memory'
+    );
+  }
+  const ptr = Number(ptrFn()) >>> 0;
+  const len = Number(lenFn()) >>> 0;
+  if (len === 0) {
+    return new Uint8Array(0);
+  }
+  if (ptr + len > memory.buffer.byteLength) {
+    throw new BloodyWasmOptimizerError(
+      `Invalid PGO profile slice [${ptr}..${ptr + len}) exceeds memory size ${memory.buffer.byteLength}`
+    );
+  }
+  return new Uint8Array(memory.buffer, ptr, len).slice();
+}
+
 export default {
   createOptimizer,
   optimizeWasm,
   inspectWasm,
+  readPgoProfile,
   BloodyWasmOptimizer,
   BloodyWasmOptimizerError,
   OPTIMIZATION_LEVELS,

@@ -114,6 +114,21 @@ pub fn section_id_name(id: u8) -> str {
     }
 }
 
+priv fn read_raw_leb_u32(bytes: Vec<u8>, mut pos: u64, end: u64) -> (bool, u64) {
+    let val: u64 = 0
+    let shift: u64 = 0
+    while pos < end && shift < 35 {
+        let b = bytes[pos]
+        pos += 1
+        val = val | ((b & 0x7F).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            return (true, val)
+        }
+        shift += 7
+    }
+    (false, val)
+}
+
 // Fast raw section scanner on input bytes so `sections_before` reflects exact raw input bytes
 // (including non-minimal LEB128 padding before optimization!).
 pub fn scan_raw_sections(bytes: Vec<u8>) -> Vec<SectionStat> {
@@ -127,20 +142,7 @@ pub fn scan_raw_sections(bytes: Vec<u8>) -> Vec<SectionStat> {
         let start_pos = pos
         let sec_id = bytes[pos]
         pos += 1
-        // Read u32 LEB128 section size
-        let size: u64 = 0
-        let shift: u64 = 0
-        let ok = false
-        while pos < n && shift < 35 {
-            let b = bytes[pos]
-            pos += 1
-            size = size | ((b & 0x7F).to_u64() << shift)
-            if (b & 0x80) == 0 {
-                ok = true
-                break
-            }
-            shift += 7
-        }
+        let (ok, size) = read_raw_leb_u32(bytes, mut pos, n)
         if !ok || size > n - pos {
             break
         }
@@ -149,21 +151,8 @@ pub fn scan_raw_sections(bytes: Vec<u8>) -> Vec<SectionStat> {
         let name = section_id_name(sec_id)
         let count: u32 = 0
         if sec_id == 0 {
-            // Read custom section name length + bytes
             let p = payload_start
-            let nlen: u64 = 0
-            let sh: u64 = 0
-            let nok = false
-            while p < sec_end && sh < 35 {
-                let b = bytes[p]
-                p += 1
-                nlen = nlen | ((b & 0x7F).to_u64() << sh)
-                if (b & 0x80) == 0 {
-                    nok = true
-                    break
-                }
-                sh += 7
-            }
+            let (nok, nlen) = read_raw_leb_u32(bytes, mut p, sec_end)
             if nok && nlen <= sec_end - p {
                 let nb = Vec.with_capacity<u8>(nlen)
                 for k in p..(p + nlen) {
@@ -177,18 +166,8 @@ pub fn scan_raw_sections(bytes: Vec<u8>) -> Vec<SectionStat> {
             count = 1
         } else if payload_start < sec_end {
             let p = payload_start
-            let cnt: u32 = 0
-            let sh: u32 = 0
-            while p < sec_end && sh < 35 {
-                let b = bytes[p]
-                p += 1
-                cnt = cnt | ((b & 0x7F).to_u32() << sh)
-                if (b & 0x80) == 0 {
-                    break
-                }
-                sh += 7
-            }
-            count = cnt
+            let (_, cnt) = read_raw_leb_u32(bytes, mut p, sec_end)
+            count = cnt.to_u32()
         }
         out.push(SectionStat {
             id: sec_id

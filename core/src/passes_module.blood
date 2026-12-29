@@ -31,6 +31,7 @@ pub fn clone_func_body(f: FuncBody) -> FuncBody {
         v128_consts: f.v128_consts.clone()
         simd_mem: f.simd_mem.clone()
         select_types: move st
+        pgo_id: f.pgo_id
     }
 }
 
@@ -497,17 +498,52 @@ pub fn pass_module_dce(mut m: Module) -> bool {
         mark_func_live(s, num_imp_funcs, mut func_live, mut func_wl)
     }
 
-    // Root 3: Active element segments (preserve instantiation effects & table init traps!)
+    // Root 3: Active element segments that MUST be kept for instantiation effects/traps
+    // (imported table, non-constant offset, or potentially OOB). In-bounds active elems on
+    // internal non-exported tables are deferred to the monotone fixpoint: only marked live
+    // if a reachable function actually observes that table (eliminates dead Rust core::fmt islands!).
     for i in 0..n_elems {
-        if m.elems[i].mode == ElemMode.Active {
-            mark_elem_live(i.to_u32(), mut elem_live, mut elem_wl)
+        let el = m.elems[i]
+        if el.mode == ElemMode.Active {
+            let must_keep = true
+            if el.table_idx >= num_imp_tables {
+                let td = (el.table_idx - num_imp_tables).to_u64()
+                if td < n_tables && el.offset_expr.len() == 2 && el.offset_expr[1] == Instr.End {
+                    if el.offset_expr[0] is Instr.I32Const { v } {
+                        let el_len = if !el.func_idxs.is_empty() { el.func_idxs.len() } else { el.init_exprs.len() }
+                        if v >= 0 && v.to_u64() + el_len <= m.tables[td].limits.min.to_u64() {
+                            must_keep = false
+                        }
+                    }
+                }
+            }
+            if must_keep {
+                mark_elem_live(i.to_u32(), mut elem_live, mut elem_wl)
+            }
         }
     }
 
-    // Root 4: Active data segments (preserve instantiation effects & OOB memory traps!)
+    // Root 4: Active data segments that MUST be kept for instantiation effects/traps
+    // (imported memory, non-constant offset, or potentially OOB). In-bounds active data on
+    // internal unobserved memories is deferred to the monotone fixpoint!
     for i in 0..n_data {
-        if !m.data[i].passive {
-            mark_data_live(i.to_u32(), mut data_live, mut data_wl)
+        let d = m.data[i]
+        if !d.passive {
+            let must_keep = true
+            if d.mem_idx >= num_imp_mems {
+                let md = (d.mem_idx - num_imp_mems).to_u64()
+                if md < n_mems && d.offset_expr.len() == 2 && d.offset_expr[1] == Instr.End {
+                    if d.offset_expr[0] is Instr.I32Const { v } {
+                        let mem_bytes = m.memories[md].min.to_u64() * 65536u64
+                        if v >= 0 && v.to_u64() + d.bytes.len() <= mem_bytes {
+                            must_keep = false
+                        }
+                    }
+                }
+            }
+            if must_keep {
+                mark_data_live(i.to_u32(), mut data_live, mut data_wl)
+            }
         }
     }
 
@@ -673,9 +709,35 @@ pub fn pass_module_dce(mut m: Module) -> bool {
             }
         }
 
+        // Monotone table/memory demand: activate deferred in-bounds active elems/data
+        // once their target internal table/memory becomes live!
+        let added_decl = false
+        for i in 0..n_elems {
+            if !elem_live[i] && m.elems[i].mode == ElemMode.Active {
+                let ti = m.elems[i].table_idx
+                if ti >= num_imp_tables {
+                    let td = (ti - num_imp_tables).to_u64()
+                    if td < n_tables && table_live[td] {
+                        mark_elem_live(i.to_u32(), mut elem_live, mut elem_wl)
+                        added_decl = true
+                    }
+                }
+            }
+        }
+        for i in 0..n_data {
+            if !data_live[i] && !m.data[i].passive {
+                let mi = m.data[i].mem_idx
+                if mi >= num_imp_mems {
+                    let md = (mi - num_imp_mems).to_u64()
+                    if md < n_mems && mem_live[md] {
+                        mark_data_live(i.to_u32(), mut data_live, mut data_wl)
+                        added_decl = true
+                    }
+                }
+            }
+        }
         // Preserve declarative elem segments that declare any live `ref.func` target
         // and feed their referenced functions back into the worklist!
-        let added_decl = false
         for i in 0..n_elems {
             if !elem_live[i] && m.elems[i].mode == ElemMode.Declarative {
                 let el = m.elems[i]

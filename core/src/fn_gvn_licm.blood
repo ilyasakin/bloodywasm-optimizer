@@ -12,103 +12,23 @@ priv fn pop_g(mut v: Vec<Instr>) -> Instr {
 
 priv fn is_gvn_ctrl(op: Instr) -> bool {
     match op {
-        Instr.Block { .. } => true
-        Instr.Loop { .. } => true
-        Instr.If { .. } => true
-        Instr.Else => true
-        Instr.End => true
-        Instr.Br { .. } => true
-        Instr.BrIf { .. } => true
-        Instr.BrTable { .. } => true
-        Instr.Return => true
-        Instr.ReturnCall { .. } => true
-        Instr.ReturnCallIndirect { .. } => true
-        Instr.Unreachable => true
+        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
+        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
+        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+        | Instr.Unreachable => true
         _ => false
     }
 }
 
 priv fn is_pure_value_binop(op: Instr) -> bool {
-    match op {
-        Instr.I32Add => true
-        Instr.I32Sub => true
-        Instr.I32Mul => true
-        Instr.I32And => true
-        Instr.I32Or => true
-        Instr.I32Xor => true
-        Instr.I32Shl => true
-        Instr.I32ShrS => true
-        Instr.I32ShrU => true
-        Instr.I32Rotl => true
-        Instr.I32Rotr => true
-        Instr.I32Eq => true
-        Instr.I32Ne => true
-        Instr.I32LtS => true
-        Instr.I32LtU => true
-        Instr.I32GtS => true
-        Instr.I32GtU => true
-        Instr.I32LeS => true
-        Instr.I32LeU => true
-        Instr.I32GeS => true
-        Instr.I32GeU => true
-        Instr.I64Add => true
-        Instr.I64Sub => true
-        Instr.I64Mul => true
-        Instr.I64And => true
-        Instr.I64Or => true
-        Instr.I64Xor => true
-        Instr.I64Shl => true
-        Instr.I64ShrS => true
-        Instr.I64ShrU => true
-        Instr.I64Rotl => true
-        Instr.I64Rotr => true
-        Instr.I64Eq => true
-        Instr.I64Ne => true
-        Instr.I64LtS => true
-        Instr.I64LtU => true
-        Instr.I64GtS => true
-        Instr.I64GtU => true
-        Instr.I64LeS => true
-        Instr.I64LeU => true
-        Instr.I64GeS => true
-        Instr.I64GeU => true
-        _ => false
-    }
-}
-
-priv fn is_comm_binop_gvn(op: Instr) -> bool {
-    match op {
-        Instr.I32Add => true
-        Instr.I32Mul => true
-        Instr.I32And => true
-        Instr.I32Or => true
-        Instr.I32Xor => true
-        Instr.I32Eq => true
-        Instr.I32Ne => true
-        Instr.I64Add => true
-        Instr.I64Mul => true
-        Instr.I64And => true
-        Instr.I64Or => true
-        Instr.I64Xor => true
-        Instr.I64Eq => true
-        Instr.I64Ne => true
-        _ => false
-    }
+    is_eg_pure_binary(op)
 }
 
 priv fn binop_result_type(op: Instr) -> ValType {
     match op {
-        Instr.I64Add => ValType.I64
-        Instr.I64Sub => ValType.I64
-        Instr.I64Mul => ValType.I64
-        Instr.I64And => ValType.I64
-        Instr.I64Or => ValType.I64
-        Instr.I64Xor => ValType.I64
-        Instr.I64Shl => ValType.I64
-        Instr.I64ShrS => ValType.I64
-        Instr.I64ShrU => ValType.I64
-        Instr.I64Rotl => ValType.I64
-        Instr.I64Rotr => ValType.I64
+        Instr.I64Add | Instr.I64Sub | Instr.I64Mul
+        | Instr.I64And | Instr.I64Or | Instr.I64Xor
+        | Instr.I64Shl | Instr.I64ShrS | Instr.I64ShrU | Instr.I64Rotl | Instr.I64Rotr => ValType.I64
         _ => ValType.I32
     }
 }
@@ -123,7 +43,10 @@ priv fn binop_result_type(op: Instr) -> ValType {
 // Parse a 3-op i32 range bound `local.get $x; i32.const c; cmp` ->
 //   Some((is_lower, is_signed, inclusive_bound)) for AND-range (`>= lo` / `<= hi`),
 //   or for OR-range (`< lo` / `> hi`).
-priv fn parse_i32_and_bound(c: i32, cmp: Instr) -> Option<(bool, bool, i32)> {
+priv fn parse_i32_bound(c: i32, cmp_in: Instr, is_and: bool) -> Option<(bool, bool, i32)> {
+    let cmp = if is_and { cmp_in } else {
+        match invert_int_cmp(cmp_in) { .Some(inv) => inv, .None => { return .None } }
+    }
     match cmp {
         Instr.I32GeS => .Some((true, true, c))
         Instr.I32GtS => if c < std.i32.MAX { .Some((true, true, wrap_i32_add(c, 1))) } else { .None }
@@ -137,22 +60,10 @@ priv fn parse_i32_and_bound(c: i32, cmp: Instr) -> Option<(bool, bool, i32)> {
     }
 }
 
-priv fn parse_i32_or_bound(c: i32, cmp: Instr) -> Option<(bool, bool, i32)> {
-    // `(x < lo) | (x > hi)` is the exact negation of `(x >= lo) & (x <= hi)`!
-    match cmp {
-        Instr.I32LtS => .Some((true, true, c))
-        Instr.I32LeS => if c < std.i32.MAX { .Some((true, true, wrap_i32_add(c, 1))) } else { .None }
-        Instr.I32GtS => .Some((false, true, c))
-        Instr.I32GeS => if c > std.i32.MIN { .Some((false, true, wrap_i32_sub(c, 1))) } else { .None }
-        Instr.I32LtU => .Some((true, false, c))
-        Instr.I32LeU => if c.to_u32() < std.u32.MAX { .Some((true, false, (c.to_u32() + 1).to_i32())) } else { .None }
-        Instr.I32GtU => .Some((false, false, c))
-        Instr.I32GeU => if c.to_u32() > 0 { .Some((false, false, (c.to_u32() - 1).to_i32())) } else { .None }
-        _ => .None
+priv fn parse_i64_bound(c: i64, cmp_in: Instr, is_and: bool) -> Option<(bool, bool, i64)> {
+    let cmp = if is_and { cmp_in } else {
+        match invert_int_cmp(cmp_in) { .Some(inv) => inv, .None => { return .None } }
     }
-}
-
-priv fn parse_i64_and_bound(c: i64, cmp: Instr) -> Option<(bool, bool, i64)> {
     match cmp {
         Instr.I64GeS => .Some((true, true, c))
         Instr.I64GtS => if c < std.i64.MAX { .Some((true, true, wrap_i64_add(c, 1))) } else { .None }
@@ -162,20 +73,6 @@ priv fn parse_i64_and_bound(c: i64, cmp: Instr) -> Option<(bool, bool, i64)> {
         Instr.I64GtU => if c.to_u64() < std.u64.MAX { .Some((true, false, (c.to_u64() + 1).to_i64())) } else { .None }
         Instr.I64LeU => .Some((false, false, c))
         Instr.I64LtU => if c.to_u64() > 0 { .Some((false, false, (c.to_u64() - 1).to_i64())) } else { .None }
-        _ => .None
-    }
-}
-
-priv fn parse_i64_or_bound(c: i64, cmp: Instr) -> Option<(bool, bool, i64)> {
-    match cmp {
-        Instr.I64LtS => .Some((true, true, c))
-        Instr.I64LeS => if c < std.i64.MAX { .Some((true, true, wrap_i64_add(c, 1))) } else { .None }
-        Instr.I64GtS => .Some((false, true, c))
-        Instr.I64GeS => if c > std.i64.MIN { .Some((false, true, wrap_i64_sub(c, 1))) } else { .None }
-        Instr.I64LtU => .Some((true, false, c))
-        Instr.I64LeU => if c.to_u64() < std.u64.MAX { .Some((true, false, (c.to_u64() + 1).to_i64())) } else { .None }
-        Instr.I64GtU => .Some((false, false, c))
-        Instr.I64GeU => if c.to_u64() > 0 { .Some((false, false, (c.to_u64() - 1).to_i64())) } else { .None }
         _ => .None
     }
 }
@@ -198,8 +95,8 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
             {
                 // i32 range check: `local.get x; i32.const c1; cmp1; local.get x; i32.const c2; cmp2; and/or`
                 if code[i + 1] is Instr.I32Const { v: c1 } && code[i + 4] is Instr.I32Const { v: c2 } {
-                    let b1 = if is_and { parse_i32_and_bound(c1, code[i + 2]) } else { parse_i32_or_bound(c1, code[i + 2]) }
-                    let b2 = if is_and { parse_i32_and_bound(c2, code[i + 5]) } else { parse_i32_or_bound(c2, code[i + 5]) }
+                    let b1 = parse_i32_bound(c1, code[i + 2], is_and)
+                    let b2 = parse_i32_bound(c2, code[i + 5], is_and)
                     if b1 is .Some((lo1, s1, v1)) && b2 is .Some((lo2, s2, v2)) {
                         if s1 == s2 && lo1 != lo2 {
                             let lo = if lo1 { v1 } else { v2 }
@@ -223,8 +120,8 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                 }
                 // i64 range check
                 if code[i + 1] is Instr.I64Const { v: c1 } && code[i + 4] is Instr.I64Const { v: c2 } {
-                    let b1 = if is_and { parse_i64_and_bound(c1, code[i + 2]) } else { parse_i64_or_bound(c1, code[i + 2]) }
-                    let b2 = if is_and { parse_i64_and_bound(c2, code[i + 5]) } else { parse_i64_or_bound(c2, code[i + 5]) }
+                    let b1 = parse_i64_bound(c1, code[i + 2], is_and)
+                    let b2 = parse_i64_bound(c2, code[i + 5], is_and)
                     if b1 is .Some((lo1, s1, v1)) && b2 is .Some((lo2, s2, v2)) {
                         if s1 == s2 && lo1 != lo2 {
                             let lo = if lo1 { v1 } else { v2 }
@@ -275,17 +172,6 @@ priv struct MemFact {
     val_local: u32     // NO_INDEX if val_op is a const
     store_out_idx: u64 // index of `base` in `out` if 3-op leaf store eligible for DSE, else NO_INDEX
     can_dse: bool
-}
-
-@derive(Copy)
-priv struct ExprFact {
-    active: bool
-    lhs: Instr
-    rhs: Instr
-    op: Instr
-    lhs_local: u32
-    rhs_local: u32
-    res_local: u32
 }
 
 priv fn load_full_info(op: Instr) -> Option<(u32, u32, ValType)> {
@@ -379,43 +265,8 @@ priv fn insert_mem_fact(mut mf: Vec<MemFact>, fact: MemFact) {
     }
 }
 
-priv fn clear_expr_facts(mut ef: Vec<ExprFact>) {
-    for i in 0..ef.len() {
-        ef[i].active = false
-    }
-}
-
-priv fn invalidate_expr_on_local(mut ef: Vec<ExprFact>, loc: u32) {
-    for i in 0..ef.len() {
-        if ef[i].active {
-            if ef[i].lhs_local == loc || ef[i].rhs_local == loc || ef[i].res_local == loc {
-                ef[i].active = false
-            }
-        }
-    }
-}
-
-priv fn insert_expr_fact(mut ef: Vec<ExprFact>, fact: ExprFact) {
-    for i in 0..ef.len() {
-        if !ef[i].active {
-            ef[i] = fact
-            return ()
-        }
-    }
-    if ef.len() < 16 {
-        ef.push(fact)
-    } else {
-        ef[0] = fact
-    }
-}
-
 priv fn is_expr_leaf(op: Instr) -> bool {
-    match op {
-        Instr.LocalGet { .. } => true
-        Instr.I32Const { .. } => true
-        Instr.I64Const { .. } => true
-        _ => false
-    }
+    (op is Instr.LocalGet { .. }) || (op is Instr.I32Const { .. }) || (op is Instr.I64Const { .. })
 }
 
 priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
@@ -427,7 +278,6 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
 
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
     let mem_facts: Vec<MemFact> = []
-    let expr_facts: Vec<ExprFact> = []
     let changed = false
     let bb_out_start: u64 = 0
 
@@ -442,7 +292,6 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
                 clear_dse_flags(mut mem_facts)
             } else {
                 clear_mem_facts(mut mem_facts)
-                clear_expr_facts(mut expr_facts)
             }
             out.push(op)
             bb_out_start = out.len()
@@ -450,68 +299,10 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
             continue
         }
 
-        // ------------------------------------------------------------------
-        // 1. Dominator CSE / GVN: reuse an existing LocalSet/LocalTee result
-        //    for identical `lhs; rhs; pure_binop` (ZERO new locals!)
-        // ------------------------------------------------------------------
         let avail = out.len() - bb_out_start
-        if avail >= 2 && is_pure_value_binop(op) {
-            let lhs = out[out.len() - 2]
-            let rhs = out[out.len() - 1]
-            if is_expr_leaf(lhs) && is_expr_leaf(rhs) {
-                let comm = is_comm_binop_gvn(op)
-                let matched_loc: u32 = NO_INDEX
-                for e in 0..expr_facts.len() {
-                    if expr_facts[e].active && expr_facts[e].op == op {
-                        if (expr_facts[e].lhs == lhs && expr_facts[e].rhs == rhs)
-                            || (comm && expr_facts[e].lhs == rhs && expr_facts[e].rhs == lhs)
-                        {
-                            matched_loc = expr_facts[e].res_local
-                            break
-                        }
-                    }
-                }
-                if matched_loc != NO_INDEX {
-                    let _ = pop_g(mut out)
-                    out[out.len() - 1] = Instr.LocalGet { idx: matched_loc }
-                    changed = true
-                    i += 1
-                    continue
-                }
-                // Check if next instruction stores this expression into a local (`LocalSet`/`LocalTee`)!
-                if i + 1 < n {
-                    let dst_loc: u32 = match code[i + 1] {
-                        Instr.LocalSet { idx } => idx
-                        Instr.LocalTee { idx } => idx
-                        _ => NO_INDEX
-                    }
-                    let ll = leaf_local_idx(lhs)
-                    let rl = leaf_local_idx(rhs)
-                    if dst_loc != NO_INDEX && dst_loc != ll && dst_loc != rl {
-                        // Record after `out.push(op)` when the next iteration processes `LocalSet`/`LocalTee`?
-                        // Even cleaner: emit `op` and `code[i+1]` right here and record fact!
-                        out.push(op)
-                        out.push(code[i + 1])
-                        invalidate_mem_on_local(mut mem_facts, dst_loc)
-                        invalidate_expr_on_local(mut expr_facts, dst_loc)
-                        insert_expr_fact(mut expr_facts, ExprFact {
-                            active: true
-                            lhs
-                            rhs
-                            op
-                            lhs_local: ll
-                            rhs_local: rl
-                            res_local: dst_loc
-                        })
-                        i += 2
-                        continue
-                    }
-                }
-            }
-        }
-
         // ------------------------------------------------------------------
-        // 2. Sound RLE: Load-after-Store forwarding & Load-after-Load reuse
+        // 1. Sound RLE: Load-after-Store forwarding & Load-after-Load reuse
+        //    (Dominator integer GVN/CSE is strictly subsumed by `fn_aegraph.blood`!)
         // ------------------------------------------------------------------
         if load_full_info(op) is .Some((w, off, vt)) {
             clear_dse_flags(mut mem_facts)
@@ -553,7 +344,6 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
                             out.push(op)
                             out.push(code[i + 1])
                             invalidate_mem_on_local(mut mem_facts, dst_loc)
-                            invalidate_expr_on_local(mut expr_facts, dst_loc)
                             insert_mem_fact(mut mem_facts, MemFact {
                                 active: true
                                 base_is_const0: base_c0
@@ -651,10 +441,8 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
 
         if op is Instr.LocalSet { idx } {
             invalidate_mem_on_local(mut mem_facts, idx)
-            invalidate_expr_on_local(mut expr_facts, idx)
         } else if op is Instr.LocalTee { idx } {
             invalidate_mem_on_local(mut mem_facts, idx)
-            invalidate_expr_on_local(mut expr_facts, idx)
         }
 
         out.push(op)
@@ -746,7 +534,7 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
                         let a_inv = a_loc == NO_INDEX || (a_loc.to_u64() < tl && !written[a_loc.to_u64()])
                         let b_inv = b_loc == NO_INDEX || (b_loc.to_u64() < tl && !written[b_loc.to_u64()])
                         if a_inv && b_inv && (a_loc != NO_INDEX || b_loc != NO_INDEX) {
-                            let comm = is_comm_binop_gvn(op)
+                            let comm = is_eg_comm(op)
                             let found_c: u32 = NO_INDEX
                             for c in 0..cands.len() {
                                 if cands[c].op == op
@@ -838,7 +626,7 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
             let op = code[p + 2]
             let rep_loc: u32 = NO_INDEX
             if is_pure_value_binop(op) && is_expr_leaf(a) && is_expr_leaf(b) {
-                let comm = is_comm_binop_gvn(op)
+                let comm = is_eg_comm(op)
                 for c in 0..cands.len() {
                     if cands[c].new_local != NO_INDEX && cands[c].op == op
                         && ((cands[c].lhs == a && cands[c].rhs == b)

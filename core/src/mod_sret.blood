@@ -346,17 +346,45 @@ priv fn analyze_sret_callee(m: Module, def_i: u64, num_imp: u32) -> Option<SretC
     })
 }
 
-priv fn emit_remapped_store(
-    spec: SretStoreSpec,
+priv fn emit_remapped_memop(
+    op: Instr,
+    simd_align: u32,
+    simd_offset: u32,
     mut caller_simd_mem: Vec<SimdMemArg>,
     mut out_code: Vec<Instr>,
 ) {
-    if spec.store_op is Instr.SimdMem { sub, .. } {
+    if op is Instr.SimdMem { sub, .. } {
         let idx = caller_simd_mem.len().to_u32()
-        caller_simd_mem.push(SimdMemArg { align: spec.simd_align, offset: spec.simd_offset, lane: 0 })
+        caller_simd_mem.push(SimdMemArg { align: simd_align, offset: simd_offset, lane: 0 })
         out_code.push(Instr.SimdMem { sub, aux_idx: idx })
     } else {
-        out_code.push(spec.store_op)
+        out_code.push(op)
+    }
+}
+
+priv fn emit_caller_addr(addr: CallerAddrExpr, mut out_code: Vec<Instr>) {
+    out_code.push(Instr.LocalGet { idx: addr.base_local })
+    if addr.has_add {
+        out_code.push(Instr.I32Const { v: addr.add_const })
+        out_code.push(Instr.I32Add)
+    }
+}
+
+priv fn sret_finalize_plan_ok(plan_call_cnt: Vec<u32>, mut plan_ok: Vec<bool>) -> bool {
+    let any_ok = false
+    for pid in 0..plan_ok.len() {
+        if plan_call_cnt[pid] == 0 { plan_ok[pid] = false }
+        if plan_ok[pid] { any_ok = true }
+    }
+    any_ok
+}
+
+priv fn sret_shift_local_op(op: Instr, add: u32, sub: u32) -> Instr {
+    match op {
+        Instr.LocalGet { idx } => Instr.LocalGet { idx: idx + add - sub }
+        Instr.LocalSet { idx } => Instr.LocalSet { idx: idx + add - sub }
+        Instr.LocalTee { idx } => Instr.LocalTee { idx: idx + add - sub }
+        _ => op
     }
 }
 
@@ -484,14 +512,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
         }
     }
 
-    let any_ok = false
-    for pid in 0..plans.len() {
-        if plan_call_cnt[pid] == 0 {
-            plan_ok[pid] = false
-        }
-        if plan_ok[pid] { any_ok = true }
-    }
-    if !any_ok { return false }
+    if !sret_finalize_plan_ok(plan_call_cnt, mut plan_ok) { return false }
 
     // Step 3: Rewrite all callers first (while original callee param counts are still in m.types!)
     for fi in 0..n_funcs {
@@ -581,36 +602,26 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
 
                 // Store each returned field into caller's target address in original order!
                 for k in 0..n_st {
-                    new_code.push(Instr.LocalGet { idx: addr.base_local })
-                    if addr.has_add {
-                        new_code.push(Instr.I32Const { v: addr.add_const })
-                        new_code.push(Instr.I32Add)
-                    }
+                    emit_caller_addr(addr, mut new_code)
                     new_code.push(Instr.LocalGet { idx: tmps[k] })
-                    emit_remapped_store(plans[pid].stores[k], mut new_sm, mut new_code)
+                    let st = plans[pid].stores[k]
+                    emit_remapped_memop(st.store_op, st.simd_align, st.simd_offset, mut new_sm, mut new_code)
                 }
                 hi += 1
             }
         }
 
-        let old_f = clone_func_body(m.funcs[fi])
-        m.funcs[fi] = FuncBody {
-            type_idx: old_f.type_idx
-            locals: move new_locals
-            code: move new_code
-            br_tables: move old_f.br_tables
-            v128_consts: move old_f.v128_consts
-            simd_mem: move new_sm
-            select_types: move old_f.select_types
-        }
+        m.funcs[fi].locals = move new_locals
+        m.funcs[fi].code = move new_code
+        m.funcs[fi].simd_mem = move new_sm
     }
 
     // Step 4: Rewrite each accepted sret callee (drop param 0, return multi-value results)
     for pid in 0..plans.len() {
         if !plan_ok[pid] { continue }
         let di = plans[pid].def_i
-        let f = clone_func_body(m.funcs[di])
-        let orig_params = m.types[f.type_idx.to_u64()].params.clone()
+        let orig_tidx = m.funcs[di].type_idx.to_u64()
+        let orig_params = m.types[orig_tidx].params.clone()
         let new_params: Vec<ValType> = Vec.with_capacity<ValType>(orig_params.len() - 1)
         for p in 1..orig_params.len() { new_params.push(orig_params[p]) }
         let n_st = plans[pid].stores.len()
@@ -619,7 +630,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
 
         let new_tidx = find_or_add_func_type(mut m, move new_params, move new_results)
         let new_n_params = (orig_params.len() - 1).to_u32()
-        let new_locals = f.locals.clone()
+        let new_locals = m.funcs[di].locals.clone()
         let ret_tmps: Vec<u32> = Vec.with_capacity<u32>(n_st)
         for si in 0..n_st {
             let li = new_n_params + new_locals.len().to_u32()
@@ -627,45 +638,30 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
             ret_tmps.push(li)
         }
 
-        let clen = f.code.len()
+        let old_code = m.funcs[di].code
+        let clen = old_code.len()
         let body_len = clen - 1
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + n_st)
         let si_cur: u64 = 0
         for pc in 0..body_len {
             if si_cur < n_st && pc == plans[pid].stores[si_cur].get0_pc {
-                // Drop LocalGet 0 (sret base address)
                 continue
             }
             if si_cur < n_st && pc == plans[pid].stores[si_cur].store_pc {
-                // Replace store with LocalSet ret_tmp!
                 new_code.push(Instr.LocalSet { idx: ret_tmps[si_cur] })
                 si_cur += 1
                 continue
             }
-            // Shift all remaining local indices down by -1 (param 0 was removed)
-            let op = f.code[pc]
-            match op {
-                Instr.LocalGet { idx } => new_code.push(Instr.LocalGet { idx: idx - 1 })
-                Instr.LocalSet { idx } => new_code.push(Instr.LocalSet { idx: idx - 1 })
-                Instr.LocalTee { idx } => new_code.push(Instr.LocalTee { idx: idx - 1 })
-                _ => new_code.push(op)
-            }
+            new_code.push(sret_shift_local_op(old_code[pc], 0, 1))
         }
-        // Push all multi-value results right before End!
         for k in 0..n_st {
             new_code.push(Instr.LocalGet { idx: ret_tmps[k] })
         }
         new_code.push(Instr.End)
 
-        m.funcs[di] = FuncBody {
-            type_idx: new_tidx
-            locals: move new_locals
-            code: move new_code
-            br_tables: move f.br_tables
-            v128_consts: move f.v128_consts
-            simd_mem: move f.simd_mem
-            select_types: move f.select_types
-        }
+        m.funcs[di].type_idx = new_tidx
+        m.funcs[di].locals = move new_locals
+        m.funcs[di].code = move new_code
     }
 
     true
@@ -815,20 +811,6 @@ priv fn analyze_ro_struct_callee(m: Module, def_i: u64, num_imp: u32, max_fields
     .Some(RoCalleePlan { def_i, fields: move fields })
 }
 
-priv fn emit_remapped_load(
-    fld: RoLoadField,
-    mut caller_simd_mem: Vec<SimdMemArg>,
-    mut out_code: Vec<Instr>,
-) {
-    if fld.load_op is Instr.SimdMem { sub, .. } {
-        let idx = caller_simd_mem.len().to_u32()
-        caller_simd_mem.push(SimdMemArg { align: fld.simd_align, offset: fld.simd_offset, lane: 0 })
-        out_code.push(Instr.SimdMem { sub, aux_idx: idx })
-    } else {
-        out_code.push(fld.load_op)
-    }
-}
-
 priv fn run_ro_struct_round(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs <= 1 { return false }
@@ -906,14 +888,7 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
         }
     }
 
-    let any_ok = false
-    for pid in 0..plans.len() {
-        if plan_call_cnt[pid] == 0 {
-            plan_ok[pid] = false
-        }
-        if plan_ok[pid] { any_ok = true }
-    }
-    if !any_ok { return false }
+    if !sret_finalize_plan_ok(plan_call_cnt, mut plan_ok) { return false }
 
     // Rewrite callers: replace arg 0 span with field loads `fld[0] .. fld[k-1]`!
     for fi in 0..n_funcs {
@@ -956,12 +931,9 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
                 let pid = repl_pid[ri]
                 let addr = repl_addr[ri]
                 for fi_k in 0..plans[pid].fields.len() {
-                    new_code.push(Instr.LocalGet { idx: addr.base_local })
-                    if addr.has_add {
-                        new_code.push(Instr.I32Const { v: addr.add_const })
-                        new_code.push(Instr.I32Add)
-                    }
-                    emit_remapped_load(plans[pid].fields[fi_k], mut new_sm, mut new_code)
+                    emit_caller_addr(addr, mut new_code)
+                    let fld = plans[pid].fields[fi_k]
+                    emit_remapped_memop(fld.load_op, fld.simd_align, fld.simd_offset, mut new_sm, mut new_code)
                 }
                 pc = repl_end[ri]
                 ri += 1
@@ -971,25 +943,17 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
             }
         }
 
-        let old_f = clone_func_body(m.funcs[fi])
-        m.funcs[fi] = FuncBody {
-            type_idx: old_f.type_idx
-            locals: move old_f.locals
-            code: move new_code
-            br_tables: move old_f.br_tables
-            v128_consts: move old_f.v128_consts
-            simd_mem: move new_sm
-            select_types: move old_f.select_types
-        }
+        m.funcs[fi].code = move new_code
+        m.funcs[fi].simd_mem = move new_sm
     }
 
     // Rewrite each accepted RO &Struct callee: replace param 0 with `k` scalar params!
     for pid in 0..plans.len() {
         if !plan_ok[pid] { continue }
         let di = plans[pid].def_i
-        let f = clone_func_body(m.funcs[di])
-        let orig_params = m.types[f.type_idx.to_u64()].params.clone()
-        let new_results = m.types[f.type_idx.to_u64()].results.clone()
+        let orig_tidx = m.funcs[di].type_idx.to_u64()
+        let orig_params = m.types[orig_tidx].params.clone()
+        let new_results = m.types[orig_tidx].results.clone()
         let k_flds = plans[pid].fields.len()
         let new_params: Vec<ValType> = Vec.with_capacity<ValType>(k_flds + orig_params.len() - 1)
         for fi_k in 0..k_flds { new_params.push(plans[pid].fields[fi_k].val_vt) }
@@ -997,15 +961,16 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
         let new_tidx = find_or_add_func_type(mut m, move new_params, move new_results)
 
         let shift: u32 = (k_flds - 1).to_u32()
-        let clen = f.code.len()
+        let f_ref = m.funcs[di]
+        let clen = f_ref.code.len()
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let pc: u64 = 0
         while pc < clen {
-            let op = f.code[pc]
+            let op = f_ref.code[pc]
             if op == (Instr.LocalGet { idx: 0 }) && pc + 1 < clen {
-                if load_info_of(f.code[pc + 1], f) is .Some((vt, off, width, s_al, s_off)) {
+                if load_info_of(f_ref.code[pc + 1], f_ref) is .Some((vt, off, width, s_al, s_off)) {
                     let probe = RoLoadField {
-                        load_op: f.code[pc + 1]
+                        load_op: f_ref.code[pc + 1]
                         val_vt: vt
                         off
                         width
@@ -1025,24 +990,12 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
                     continue
                 }
             }
-            match op {
-                Instr.LocalGet { idx } => new_code.push(Instr.LocalGet { idx: idx + shift })
-                Instr.LocalSet { idx } => new_code.push(Instr.LocalSet { idx: idx + shift })
-                Instr.LocalTee { idx } => new_code.push(Instr.LocalTee { idx: idx + shift })
-                _ => new_code.push(op)
-            }
+            new_code.push(sret_shift_local_op(op, shift, 0))
             pc += 1
         }
 
-        m.funcs[di] = FuncBody {
-            type_idx: new_tidx
-            locals: move f.locals
-            code: move new_code
-            br_tables: move f.br_tables
-            v128_consts: move f.v128_consts
-            simd_mem: move f.simd_mem
-            select_types: move f.select_types
-        }
+        m.funcs[di].type_idx = new_tidx
+        m.funcs[di].code = move new_code
     }
 
     true

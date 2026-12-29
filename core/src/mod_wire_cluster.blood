@@ -265,14 +265,14 @@ priv fn apply_def_func_permutation(mut m: Module, perm: Vec<u32>) -> bool {
     true
 }
 
-priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
+pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs <= 2 { return false }
     let num_imp = m.num_imported_funcs()
     let is_cold = wire_detect_cold_funcs(m)
+    let has_pgo = !pgo.func_counts.is_empty()
 
-    // Static loop-depth-weighted call graph:
-    // Record best predecessor (max weighted edge src -> dst) & total incoming weight per dst!
+    // Static loop-depth-weighted call graph (upgraded to BOLT HFSort+ with real PGO counts!)
     let sizes: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let samples: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let best_pred: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
@@ -280,8 +280,23 @@ priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
     for di in 0..n_funcs {
         let sz = m.funcs[di].code.len() * 2 + 8
         sizes.push(if sz < 8 { 8 } else { sz })
-        let base_s: u64 = if m.is_func_exported(num_imp + di.to_u32()) { 16 } else { 1 }
-        samples.push(if is_cold[di] { 0 } else { base_s })
+        if has_pgo {
+            let fc = match pgo_func_count(m.funcs[di], pgo) {
+                .Some(c) => c
+                .None => 0u64
+            }
+            if fc == 0 {
+                is_cold[di] = true
+                samples.push(0)
+            } else {
+                // Clamp PGO count to avoid u64 overflow in density arithmetic
+                let capped = if fc > 1_000_000_000u64 { 1_000_000_000u64 } else { fc }
+                samples.push(capped)
+            }
+        } else {
+            let base_s: u64 = if m.is_func_exported(num_imp + di.to_u32()) { 16 } else { 1 }
+            samples.push(if is_cold[di] { 0 } else { base_s })
+        }
         best_pred.push(NO_INDEX)
         best_pred_w.push(0)
     }
@@ -313,8 +328,14 @@ priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
                         let dst = (func_idx - num_imp).to_u64()
                         if dst < n_funcs && dst != src && !is_cold[dst] {
                             let sh: u32 = if ld > 4 { 4 } else { ld }
-                            let w = 1u64 << sh.to_u64()
-                            samples[dst] = samples[dst] + w
+                            let w_base = 1u64 << sh.to_u64()
+                            let w = if has_pgo {
+                                let sc = if samples[src] > 1_000_000u64 { 1_000_000u64 } else { samples[src] }
+                                sc * w_base
+                            } else {
+                                samples[dst] = samples[dst] + w_base
+                                w_base
+                            }
                             let found = for ei in 0..cal_dsts.len() {
                                 if cal_dsts[ei] == dst.to_u32() {
                                     cal_wts[ei] = cal_wts[ei] + w
@@ -358,19 +379,20 @@ priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
 
     let sorted_ord = sort_indices_desc_u64(active_dens)
 
-    // Initialize 1 cluster per active function
+    // Initialize 1 cluster per active function using flat intrusive linked lists (zero Vec<Vec>!)
     let c_owner: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
     let c_samples: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let c_size: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let c_alive: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
-    let c_members: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n_funcs)
+    let c_tail: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let c_next: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
     for di in 0..n_funcs {
         c_owner.push(di.to_u32())
         c_samples.push(samples[di])
         c_size.push(sizes[di])
         c_alive.push(!is_cold[di])
-        let v: Vec<u32> = if is_cold[di] { [] } else { [di.to_u32()] }
-        c_members.push(move v)
+        c_tail.push(di.to_u32())
+        c_next.push(NO_INDEX)
     }
 
     // BOLT HFSort/C3 merge loop: MinArcProbability = 0.1, CallerDegradeFactor = 8, MaxClusterSize = 32768
@@ -393,12 +415,13 @@ priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
             continue
         }
 
-        // Merge cluster `cid` onto the end of `pid`!
-        let mems = c_members[cid].clone()
-        for mi in 0..mems.len() {
-            let mf = mems[mi]
-            c_owner[mf.to_u64()] = pid.to_u32()
-            c_members[pid].push(mf)
+        // Splice cluster `cid` onto the tail of `pid` in-place!
+        c_next[c_tail[pid].to_u64()] = cid.to_u32()
+        c_tail[pid] = c_tail[cid]
+        let cur = cid.to_u32()
+        while cur != NO_INDEX {
+            c_owner[cur.to_u64()] = pid.to_u32()
+            cur = c_next[cur.to_u64()]
         }
         c_size[pid] = new_sz
         c_samples[pid] = new_samp
@@ -418,9 +441,10 @@ priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
 
     let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
     for ci in 0..c_ord.len() {
-        let cid = live_cids[c_ord[ci].to_u64()].to_u64()
-        for mi in 0..c_members[cid].len() {
-            perm.push(c_members[cid][mi])
+        let cur = live_cids[c_ord[ci].to_u64()]
+        while cur != NO_INDEX {
+            perm.push(cur)
+            cur = c_next[cur.to_u64()]
         }
     }
     for ci in 0..cold_ids.len() {
@@ -433,7 +457,7 @@ priv fn run_hfsort_c3_layout(mut m: Module) -> bool {
 pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     // Speed levels (-O2 / -O3): Meta BOLT HFSort/C3 call-chain layout + cold-tail placement!
     if (opts.level == OptLevel.O2 || opts.level == OptLevel.O3) && !opts.optimize_for_wire {
-        return run_hfsort_c3_layout(mut m)
+        return run_hfsort_c3_layout_pgo(mut m, empty_pgo_profile())
     }
 
     let run_wire = opts.optimize_for_wire || opts.level == OptLevel.Os || opts.level == OptLevel.Oz

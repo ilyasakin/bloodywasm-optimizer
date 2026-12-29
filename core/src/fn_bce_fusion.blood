@@ -18,67 +18,11 @@ priv fn pop_i_bf(mut v: Vec<Instr>) -> Instr {
 
 priv fn is_bf_ctrl(op: Instr) -> bool {
     match op {
-        Instr.Block { .. } => true
-        Instr.Loop { .. } => true
-        Instr.If { .. } => true
-        Instr.Else => true
-        Instr.End => true
-        Instr.Br { .. } => true
-        Instr.BrIf { .. } => true
-        Instr.BrTable { .. } => true
-        Instr.Return => true
-        Instr.ReturnCall { .. } => true
-        Instr.ReturnCallIndirect { .. } => true
-        Instr.Unreachable => true
+        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
+        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
+        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+        | Instr.Unreachable => true
         _ => false
-    }
-}
-
-// Helper: emit `code[start..end]` incrementing any branch targeting strictly outside
-// the slice by `+1` (used when wrapping a loop inside `if (guard) ... else ... end`).
-priv fn emit_slice_inc_outer_br(
-    code: Vec<Instr>,
-    start: u64,
-    end: u64,
-    mut out: Vec<Instr>,
-    old_br_tables: Vec<Vec<u32>>,
-    mut new_br_tables: Vec<Vec<u32>>,
-) {
-    let nd: u32 = 0
-    let p = start
-    while p < end {
-        let op = code[p]
-        match op {
-            Instr.Block { .. } => { nd += 1; out.push(op) }
-            Instr.Loop { .. } => { nd += 1; out.push(op) }
-            Instr.If { .. } => { nd += 1; out.push(op) }
-            Instr.End => {
-                if nd > 0 { nd -= 1 }
-                out.push(op)
-            }
-            Instr.Br { depth } => {
-                let d = if depth >= nd { depth + 1 } else { depth }
-                out.push(Instr.Br { depth: d })
-            }
-            Instr.BrIf { depth } => {
-                let d = if depth >= nd { depth + 1 } else { depth }
-                out.push(Instr.BrIf { depth: d })
-            }
-            Instr.BrTable { table_idx, default_depth } => {
-                let new_def = if default_depth >= nd { default_depth + 1 } else { default_depth }
-                let old_tbl = old_br_tables[table_idx.to_u64()]
-                let new_tbl: Vec<u32> = Vec.with_capacity<u32>(old_tbl.len())
-                for j in 0..old_tbl.len() {
-                    let d = old_tbl[j]
-                    new_tbl.push(if d >= nd { d + 1 } else { d })
-                }
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(move new_tbl)
-                out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
-            }
-            _ => { out.push(op) }
-        }
-        p += 1
     }
 }
 
@@ -498,9 +442,9 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
                 out.push(Instr.I32Const { v: 65536 })
                 out.push(Instr.I32LtU)
                 out.push(Instr.If { bt: BlockType.Empty })
-                emit_slice_inc_outer_br(fast_body, 0, fast_body.len(), mut out, func.br_tables, mut new_br_tables)
+                emit_slice_inc_br_by_nd(fast_body, 0, fast_body.len(), 0, 1, mut out, func.br_tables, mut new_br_tables)
                 out.push(Instr.Else)
-                emit_slice_inc_outer_br(code, ls, le + 1, mut out, func.br_tables, mut new_br_tables)
+                emit_slice_inc_br_by_nd(code, ls, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
                 out.push(Instr.End)
             }
             cur_l += 1
@@ -525,17 +469,11 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
 }
 
 // ----------------------------------------------------------------------------
-// Pass 3: Known-Bits & Dominating Unsigned Bounds-Check Elimination (O(N))
-// Tracks per-local `known_zero` bitmasks (proven 0 bits from `and mask`,
-// `load8_u`, `load16_u`, `load32_u`, `extend_i32_u`, `shr_u`, `const`) within
-// straight-line basic blocks / forward `Block`/`If` entries:
-//   - Eliminates redundant `local.get $x; const M; and` when all bits outside M are known 0!
-//   - Folds provably-constant unsigned comparisons `local.get $x; const C; lt_u/ge_u/le_u/gt_u`
-//     when `max_possible(x) < C` or `<= C` (kills dead trap checks!).
-//   - Eliminates dominated duplicate unsigned checks (`if (a >=_u b) { trap }` or `br_if` to
-//     same bound) on unchanged locals within the same straight-line basic block!
+// Pass 3: Dominating Unsigned Bounds-Check Elimination (O(N))
+// (Known-bits mask & constant bounds folding are strictly subsumed by `fn_souper.blood`!)
+// Eliminates dominated duplicate unsigned checks `la <_u lb` / `la >=_u lb` on unchanged locals!
 // ----------------------------------------------------------------------------
-priv fn known_bits_and_bce_func(mut func: FuncBody, num_params: u32) -> bool {
+priv fn dominating_bce_func(mut func: FuncBody, num_params: u32) -> bool {
     let code = func.code
     let n = code.len()
     let tl = num_params.to_u64() + func.locals.len()
@@ -543,21 +481,8 @@ priv fn known_bits_and_bce_func(mut func: FuncBody, num_params: u32) -> bool {
         return false
     }
 
-    // Track `known_zero[l]` (1 bit = proven 0 bit!) and `is_i32[l]` via generation counter
-    let kz_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let kz_val: Vec<u64> = Vec.with_capacity<u64>(tl)
-    for _ in 0..tl {
-        kz_gen.push(0)
-        kz_val.push(0)
-    }
-    let cur_gen: u32 = 1
-
-    // Track up to 8 proven `local_a + slack <_u local_b` facts valid in current BB
-    // (Reset whenever `local_a` or `local_b` is modified or at control merges!)
     let fact_a: Vec<u32> = []
     let fact_b: Vec<u32> = []
-    let fact_slack: Vec<u64> = []
-
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
     let bb_start: u64 = 0
     let changed = false
@@ -565,32 +490,20 @@ priv fn known_bits_and_bce_func(mut func: FuncBody, num_params: u32) -> bool {
     for i in 0..n {
         let op = code[i]
         if is_bf_ctrl(op) {
-            // Entering forward `Block`/`If` preserves known_zero & dominating facts!
-            // Control joins (`Loop`, `Else`, `End`, `Br`, `BrTable`, `Return`, `Unreachable`) reset!
             let is_fwd = (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })
             if !is_fwd {
-                cur_gen += 1
                 fact_a.clear()
                 fact_b.clear()
-                fact_slack.clear()
             }
-            // Record dominating `a + k <_u b` fact on fallthrough of `a [|/+ k] >=_u b; br_if`
-            // (ONLY if the `br_if` target isn't merged back here — wait: fallthrough of `br_if` ALWAYS
-            // guarantees the condition was FALSE! So `!(a + k >=_u b)` <=> `a + k <_u b` IS ALWAYS TRUE
-            // on the fallthrough path immediately after `br_if`!!)
             if op is Instr.BrIf { .. } && out.len() >= bb_start + 3 {
                 let c_op = out[out.len() - 1]
-                let rhs_op = out[out.len() - 2]
-                let lhs_op = out[out.len() - 3]
                 if (c_op == Instr.I32GeU || c_op == Instr.I64GeU)
-                    && lhs_op is Instr.LocalGet { idx: la }
-                    && rhs_op is Instr.LocalGet { idx: lb }
-                    && la != lb
-                    && fact_a.len() < 8
+                    && out[out.len() - 3] is Instr.LocalGet { idx: la }
+                    && out[out.len() - 2] is Instr.LocalGet { idx: lb }
+                    && la != lb && fact_a.len() < 8
                 {
                     fact_a.push(la)
                     fact_b.push(lb)
-                    fact_slack.push(0)
                 }
             }
             out.push(op)
@@ -598,177 +511,23 @@ priv fn known_bits_and_bce_func(mut func: FuncBody, num_params: u32) -> bool {
             continue
         }
 
-        // Invalidate known_zero & facts on local writes, and infer new known_zero from producer!
         let wr_idx: u32 = match op {
             Instr.LocalSet { idx } => idx
             Instr.LocalTee { idx } => idx
             _ => NO_INDEX
         }
         if wr_idx != NO_INDEX {
-            let idx = wr_idx
-            let u = idx.to_u64()
-            // Remove any fact mentioning `idx`
-            let fi: u64 = 0
-            while fi < fact_a.len() {
-                if fact_a[fi] == idx || fact_b[fi] == idx {
+            for fi in 0..fact_a.len() {
+                if fact_a[fi] == wr_idx || fact_b[fi] == wr_idx {
                     fact_a[fi] = NO_INDEX
                     fact_b[fi] = NO_INDEX
-                }
-                fi += 1
-            }
-            if u < tl {
-                let inferred_kz: u64 = 0
-                let avail = out.len() - bb_start
-                if avail >= 1 {
-                    let prev = out[out.len() - 1]
-                    match prev {
-                        Instr.I32Load8U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_FF00u64 }
-                        Instr.I64Load8U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_FF00u64 }
-                        Instr.I32Load16U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_0000u64 }
-                        Instr.I64Load16U { .. } => { inferred_kz = 0xFFFF_FFFF_FFFF_0000u64 }
-                        Instr.I64Load32U { .. } => { inferred_kz = 0xFFFF_FFFF_0000_0000u64 }
-                        Instr.I64ExtendI32U => {
-                            if avail >= 2 && out[out.len() - 2] is Instr.LocalGet { idx: sx }
-                                && sx.to_u64() < tl && kz_gen[sx.to_u64()] == cur_gen
-                            {
-                                inferred_kz = 0xFFFF_FFFF_0000_0000u64 | kz_val[sx.to_u64()]
-                            } else {
-                                inferred_kz = 0xFFFF_FFFF_0000_0000u64
-                            }
-                        }
-                        Instr.I32And => {
-                            if avail >= 2 && out[out.len() - 2] is Instr.I32Const { v: m } {
-                                inferred_kz = 0xFFFF_FFFF_0000_0000u64 | (0xFFFF_FFFFu64 ^ m.to_u32().to_u64())
-                            }
-                        }
-                        Instr.I64And => {
-                            if avail >= 2 && out[out.len() - 2] is Instr.I64Const { v: m } {
-                                inferred_kz = 0xFFFF_FFFF_FFFF_FFFFu64 ^ m.to_u64()
-                            }
-                        }
-                        Instr.I32ShrU => {
-                            if avail >= 2 && out[out.len() - 2] is Instr.I32Const { v: sh } {
-                                let s = sh.to_u32() & 31
-                                if s > 0 {
-                                    let max_live = 0xFFFF_FFFFu64 >> s.to_u64()
-                                    inferred_kz = 0xFFFF_FFFF_FFFF_FFFFu64 ^ max_live
-                                }
-                            }
-                        }
-                        Instr.I64ShrU => {
-                            if avail >= 2 && out[out.len() - 2] is Instr.I64Const { v: sh } {
-                                let s = sh.to_u64() & 63
-                                if s > 0 {
-                                    let max_live = 0xFFFF_FFFF_FFFF_FFFFu64 >> s
-                                    inferred_kz = 0xFFFF_FFFF_FFFF_FFFFu64 ^ max_live
-                                }
-                            }
-                        }
-                        _ => {
-                            if instr_produces_bool(prev) {
-                                inferred_kz = 0xFFFF_FFFF_FFFF_FFFEu64
-                            }
-                        }
-                    }
-                }
-                if inferred_kz != 0 {
-                    kz_gen[u] = cur_gen
-                    kz_val[u] = inferred_kz
-                } else {
-                    kz_gen[u] = 0
                 }
             }
             out.push(op)
             continue
         }
 
-        let avail = out.len() - bb_start
-        // 1. Redundant mask elimination across locals: `local.get $x; const M; and`
-        if avail >= 2 && (op == Instr.I32And || op == Instr.I64And) {
-            if out[out.len() - 2] is Instr.LocalGet { idx: lx } && lx.to_u64() < tl && kz_gen[lx.to_u64()] == cur_gen {
-                let possible_ones = 0xFFFF_FFFF_FFFF_FFFFu64 ^ kz_val[lx.to_u64()]
-                if op == Instr.I32And && out[out.len() - 1] is Instr.I32Const { v: m } {
-                    let mu = m.to_u32().to_u64()
-                    if ((possible_ones & 0xFFFF_FFFFu64) & mu) == (possible_ones & 0xFFFF_FFFFu64) {
-                        let _ = pop_i_bf(mut out)
-                        changed = true
-                        continue
-                    }
-                } else if op == Instr.I64And && out[out.len() - 1] is Instr.I64Const { v: m } {
-                    let mu = m.to_u64()
-                    if (possible_ones & mu) == possible_ones {
-                        let _ = pop_i_bf(mut out)
-                        changed = true
-                        continue
-                    }
-                }
-            }
-        }
-
-        // 2. Known-bits constant unsigned bounds folding: `local.get $x; const C; lt_u/ge_u/le_u/gt_u`
-        if avail >= 2 && out[out.len() - 2] is Instr.LocalGet { idx: lx }
-            && lx.to_u64() < tl && kz_gen[lx.to_u64()] == cur_gen
-        {
-            let max_v = 0xFFFF_FFFF_FFFF_FFFFu64 ^ kz_val[lx.to_u64()]
-            if out[out.len() - 1] is Instr.I32Const { v: c } {
-                let cu = c.to_u32().to_u64()
-                let max32 = max_v & 0xFFFF_FFFFu64
-                if op == Instr.I32LtU && max32 < cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 1 })
-                    changed = true
-                    continue
-                }
-                if op == Instr.I32GeU && max32 < cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 0 })
-                    changed = true
-                    continue
-                }
-                if op == Instr.I32LeU && max32 <= cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 1 })
-                    changed = true
-                    continue
-                }
-                if op == Instr.I32GtU && max32 <= cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 0 })
-                    changed = true
-                    continue
-                }
-            } else if out[out.len() - 1] is Instr.I64Const { v: c } {
-                let cu = c.to_u64()
-                if op == Instr.I64LtU && max_v < cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 1 })
-                    changed = true
-                    continue
-                }
-                if op == Instr.I64GeU && max_v < cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 0 })
-                    changed = true
-                    continue
-                }
-                if op == Instr.I64LeU && max_v <= cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 1 })
-                    changed = true
-                    continue
-                }
-                if op == Instr.I64GtU && max_v <= cu {
-                    let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                    out.push(Instr.I32Const { v: 0 })
-                    changed = true
-                    continue
-                }
-            }
-        }
-
-        // 3. Dominating unsigned bounds check elimination:
-        //    If we already proved `la <_u lb` in this BB, then `la >=_u lb` is 0 and `la <_u lb` is 1!
-        if avail >= 2
+        if out.len() >= bb_start + 2
             && (op == Instr.I32GeU || op == Instr.I64GeU || op == Instr.I32LtU || op == Instr.I64LtU)
             && out[out.len() - 2] is Instr.LocalGet { idx: la }
             && out[out.len() - 1] is Instr.LocalGet { idx: lb }
@@ -777,9 +536,9 @@ priv fn known_bits_and_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                 if fact_a[fi] == la && fact_b[fi] == lb { break true }
             } else { false }
             if matched_fact {
-                let _ = pop_i_bf(mut out); let _ = pop_i_bf(mut out)
-                let res: i32 = if op == Instr.I32LtU || op == Instr.I64LtU { 1 } else { 0 }
-                out.push(Instr.I32Const { v: res })
+                let _ = pop_i_bf(mut out)
+                let _ = pop_i_bf(mut out)
+                out.push(Instr.I32Const { v: if op == Instr.I32LtU || op == Instr.I64LtU { 1 } else { 0 } })
                 changed = true
                 continue
             }
@@ -1519,7 +1278,7 @@ pub fn pass_bce_and_load_store_fusion(mut m: Module, level: OptLevel) -> bool {
         if speed_mode && has_mem0 && fuse_4x_i64_load8u_loops(mut f, np, mem_always_lt_4g) {
             any_changed = true
         }
-        if known_bits_and_bce_func(mut f, np) { any_changed = true }
+        if dominating_bce_func(mut f, np) { any_changed = true }
         idx += 1
     }
     any_changed

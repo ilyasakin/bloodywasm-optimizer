@@ -20,7 +20,7 @@
  *      `wasmtime` v52.0.0 (`wasmtime run --invoke`) for multi-engine soundness!
  *
  * Usage:
- *   node scripts/fuzz-wasm-smith.mjs                           # 7,000 attempts (~6,520+ valid modules, default)
+ *   node scripts/fuzz-wasm-smith.mjs                           # 7,600 attempts (>= 7,000 valid modules, default)
  *   node scripts/fuzz-wasm-smith.mjs --count 500 --seed 1337   # quick 500-module smoke
  *   node scripts/fuzz-wasm-smith.mjs --count 7000 --jobs 8
  *   node scripts/fuzz-wasm-smith.mjs --profiles O3,Oz-converge,O3-tnh,Oz-wire,O3-tailcall
@@ -41,7 +41,7 @@ const defaultCliBin = join(repoRoot, 'dist', 'bloodywasm-optimizer');
 
 function parseArgs(argv) {
   const opts = {
-    count: 7000,
+    count: 7600,
     seed: 20260401,
     jobs: Math.min(8, Math.max(1, cpus().length)),
     fuel: 300,
@@ -57,7 +57,7 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--count' && i + 1 < argv.length) opts.count = Math.max(1, Number(argv[++i]) || 7000);
+    if (a === '--count' && i + 1 < argv.length) opts.count = Math.max(1, Number(argv[++i]) || 7600);
     else if (a === '--seed' && i + 1 < argv.length) opts.seed = Number(argv[++i]) >>> 0;
     else if ((a === '--jobs' || a === '-j') && i + 1 < argv.length) opts.jobs = Math.max(1, Number(argv[++i]) || 4);
     else if (a === '--fuel' && i + 1 < argv.length) opts.fuel = Math.max(50, Number(argv[++i]) || 300);

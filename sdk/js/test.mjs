@@ -29,6 +29,7 @@ import {
   createOptimizer,
   inspectWasm,
   optimizeWasm,
+  readPgoProfile,
 } from './index.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -195,6 +196,78 @@ function buildWasmWithOneImport() {
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...typeSection,
     ...importSection,
+  ]);
+}
+
+/**
+ * Build a valid Wasm module with exported memory, indirect function table (hot/cold
+ * targets), conditional branch, and loop for end-to-end Zero-Import Auto-PGO testing.
+ */
+function buildPgoBenchmarkWasm() {
+  // Type 0: (i32) -> i32
+  const typeSection = makeSection(1, [1, 0x60, 1, 0x7f, 1, 0x7f]);
+  // 3 functions: 0=run (exported), 1=hot_op, 2=cold_op
+  const funcSection = makeSection(3, [3, 0, 0, 0]);
+  // Table: funcref min=2
+  const tableSection = makeSection(4, [1, 0x70, 0x00, 2]);
+  // Memory: min=1 page
+  const memSection = makeSection(5, [1, 0x00, 1]);
+  // Exports: "run" -> func 0, "memory" -> mem 0
+  const expRun = Array.from(new TextEncoder().encode('run'));
+  const expMem = Array.from(new TextEncoder().encode('memory'));
+  const exportSection = makeSection(7, [
+    2,
+    expRun.length, ...expRun, 0x00, 0,
+    expMem.length, ...expMem, 0x02, 0,
+  ]);
+  // Elem: table 0 offset 0 -> [func 1 (hot_op), func 2 (cold_op)]
+  const elemSection = makeSection(9, [1, 0x00, 0x41, 0, 0x0b, 2, 1, 2]);
+
+  // Body 0: run(n: i32) -> i32
+  //   (local i32 i32) ;; 1=acc, 2=i
+  //   if (n < 0) return call_indirect(type 0)(n, slot 1);
+  //   loop: acc += call_indirect(type 0)(i, slot 0); i++; br_if (i < n)
+  //   return acc
+  const body0 = [
+    1, 2, 0x7f, // locals 1 (acc), 2 (i)
+    0x20, 0, 0x41, 0, 0x48, // local.get 0; i32.const 0; i32.lt_s
+    0x04, 0x40, // if (void)
+      0x20, 0, 0x41, 1, 0x11, 0, 0, // call_indirect type 0 table 0 (arg=n, idx=1 -> cold_op)
+      0x0f, // return
+    0x0b, // end if
+    0x03, 0x40, // loop
+      0x20, 1, // local.get acc
+      0x20, 2, 0x41, 0, 0x11, 0, 0, // call_indirect type 0 table 0 (arg=i, idx=0 -> hot_op)
+      0x6a, // i32.add
+      0x21, 1, // local.set acc
+      0x20, 2, 0x41, 1, 0x6a, 0x22, 2, // i = i + 1; local.tee i
+      0x20, 0, 0x48, // i32.lt_s n
+      0x0d, 0, // br_if 0
+    0x0b, // end loop
+    0x20, 1, // local.get acc
+    0x0b, // end func
+  ];
+  // Body 1: hot_op(x) -> (x * 3) + 1
+  const body1 = [0, 0x20, 0, 0x41, 3, 0x6c, 0x41, 1, 0x6a, 0x0b];
+  // Body 2: cold_op(x) -> (x * 17) - 5
+  const body2 = [0, 0x20, 0, 0x41, 17, 0x6c, 0x41, 5, 0x6b, 0x0b];
+
+  const codeSection = makeSection(10, [
+    3,
+    ...encodeU32Leb(body0.length), ...body0,
+    ...encodeU32Leb(body1.length), ...body1,
+    ...encodeU32Leb(body2.length), ...body2,
+  ]);
+
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSection,
+    ...funcSection,
+    ...tableSection,
+    ...memSection,
+    ...exportSection,
+    ...elemSection,
+    ...codeSection,
   ]);
 }
 
@@ -513,7 +586,12 @@ async function main() {
     assert.equal(ver, 'bloodywasm-optimizer 2.0.0');
 
     const help = execFileSync(process.execPath, [binCliPath, '--help'], { encoding: 'utf8' });
-    assert.ok(help.includes('--traps-never-happen') && help.includes('--optimize-for-wire'));
+    assert.ok(
+      help.includes('--traps-never-happen') &&
+        help.includes('--optimize-for-wire') &&
+        help.includes('--pgo-instrument') &&
+        help.includes('--pgo-use')
+    );
 
     const workDir = mkdtempSync(join(tmpdir(), 'bwo-bin-test-'));
     try {
@@ -578,6 +656,91 @@ async function main() {
         input: sampleWasm,
       });
       assert.equal(sha256(piped), sha256(jsOutBytes), 'stdin/stdout pipe must match file output');
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('end-to-end Zero-Import Auto-PGO (pgoInstrument -> V8 run -> __bwo_pgo_ptr/len -> pgoProfile & CLI)', async () => {
+    const pgoSample = buildPgoBenchmarkWasm();
+    assert.ok(WebAssembly.validate(pgoSample), 'Synthetic PGO sample Wasm must validate');
+
+    const baseInst = await WebAssembly.instantiate(pgoSample, {});
+    const expectedHot = baseInst.instance.exports.run(50);
+    const expectedCold = baseInst.instance.exports.run(-5);
+    assert.equal(expectedHot, 3725); // sum_{i=0}^{49} (3i + 1) = 3*(49*50/2) + 50 = 3725
+    assert.equal(expectedCold, -90); // (-5 * 17) - 5 = -90
+
+    // 1. Instrument with pgoInstrument: true (flag 0x1000)
+    const instRes = opt.optimize(pgoSample, { level: 'O3', pgoInstrument: true });
+    assert.ok(WebAssembly.validate(instRes.bytes), 'Instrumented Wasm must validate');
+    const instMod = await WebAssembly.compile(instRes.bytes);
+    assert.equal(
+      WebAssembly.Module.imports(instMod).length,
+      0,
+      'Instrumented Wasm must have 0 host imports'
+    );
+
+    // 2. Execute training workload in V8 and read profile via __bwo_pgo_ptr() / __bwo_pgo_len()
+    const inst = new WebAssembly.Instance(instMod, {});
+    assert.equal(typeof inst.exports.__bwo_pgo_ptr, 'function', 'Missing __bwo_pgo_ptr export');
+    assert.equal(typeof inst.exports.__bwo_pgo_len, 'function', 'Missing __bwo_pgo_len export');
+    assert.equal(inst.exports.run(50), expectedHot, 'Instrumented execution must be bit-exact');
+
+    const pgoPtr = Number(inst.exports.__bwo_pgo_ptr()) >>> 0;
+    const pgoLen = Number(inst.exports.__bwo_pgo_len()) >>> 0;
+    assert.ok(pgoLen >= 16, `Expected non-empty PGO profile (>= 16 B), got ${pgoLen}`);
+    const rawProfile = new Uint8Array(inst.exports.memory.buffer, pgoPtr, pgoLen).slice();
+    assert.equal(
+      new TextDecoder().decode(rawProfile.subarray(0, 4)),
+      'BPGO',
+      'Expected BPGO profile magic header'
+    );
+    const helperProfile = readPgoProfile(inst);
+    assert.equal(sha256(helperProfile), sha256(rawProfile), 'readPgoProfile() must match raw slice');
+
+    // 3. Re-optimize with collected pgoProfile (SDK) and verify bit-exact behavior
+    const pgoOpt = opt.optimize(pgoSample, { level: 'O3', pgoProfile: rawProfile });
+    assert.ok(WebAssembly.validate(pgoOpt.bytes), 'PGO-optimized Wasm must validate');
+    const pgoOptInst = await WebAssembly.instantiate(pgoOpt.bytes, {});
+    assert.equal(pgoOptInst.instance.exports.run(50), expectedHot, 'PGO -O3 hot path mismatch');
+    assert.equal(pgoOptInst.instance.exports.run(-5), expectedCold, 'PGO -O3 cold path mismatch');
+
+    // Subsequent call without pgoProfile must have cleared profile cleanly
+    const plainOpt = opt.optimize(pgoSample, { level: 'O3' });
+    assert.ok(WebAssembly.validate(plainOpt.bytes));
+
+    // 4. Verify npx CLI --pgo-instrument and --pgo-use SHA-256 parity with SDK
+    const workDir = mkdtempSync(join(tmpdir(), 'bwo-pgo-cli-'));
+    try {
+      const inPath = join(workDir, 'pgo-sample.wasm');
+      const instPath = join(workDir, 'pgo-inst.wasm');
+      const profPath = join(workDir, 'run.bwo-pgo');
+      const outPath = join(workDir, 'pgo-opt.wasm');
+      writeFileSync(inPath, pgoSample);
+      writeFileSync(profPath, rawProfile);
+
+      execFileSync(process.execPath, [binCliPath, inPath, '--pgo-instrument', '-o', instPath]);
+      assert.equal(
+        sha256(new Uint8Array(readFileSync(instPath))),
+        sha256(instRes.bytes),
+        'CLI --pgo-instrument must be SHA-256 identical to SDK pgoInstrument'
+      );
+
+      execFileSync(process.execPath, [
+        binCliPath,
+        inPath,
+        '-O3',
+        '--pgo-use',
+        profPath,
+        '-o',
+        outPath,
+      ]);
+      assert.equal(
+        sha256(new Uint8Array(readFileSync(outPath))),
+        sha256(pgoOpt.bytes),
+        'CLI --pgo-use must be SHA-256 identical to SDK pgoProfile'
+      );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

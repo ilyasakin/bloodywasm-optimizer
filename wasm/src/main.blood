@@ -22,6 +22,7 @@ priv struct WasmState {
     last_report_json: str
     last_wat: str
     last_error: str
+    pgo_profile: Vec<u8>
 }
 
 priv fn WasmState.new() -> WasmState {
@@ -30,6 +31,7 @@ priv fn WasmState.new() -> WasmState {
         last_report_json: ""
         last_wat: ""
         last_error: ""
+        pgo_profile: []
     }
 }
 
@@ -47,11 +49,6 @@ priv fn copy_slice_out(src: [u8], mut out: [u8]) -> i32 {
         let _ = std.slice.copy_bytes(mut out, src[0..n])
     }
     n.to_i32()
-}
-
-priv fn copy_str_out(s: str, mut out: [u8]) -> i32 {
-    let raw = std.bytes.of_str(s)
-    copy_slice_out(raw, mut out)
 }
 
 /// ABI version for host compatibility verification.
@@ -95,6 +92,7 @@ pub fn destroy(handle: u64) -> i32 {
 ///   bit 9    (0x200): OPTIMIZE_FOR_WIRE (--optimize-for-wire / optimizeForWire)
 ///   bit 10   (0x400): ENABLE_TAIL_CALL (--enable-tail-call / enableTailCall)
 ///   bit 11   (0x800): TRAPS_NEVER_HAPPEN (--traps-never-happen / trapsNeverHappen, opt-in)
+///   bit 12  (0x1000): PGO_INSTRUMENT (--pgo-instrument / pgoInstrument)
 ///
 /// Returns >= 0 (byte length of optimized Wasm) on success, or < 0 on error:
 ///   -1: invalid handle
@@ -122,6 +120,9 @@ pub fn optimize_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
     } else {
         let in_vec = copy_input_bytes(input)
         let opts = bloodywasm_opt.opt_options_from_flags(flags)
+        if !opts.pgo_instrument && !st.pgo_profile.is_empty() {
+            opts.pgo_profile_bytes = st.pgo_profile.clone()
+        }
         let res = bloodywasm_opt.optimize_wasm(in_vec, opts)
         st.last_report_json = res.report_json
         if !res.ok {
@@ -144,32 +145,59 @@ pub fn optimize_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
     rc
 }
 
-/// Returns byte length of the last optimized Wasm output.
-@export("last_output_len")
-pub fn last_output_len(handle: u64) -> u32 {
+priv fn state_field_len(handle: u64, kind: i32) -> u32 {
     if handle == 0 {
         return 0
     }
     let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
         return 0
     }
-    let n = st.last_output.len().to_u32()
+    let n = if kind == 0 {
+        st.last_output.len()
+    } else if kind == 1 {
+        st.last_report_json.len()
+    } else if kind == 2 {
+        st.last_wat.len()
+    } else {
+        st.last_error.len()
+    }.to_u32()
     std.hot.box_put(handle, move st)
     n
+}
+
+priv fn state_copy_field(handle: u64, kind: i32, mut out: [u8]) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    let n = if kind == 0 {
+        copy_slice_out(st.last_output.view_of(), mut out)
+    } else {
+        let s = if kind == 1 {
+            st.last_report_json
+        } else if kind == 2 {
+            st.last_wat
+        } else {
+            st.last_error
+        }
+        copy_slice_out(std.bytes.of_str(s), mut out)
+    }
+    std.hot.box_put(handle, move st)
+    n
+}
+
+/// Returns byte length of the last optimized Wasm output.
+@export("last_output_len")
+pub fn last_output_len(handle: u64) -> u32 {
+    state_field_len(handle, 0)
 }
 
 /// Copies the last optimized Wasm output into `out`. Returns bytes copied or < 0 on error.
 @export("copy_output")
 pub fn copy_output(handle: u64, mut out: [u8]) -> i32 {
-    if handle == 0 {
-        return -1
-    }
-    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
-        return -1
-    }
-    let n = copy_slice_out(st.last_output.view_of(), mut out)
-    std.hot.box_put(handle, move st)
-    n
+    state_copy_field(handle, 0, mut out)
 }
 
 /// Releases cached output, report, WAT, and error buffers inside linear memory.
@@ -213,17 +241,16 @@ pub fn inspect_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
         let emit_wat = (flags & 0x80) != 0
         let in_vec = copy_input_bytes(input)
         let rep = bloodywasm_opt.inspect_wasm(in_vec, emit_wat)
+        let json = std.json.encode(rep)
+        let n = json.len().to_i32()
+        st.last_report_json = json
         if !rep.ok {
-            st.last_error = rep.error.clone()
-            st.last_report_json = std.json.encode(rep)
+            st.last_error = rep.error
             -3
         } else {
             if emit_wat {
-                st.last_wat = rep.wat.clone()
+                st.last_wat = rep.wat
             }
-            let json = std.json.encode(rep)
-            let n = json.len().to_i32()
-            st.last_report_json = json
             n
         }
     }
@@ -235,85 +262,62 @@ pub fn inspect_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
 /// Returns UTF-8 byte length of the last JSON report (from `optimize_wasm` or `inspect_wasm`).
 @export("last_report_json_len")
 pub fn last_report_json_len(handle: u64) -> u32 {
-    if handle == 0 {
-        return 0
-    }
-    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
-        return 0
-    }
-    let n = st.last_report_json.len().to_u32()
-    std.hot.box_put(handle, move st)
-    n
+    state_field_len(handle, 1)
 }
 
 /// Copies the last UTF-8 JSON report into `out`. Returns bytes copied or < 0 on error.
 @export("last_report_json")
 pub fn last_report_json(handle: u64, mut out: [u8]) -> i32 {
-    if handle == 0 {
-        return -1
-    }
-    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
-        return -1
-    }
-    let n = copy_str_out(st.last_report_json, mut out)
-    std.hot.box_put(handle, move st)
-    n
+    state_copy_field(handle, 1, mut out)
 }
 
 /// Returns UTF-8 byte length of the last emitted WAT disassembly.
 @export("last_wat_len")
 pub fn last_wat_len(handle: u64) -> u32 {
-    if handle == 0 {
-        return 0
-    }
-    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
-        return 0
-    }
-    let n = st.last_wat.len().to_u32()
-    std.hot.box_put(handle, move st)
-    n
+    state_field_len(handle, 2)
 }
 
 /// Copies the last UTF-8 WAT disassembly into `out`. Returns bytes copied or < 0 on error.
 @export("last_wat")
 pub fn last_wat(handle: u64, mut out: [u8]) -> i32 {
-    if handle == 0 {
-        return -1
-    }
-    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
-        return -1
-    }
-    let n = copy_str_out(st.last_wat, mut out)
-    std.hot.box_put(handle, move st)
-    n
+    state_copy_field(handle, 2, mut out)
 }
 
 /// Returns UTF-8 byte length of the last error message (0 if none).
 @export("last_error_len")
 pub fn last_error_len(handle: u64) -> u32 {
-    if handle == 0 {
-        return 0
-    }
-    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
-        return 0
-    }
-    let n = st.last_error.len().to_u32()
-    std.hot.box_put(handle, move st)
-    n
+    state_field_len(handle, 3)
 }
 
 /// Copies the last UTF-8 error message into `out`. Returns bytes copied or < 0 on error.
 @export("last_error")
 pub fn last_error(handle: u64, mut out: [u8]) -> i32 {
+    state_copy_field(handle, 3, mut out)
+}
+
+/// Registers a collected Auto-PGO profile buffer (`.bwo-pgo`) on this optimizer handle
+/// for subsequent `optimize_wasm` calls. Passing empty bytes clears the profile.
+/// Returns byte length stored (>= 0), or -1 on invalid handle.
+@export("set_pgo_profile")
+pub fn set_pgo_profile(handle: u64, data: [u8]) -> i32 {
     if handle == 0 {
         return -1
     }
     let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
         return -1
     }
-    let n = copy_str_out(st.last_error, mut out)
+    st.pgo_profile = copy_input_bytes(data)
+    let n = st.pgo_profile.len().to_i32()
     std.hot.box_put(handle, move st)
     n
+}
+
+/// Clears any registered Auto-PGO profile buffer on this optimizer handle.
+/// Returns 0 on success, or -1 on invalid handle.
+@export("clear_pgo_profile")
+pub fn clear_pgo_profile(handle: u64) -> i32 {
+    let empty: Vec<u8> = []
+    set_pgo_profile(handle, empty.view_of())
 }
 
 test "wasm abi optimize and inspect roundtrip" {
@@ -349,11 +353,20 @@ test "wasm abi optimize and inspect roundtrip" {
     assert erc < 0
     assert last_error_len(h) > 0
 
-    // v2.0/v4.0 flags: OPTIMIZE_FOR_WIRE (0x200) | ENABLE_TAIL_CALL (0x400) | TRAPS_NEVER_HAPPEN (0x800)
+    // v2.0/v4.0/v7.0 flags: OPTIMIZE_FOR_WIRE (0x200) | ENABLE_TAIL_CALL (0x400) | TRAPS_NEVER_HAPPEN (0x800)
     let rc2 = optimize_wasm(h, minimal.view_of(), 5 | 0x200 | 0x400 | 0x800)
     assert rc2 == 8
     assert last_output_len(h) == 8
     assert last_error_len(h) == 0
+
+    // v7.0 Auto-PGO ABI: set_pgo_profile / clear_pgo_profile + PGO_INSTRUMENT (0x1000)
+    let fake_pgo: Vec<u8> = [0x42, 0x50, 0x47, 0x4F]
+    assert set_pgo_profile(h, fake_pgo.view_of()) == 4
+    let rc3 = optimize_wasm(h, minimal.view_of(), 3)
+    assert rc3 == 8
+    assert clear_pgo_profile(h) == 0
+    let rc4 = optimize_wasm(h, minimal.view_of(), 0x1000)
+    assert rc4 >= 8
 
     assert free_output(h) == 0
     assert last_output_len(h) == 0

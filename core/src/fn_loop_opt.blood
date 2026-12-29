@@ -47,6 +47,49 @@ priv fn uniform_fill_byte_i64(v: i64) -> Option<i32> {
 // -> `<base + OFF>; i32.const B; i32.const END; memory.fill; i32.const END; local.set $idx`
 //    (guarded by `memory.size < 65536` when `mem` isn't statically < 4 GiB, or runs directly!)
 // ----------------------------------------------------------------------------
+priv fn emit_const_fill_body(mut out: Vec<Instr>, base_l: u32, base_off: i32, fill_byte: i32, end_v: i32, idx_l: u32) {
+    out.push(Instr.LocalGet { idx: base_l })
+    if base_off != 0 {
+        out.push(Instr.I32Const { v: base_off })
+        out.push(Instr.I32Add)
+    }
+    out.push(Instr.I32Const { v: fill_byte })
+    out.push(Instr.I32Const { v: end_v })
+    out.push(instr_memory_fill(0))
+    out.push(Instr.I32Const { v: end_v })
+    out.push(Instr.LocalSet { idx: idx_l })
+}
+
+priv fn emit_scaled_cnt(mut out: Vec<Instr>, cnt_l: u32, shift: i32) {
+    out.push(Instr.LocalGet { idx: cnt_l })
+    out.push(Instr.I32WrapI64)
+    if shift > 0 {
+        out.push(Instr.I32Const { v: shift })
+        out.push(Instr.I32Shl)
+    }
+}
+
+priv fn emit_simd_memchr_core(mut func: FuncBody, mut out: Vec<Instr>, p_l: u32, tgt: i32) {
+    out.push(Instr.Loop { bt: BlockType.Empty })
+    out.push(Instr.LocalGet { idx: p_l })
+    out.push(Instr.I32Const { v: 65535 })
+    out.push(Instr.I32And)
+    out.push(Instr.I32Const { v: 65520 })
+    out.push(Instr.I32GtU)
+    out.push(Instr.BrIf { depth: 1 })
+    out.push(Instr.LocalGet { idx: p_l })
+    out.push(instr_v128_load(mut func, 0, 0))
+    out.push(Instr.I32Const { v: tgt })
+    out.push(Instr.SimdOp { sub: SIMD_I8X16_SPLAT })
+    out.push(Instr.SimdOp { sub: SIMD_I8X16_EQ })
+    out.push(Instr.SimdOp { sub: SIMD_I8X16_BITMASK })
+    out.push(Instr.BrIf { depth: 1 })
+    out.push(Instr.LocalGet { idx: p_l })
+    out.push(Instr.I32Const { v: 16 })
+    out.push(Instr.I32Add)
+    out.push(Instr.LocalSet { idx: p_l })
+}
+
 priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
     let code = func.code
     let n = code.len()
@@ -122,47 +165,22 @@ priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> b
                         && code[val_pc + 6] == (Instr.Br { depth: 1 })
                     {
                         if mem_always_lt_4g {
-                            // Replace `0; set $idx; loop ... end` with `memory.fill`!
                             let _ = pop_i_lo(mut out)
                             let _ = pop_i_lo(mut out)
-                            out.push(Instr.LocalGet { idx: base_l })
-                            if base_off != 0 {
-                                out.push(Instr.I32Const { v: base_off })
-                                out.push(Instr.I32Add)
-                            }
-                            out.push(Instr.I32Const { v: fill_byte })
-                            out.push(Instr.I32Const { v: end_v })
-                            out.push(instr_memory_fill(0))
-                            out.push(Instr.I32Const { v: end_v })
-                            out.push(Instr.LocalSet { idx: idx_l })
-                            changed = true
-                            i = le + 1
-                            continue
+                            emit_const_fill_body(mut out, base_l, base_off, fill_byte, end_v, idx_l)
                         } else {
-                            // Guarded by `memory.size 0 < 65536` (100% sound even on 4 GiB memory!)
                             out.push(Instr.MemorySize { mem_idx: 0 })
                             out.push(Instr.I32Const { v: 65536 })
                             out.push(Instr.I32LtU)
                             out.push(Instr.If { bt: BlockType.Empty })
-                            out.push(Instr.LocalGet { idx: base_l })
-                            if base_off != 0 {
-                                out.push(Instr.I32Const { v: base_off })
-                                out.push(Instr.I32Add)
-                            }
-                            out.push(Instr.I32Const { v: fill_byte })
-                            out.push(Instr.I32Const { v: end_v })
-                            out.push(instr_memory_fill(0))
-                            out.push(Instr.I32Const { v: end_v })
-                            out.push(Instr.LocalSet { idx: idx_l })
+                            emit_const_fill_body(mut out, base_l, base_off, fill_byte, end_v, idx_l)
                             out.push(Instr.Else)
-                            // Original loop has only `br 1` targeting itself -> depths unchanged inside Else!
-                            let p = i
-                            while p <= le { out.push(code[p]); p += 1 }
+                            for p in i..(le + 1) { out.push(code[p]) }
                             out.push(Instr.End)
-                            changed = true
-                            i = le + 1
-                            continue
                         }
+                        changed = true
+                        i = le + 1
+                        continue
                     }
                 }
             }
@@ -248,20 +266,10 @@ priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -
                 out.push(Instr.If { bt: BlockType.Empty })
                 out.push(Instr.LocalGet { idx: p_l })
                 out.push(Instr.I32Const { v: fill_byte })
-                out.push(Instr.LocalGet { idx: n_l })
-                out.push(Instr.I32WrapI64)
-                if shift > 0 {
-                    out.push(Instr.I32Const { v: shift })
-                    out.push(Instr.I32Shl)
-                }
+                emit_scaled_cnt(mut out, n_l, shift)
                 out.push(instr_memory_fill(0))
                 out.push(Instr.LocalGet { idx: p_l })
-                out.push(Instr.LocalGet { idx: n_l })
-                out.push(Instr.I32WrapI64)
-                if shift > 0 {
-                    out.push(Instr.I32Const { v: shift })
-                    out.push(Instr.I32Shl)
-                }
+                emit_scaled_cnt(mut out, n_l, shift)
                 out.push(Instr.I32Add)
                 out.push(Instr.LocalSet { idx: p_l })
                 out.push(Instr.I64Const { v: 0 })
@@ -411,42 +419,21 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
                 out.push(Instr.LocalGet { idx: dst_l })
                 out.push(Instr.LocalGet { idx: src_l })
                 out.push(Instr.I32Sub)
-                out.push(Instr.LocalGet { idx: cnt_l })
-                out.push(Instr.I32WrapI64)
-                if shift > 0 {
-                    out.push(Instr.I32Const { v: shift })
-                    out.push(Instr.I32Shl)
-                }
+                emit_scaled_cnt(mut out, cnt_l, shift)
                 out.push(Instr.I32GeU)
                 out.push(Instr.I32Or)
                 out.push(Instr.I32And)
                 out.push(Instr.If { bt: BlockType.Empty })
-                // Fast native `memory.copy(dst, src, bytes)`!
                 out.push(Instr.LocalGet { idx: dst_l })
                 out.push(Instr.LocalGet { idx: src_l })
-                out.push(Instr.LocalGet { idx: cnt_l })
-                out.push(Instr.I32WrapI64)
-                if shift > 0 {
-                    out.push(Instr.I32Const { v: shift })
-                    out.push(Instr.I32Shl)
-                }
+                emit_scaled_cnt(mut out, cnt_l, shift)
                 out.push(instr_memory_copy(0, 0))
                 out.push(Instr.LocalGet { idx: src_l })
-                out.push(Instr.LocalGet { idx: cnt_l })
-                out.push(Instr.I32WrapI64)
-                if shift > 0 {
-                    out.push(Instr.I32Const { v: shift })
-                    out.push(Instr.I32Shl)
-                }
+                emit_scaled_cnt(mut out, cnt_l, shift)
                 out.push(Instr.I32Add)
                 out.push(Instr.LocalSet { idx: src_l })
                 out.push(Instr.LocalGet { idx: dst_l })
-                out.push(Instr.LocalGet { idx: cnt_l })
-                out.push(Instr.I32WrapI64)
-                if shift > 0 {
-                    out.push(Instr.I32Const { v: shift })
-                    out.push(Instr.I32Shl)
-                }
+                emit_scaled_cnt(mut out, cnt_l, shift)
                 out.push(Instr.I32Add)
                 out.push(Instr.LocalSet { idx: dst_l })
                 out.push(Instr.I64Const { v: 0 })
@@ -532,30 +519,12 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
             && code[i + 17] == (Instr.BrIf { depth: 1 })
             && code[i + 18] is Instr.Br { .. }
         {
-            // Prepend 16-byte SIMD128 fast-skip loop (0 new locals, 100% page-safe!):
             out.push(Instr.Block { bt: BlockType.Empty })
             out.push(Instr.LocalGet { idx: n_l })
             out.push(Instr.I64Const { v: 16 })
             out.push(Instr.I64LtU)
             out.push(Instr.BrIf { depth: 0 })
-            out.push(Instr.Loop { bt: BlockType.Empty })
-            out.push(Instr.LocalGet { idx: p_l })
-            out.push(Instr.I32Const { v: 65535 })
-            out.push(Instr.I32And)
-            out.push(Instr.I32Const { v: 65520 })
-            out.push(Instr.I32GtU)
-            out.push(Instr.BrIf { depth: 1 })
-            out.push(Instr.LocalGet { idx: p_l })
-            out.push(instr_v128_load(mut func, 0, 0))
-            out.push(Instr.I32Const { v: tgt })
-            out.push(Instr.SimdOp { sub: SIMD_I8X16_SPLAT })
-            out.push(Instr.SimdOp { sub: SIMD_I8X16_EQ })
-            out.push(Instr.SimdOp { sub: SIMD_I8X16_BITMASK })
-            out.push(Instr.BrIf { depth: 1 })
-            out.push(Instr.LocalGet { idx: p_l })
-            out.push(Instr.I32Const { v: 16 })
-            out.push(Instr.I32Add)
-            out.push(Instr.LocalSet { idx: p_l })
+            emit_simd_memchr_core(mut func, mut out, p_l, tgt)
             out.push(Instr.LocalGet { idx: n_l })
             out.push(Instr.I64Const { v: 16 })
             out.push(Instr.I64Sub)
@@ -636,24 +605,7 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
                     out.push(Instr.I64Const { v: 16 })
                     out.push(Instr.I64LtU)
                     out.push(Instr.BrIf { depth: 0 })
-                    out.push(Instr.Loop { bt: BlockType.Empty })
-                    out.push(Instr.LocalGet { idx: p_l })
-                    out.push(Instr.I32Const { v: 65535 })
-                    out.push(Instr.I32And)
-                    out.push(Instr.I32Const { v: 65520 })
-                    out.push(Instr.I32GtU)
-                    out.push(Instr.BrIf { depth: 1 })
-                    out.push(Instr.LocalGet { idx: p_l })
-                    out.push(instr_v128_load(mut func, 0, 0))
-                    out.push(Instr.I32Const { v: tgt })
-                    out.push(Instr.SimdOp { sub: SIMD_I8X16_SPLAT })
-                    out.push(Instr.SimdOp { sub: SIMD_I8X16_EQ })
-                    out.push(Instr.SimdOp { sub: SIMD_I8X16_BITMASK })
-                    out.push(Instr.BrIf { depth: 1 })
-                    out.push(Instr.LocalGet { idx: p_l })
-                    out.push(Instr.I32Const { v: 16 })
-                    out.push(Instr.I32Add)
-                    out.push(Instr.LocalSet { idx: p_l })
+                    emit_simd_memchr_core(mut func, mut out, p_l, tgt)
                     out.push(Instr.LocalGet { idx: idx_l })
                     out.push(Instr.I64Const { v: 16 })
                     out.push(Instr.I64Add)
@@ -1007,12 +959,12 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                         q += 1
                     }
                     // Inside 2 nested `If`s -> outer branches increment by `+2`!
-                    emit_slice_inc_br_by(fast_l, 0, fast_l.len(), 2, mut out, func.br_tables, mut new_br_tables)
+                    emit_slice_inc_br_by_nd(fast_l, 0, fast_l.len(), 0, 2, mut out, func.br_tables, mut new_br_tables)
                     out.push(Instr.Else)
-                    emit_slice_inc_br_by(code, i, le + 1, 2, mut out, func.br_tables, mut new_br_tables)
+                    emit_slice_inc_br_by_nd(code, i, le + 1, 0, 2, mut out, func.br_tables, mut new_br_tables)
                     out.push(Instr.End)
                     out.push(Instr.Else)
-                    emit_slice_inc_br_by(code, i, le + 1, 1, mut out, func.br_tables, mut new_br_tables)
+                    emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
                     out.push(Instr.End)
                     changed = true
                     matched = true
@@ -1049,23 +1001,22 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
 // at the very top of each iteration (before ANY op runs!) and bails to the exact
 // original slow loop if triggered! 100% sound in ALL modes, zero alias assumptions!
 // ----------------------------------------------------------------------------
-priv fn emit_slice_inc_br_by(
+pub fn emit_slice_inc_br_by_nd(
     code: Vec<Instr>,
     start: u64,
     end: u64,
+    init_nd: u32,
     delta: u32,
     mut out: Vec<Instr>,
     old_br_tables: Vec<Vec<u32>>,
     mut new_br_tables: Vec<Vec<u32>>,
 ) {
-    let nd: u32 = 0
+    let nd = init_nd
     let p = start
     while p < end {
         let op = code[p]
         match op {
-            Instr.Block { .. } => { nd += 1; out.push(op) }
-            Instr.Loop { .. } => { nd += 1; out.push(op) }
-            Instr.If { .. } => { nd += 1; out.push(op) }
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => { nd += 1; out.push(op) }
             Instr.End => {
                 if nd > 0 { nd -= 1 }
                 out.push(op)
@@ -1184,52 +1135,14 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
                         out.push(Instr.I64Load { align: ld_al, offset: ld_off })
                         out.push(Instr.I64Eqz)
                         out.push(Instr.BrIf { depth: 1 })
-                        // Emit `<prefix>` (`i+1..cond_pc`) and `<suffix>` (`if_end+1..le`) with `nd = 1`, `delta = 2`!
-                        let nd: u32 = 1
-                        let m_pc = i + 1
-                        while m_pc < le {
-                            if m_pc == cond_pc {
-                                m_pc = if_end + 1
-                                continue
-                            }
-                            let mop = code[m_pc]
-                            match mop {
-                                Instr.Block { .. } => { nd += 1; out.push(mop) }
-                                Instr.Loop { .. } => { nd += 1; out.push(mop) }
-                                Instr.If { .. } => { nd += 1; out.push(mop) }
-                                Instr.End => {
-                                    if nd > 0 { nd -= 1 }
-                                    out.push(mop)
-                                }
-                                Instr.Br { depth } => {
-                                    let d = if depth >= nd { depth + 2 } else { depth }
-                                    out.push(Instr.Br { depth: d })
-                                }
-                                Instr.BrIf { depth } => {
-                                    let d = if depth >= nd { depth + 2 } else { depth }
-                                    out.push(Instr.BrIf { depth: d })
-                                }
-                                Instr.BrTable { table_idx, default_depth } => {
-                                    let new_def = if default_depth >= nd { default_depth + 2 } else { default_depth }
-                                    let old_tbl = func.br_tables[table_idx.to_u64()]
-                                    let new_tbl: Vec<u32> = Vec.with_capacity<u32>(old_tbl.len())
-                                    for j in 0..old_tbl.len() {
-                                        let d = old_tbl[j]
-                                        new_tbl.push(if d >= nd { d + 2 } else { d })
-                                    }
-                                    let nti = new_br_tables.len().to_u32()
-                                    new_br_tables.push(move new_tbl)
-                                    out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
-                                }
-                                _ => { out.push(mop) }
-                            }
-                            m_pc += 1
-                        }
+                        // Emit `<prefix>` (`i+1..cond_pc`) and `<suffix>` (`if_end+1..le`) with `init_nd = 1`, `delta = 2`!
+                        emit_slice_inc_br_by_nd(code, i + 1, cond_pc, 1, 2, mut out, func.br_tables, mut new_br_tables)
+                        emit_slice_inc_br_by_nd(code, if_end + 1, le, 1, 2, mut out, func.br_tables, mut new_br_tables)
                         out.push(Instr.End) // end fast loop
                         out.push(Instr.Br { depth: 1 }) // jump to `$done`!
                         out.push(Instr.End) // end `$bail`
                         // Exact original slow loop (outer branches incremented by `+1` for `$done`!)
-                        emit_slice_inc_br_by(code, i, le + 1, 1, mut out, func.br_tables, mut new_br_tables)
+                        emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
                         out.push(Instr.End) // end `$done`
                         changed = true
                         matched = true

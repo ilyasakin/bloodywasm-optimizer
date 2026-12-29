@@ -37,6 +37,8 @@ function printUsage() {
       `  --enable-tail-call          Enable Wasm 2.0 tail-call lowering (return_call)\n` +
       `  --traps-never-happen, --assume-no-traps\n` +
       `                              Opt-in aggressive speed mode assuming traps never fire\n` +
+      `  --pgo-instrument            Emit zero-import Auto-PGO instrumented .wasm\n` +
+      `  --pgo-use <profile.bwo-pgo> Optimize using a collected .bwo-pgo runtime profile\n` +
       `  --enable-simd, --enable-bulk-memory, --enable-sign-ext,\n` +
       `  --enable-nontrapping-float-to-int, --enable-multivalue,\n` +
       `  --enable-reference-types, --enable-mutable-globals, --all-features\n` +
@@ -63,6 +65,8 @@ function parseArgs(argv) {
     optimizeForWire: false,
     enableTailCall: false,
     trapsNeverHappen: false,
+    pgoInstrument: false,
+    pgoUsePath: null,
     printPasses: false,
     showStats: false,
     jsonOutput: false,
@@ -108,6 +112,15 @@ function parseArgs(argv) {
       opts.enableTailCall = true;
     } else if (a === '--traps-never-happen' || a === '--assume-no-traps') {
       opts.trapsNeverHappen = true;
+    } else if (a === '--pgo-instrument') {
+      opts.pgoInstrument = true;
+    } else if (a === '--pgo-use') {
+      if (i + 1 >= argv.length) {
+        throw new Error(`missing profile path after '${a}'`);
+      }
+      opts.pgoUsePath = argv[++i];
+    } else if (a.startsWith('--pgo-use=')) {
+      opts.pgoUsePath = a.slice('--pgo-use='.length);
     } else if (a === '--print-passes') {
       opts.printPasses = true;
     } else if (a === '--stats') {
@@ -246,6 +259,19 @@ async function main() {
     process.exit(1);
   }
 
+  let pgoProfileBytes;
+  if (cli.pgoUsePath !== null) {
+    try {
+      const pbuf = readFileSync(cli.pgoUsePath);
+      pgoProfileBytes = new Uint8Array(pbuf.buffer, pbuf.byteOffset, pbuf.byteLength);
+    } catch (err) {
+      process.stderr.write(
+        `bloodywasm-optimizer: error: failed to read PGO profile '${cli.pgoUsePath}': ${err.message}\n`
+      );
+      process.exit(1);
+    }
+  }
+
   const optimizer = await createOptimizer();
   try {
     if (cli.inspectOnly) {
@@ -267,6 +293,8 @@ async function main() {
       optimizeForWire: cli.optimizeForWire,
       enableTailCall: cli.enableTailCall,
       trapsNeverHappen: cli.trapsNeverHappen,
+      pgoInstrument: cli.pgoInstrument,
+      ...(pgoProfileBytes !== undefined ? { pgoProfile: pgoProfileBytes } : {}),
       emitWat: cli.emitWat,
     });
 

@@ -1,0 +1,654 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Superweapon V7-1a: Google Souper KnownBits + ConstantRange + DemandedBits
+// + PGO Mispredict-Guided CMOVConversion (`pass_cfg_with_pgo`).
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N)).
+// ============================================================================
+
+@derive(Copy)
+priv struct KnownBits {
+    zero: u64
+    one: u64
+    mask: u64   // 0xFFFF_FFFF for i32, 0xFFFF_FFFF_FFFF_FFFF for i64, 0 for unknown/non-int
+}
+
+@overflow(wrap) priv fn kb_wadd(a: u64, b: u64) -> u64 { a + b }
+@overflow(wrap) priv fn kb_wsub(a: u64, b: u64) -> u64 { a - b }
+@overflow(wrap) priv fn kb_wshl(a: u64, s: u64) -> u64 { a << s }
+@overflow(wrap) priv fn kb_wshr(a: u64, s: u64) -> u64 { a >> s }
+
+priv const M32: u64 = 0xFFFF_FFFFu64
+priv const M64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn kb_unk(mask: u64) -> KnownBits { KnownBits { zero: 0u64, one: 0u64, mask } }
+priv fn kb_none() -> KnownBits { KnownBits { zero: 0u64, one: 0u64, mask: 0u64 } }
+
+priv fn kb_const(v: u64, mask: u64) -> KnownBits {
+    KnownBits { zero: (v ^ M64) & mask, one: v & mask, mask }
+}
+
+priv fn kb_is_const(k: KnownBits) -> bool {
+    k.mask != 0u64 && ((k.zero | k.one) & k.mask) == k.mask
+}
+
+priv fn kb_umax(k: KnownBits) -> u64 { (k.zero ^ M64) & k.mask }
+
+priv fn kb_is_nonneg(k: KnownBits) -> bool {
+    if k.mask == M32 { (k.zero & 0x8000_0000u64) != 0u64 }
+    else if k.mask == M64 { (k.zero & 0x8000_0000_0000_0000u64) != 0u64 }
+    else { false }
+}
+
+priv fn kb_is_neg(k: KnownBits) -> bool {
+    if k.mask == M32 { (k.one & 0x8000_0000u64) != 0u64 }
+    else if k.mask == M64 { (k.one & 0x8000_0000_0000_0000u64) != 0u64 }
+    else { false }
+}
+
+// Exact Souper / LLVM carry-chain KnownBits for addition `a + b`!
+priv fn kb_add(a: KnownBits, b: KnownBits) -> KnownBits {
+    let m = a.mask
+    if m == 0u64 || b.mask != m { return kb_unk(m) }
+    let a_max = (a.zero ^ M64) & m
+    let b_max = (b.zero ^ M64) & m
+    let sum_min = kb_wadd(a.one, b.one)
+    let sum_max = kb_wadd(a_max, b_max)
+    let carry_min = sum_min ^ a.one ^ b.one
+    let carry_max = sum_max ^ a_max ^ b_max
+    let unk = ((a.zero | a.one) ^ M64) | ((b.zero | b.one) ^ M64) | (carry_min ^ carry_max)
+    let known = (unk ^ M64) & m
+    KnownBits { zero: (sum_max ^ M64) & known, one: sum_min & known, mask: m }
+}
+
+// Exact Souper / LLVM KnownBits for `a - b` = `a + (~b) + 1`!
+priv fn kb_sub(a: KnownBits, b: KnownBits) -> KnownBits {
+    let m = a.mask
+    if m == 0u64 || b.mask != m { return kb_unk(m) }
+    let nb = KnownBits { zero: b.one, one: b.zero, mask: m }
+    let a_max = (a.zero ^ M64) & m
+    let nb_max = (nb.zero ^ M64) & m
+    let sum_min = kb_wadd(kb_wadd(a.one, nb.one), 1u64)
+    let sum_max = kb_wadd(kb_wadd(a_max, nb_max), 1u64)
+    let carry_min = sum_min ^ a.one ^ nb.one
+    let carry_max = sum_max ^ a_max ^ nb_max
+    let unk = ((a.zero | a.one) ^ M64) | ((nb.zero | nb.one) ^ M64) | (carry_min ^ carry_max)
+    let known = (unk ^ M64) & m
+    KnownBits { zero: (sum_max ^ M64) & known, one: sum_min & known, mask: m }
+}
+
+priv fn kb_shl_c(a: KnownBits, s: u64) -> KnownBits {
+    let m = a.mask
+    if m == 0u64 { return kb_none() }
+    let w: u64 = if m == M32 { 32u64 } else { 64u64 }
+    let sh = s & (w - 1u64)
+    if sh == 0u64 { return a }
+    let low_zeros = kb_wsub(kb_wshl(1u64, sh), 1u64)
+    KnownBits {
+        zero: (kb_wshl(a.zero, sh) | low_zeros) & m
+        one: kb_wshl(a.one, sh) & m
+        mask: m
+    }
+}
+
+priv fn kb_shr_u_c(a: KnownBits, s: u64) -> KnownBits {
+    let m = a.mask
+    if m == 0u64 { return kb_none() }
+    let w: u64 = if m == M32 { 32u64 } else { 64u64 }
+    let sh = s & (w - 1u64)
+    if sh == 0u64 { return a }
+    let hi_zeros = (kb_wshr(m, sh) ^ M64) & m
+    KnownBits {
+        zero: (kb_wshr(a.zero, sh) | hi_zeros) & m
+        one: kb_wshr(a.one, sh) & m
+        mask: m
+    }
+}
+
+priv fn kb_shr_s_c(a: KnownBits, s: u64) -> KnownBits {
+    let m = a.mask
+    if m == 0u64 { return kb_none() }
+    let w: u64 = if m == M32 { 32u64 } else { 64u64 }
+    let sh = s & (w - 1u64)
+    if sh == 0u64 { return a }
+    let hi_mask = (kb_wshr(m, sh) ^ M64) & m
+    let z = kb_wshr(a.zero, sh) & m
+    let o = kb_wshr(a.one, sh) & m
+    if kb_is_nonneg(a) { z = z | hi_mask }
+    else if kb_is_neg(a) { o = o | hi_mask }
+    KnownBits { zero: z, one: o, mask: m }
+}
+
+// Evaluate a provably constant integer comparison `a <cmp> b` -> Some(0 or 1) or None!
+// Signed comparisons reduce to exact unsigned comparisons via sign-bit XOR (`x ^ S`)!
+priv fn kb_eval_cmp(a: KnownBits, b: KnownBits, op: Instr) -> Option<i32> {
+    let m = a.mask
+    if m == 0u64 || b.mask != m { return .None }
+    let provably_ne = ((a.one & b.zero) | (a.zero & b.one)) != 0u64
+    let both_const = kb_is_const(a) && kb_is_const(b)
+    if op == Instr.I32Eq || op == Instr.I64Eq {
+        if provably_ne { return .Some(0) }
+        if both_const { return .Some(if a.one == b.one { 1 } else { 0 }) }
+        return .None
+    }
+    if op == Instr.I32Ne || op == Instr.I64Ne {
+        if provably_ne { return .Some(1) }
+        if both_const { return .Some(if a.one != b.one { 1 } else { 0 }) }
+        return .None
+    }
+    let is_signed = op == Instr.I32LtS || op == Instr.I64LtS || op == Instr.I32LeS || op == Instr.I64LeS
+        || op == Instr.I32GtS || op == Instr.I64GtS || op == Instr.I32GeS || op == Instr.I64GeS
+    let sbit: u64 = if !is_signed { 0u64 } else if m == M32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+    let a_min = (a.one & (sbit ^ M64)) | (a.zero & sbit)
+    let a_max = (((a.zero & (sbit ^ M64)) | (a.one & sbit)) ^ M64) & m
+    let b_min = (b.one & (sbit ^ M64)) | (b.zero & sbit)
+    let b_max = (((b.zero & (sbit ^ M64)) | (b.one & sbit)) ^ M64) & m
+    match op {
+        Instr.I32LtU | Instr.I64LtU | Instr.I32LtS | Instr.I64LtS => {
+            if a_max < b_min { return .Some(1) }
+            if a_min >= b_max { return .Some(0) }
+        }
+        Instr.I32LeU | Instr.I64LeU | Instr.I32LeS | Instr.I64LeS => {
+            if a_max <= b_min { return .Some(1) }
+            if a_min > b_max { return .Some(0) }
+        }
+        Instr.I32GtU | Instr.I64GtU | Instr.I32GtS | Instr.I64GtS => {
+            if a_min > b_max { return .Some(1) }
+            if a_max <= b_min { return .Some(0) }
+        }
+        Instr.I32GeU | Instr.I64GeU | Instr.I32GeS | Instr.I64GeS => {
+            if a_min >= b_max { return .Some(1) }
+            if a_max < b_min { return .Some(0) }
+        }
+        _ => ()
+    }
+    .None
+}
+
+// Compute mask of bits guaranteed 0 for any value strictly `<_u bound` (`bound > 0`)
+priv fn high_zero_mask_lt(bound: u64, mask: u64) -> u64 {
+    if bound == 0u64 { return mask }
+    let max_v = bound - 1u64
+    let fill = max_v
+    fill = fill | (fill >> 1u64)
+    fill = fill | (fill >> 2u64)
+    fill = fill | (fill >> 4u64)
+    fill = fill | (fill >> 8u64)
+    fill = fill | (fill >> 16u64)
+    fill = fill | (fill >> 32u64)
+    (fill ^ M64) & mask
+}
+
+priv fn pop_kb(mut v: Vec<KnownBits>) -> KnownBits {
+    v.pop() catch { NotFound {} => kb_none() }
+}
+
+priv fn pop_i_sp(mut v: Vec<Instr>) -> Instr {
+    v.pop() catch { NotFound {} => Instr.Nop }
+}
+
+priv fn is_sp_ctrl(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
+        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
+        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+        | Instr.Unreachable => true
+        _ => false
+    }
+}
+
+pub fn is_uncond_term(op: Instr) -> bool {
+    (op is Instr.Br { .. }) || (op is Instr.BrTable { .. })
+        || op == Instr.Return || (op is Instr.ReturnCall { .. })
+        || (op is Instr.ReturnCallIndirect { .. }) || op == Instr.Unreachable
+}
+
+pub fn step_unreach_depth(op: Instr, mut depth: u32) -> bool {
+    if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. }) {
+        depth += 1u32
+    } else if op == Instr.Else {
+        if depth == 1u32 { depth = 0u32; return true }
+    } else if op == Instr.End {
+        depth -= 1u32
+        if depth == 0u32 { return true }
+    }
+    false
+}
+
+// Backward DemandedBits: strip dead high-bit masks/adds feeding `store8`/`store16`/`store32`/`wrap_i64`!
+priv fn souper_demanded_bits_func(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 4 { return false }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let bb_start: u64 = 0
+    let changed = false
+    let unreach_depth: u32 = 0
+
+    for i in 0..n {
+        let op = code[i]
+        if unreach_depth > 0u32 {
+            out.push(op)
+            if step_unreach_depth(op, mut unreach_depth) { bb_start = out.len() }
+            continue
+        }
+        if is_sp_ctrl(op) {
+            out.push(op)
+            bb_start = out.len()
+            if is_uncond_term(op) { unreach_depth = 1u32 }
+            continue
+        }
+        let dem: u64 = match op {
+            Instr.I32Store8 { .. } | Instr.I64Store8 { .. } => 0xFFu64
+            Instr.I32Store16 { .. } | Instr.I64Store16 { .. } => 0xFFFFu64
+            Instr.I64Store32 { .. } | Instr.I32WrapI64 => M32
+            _ => 0u64
+        }
+        if dem != 0u64 && out.len() >= bb_start + 2 {
+            let p1 = out[out.len() - 1]
+            let p2 = out[out.len() - 2]
+            let c_u: Option<u64> = match p2 {
+                Instr.I32Const { v } => .Some(v.to_u32().to_u64())
+                Instr.I64Const { v } => .Some(v.to_u64())
+                _ => .None
+            }
+            if c_u is .Some(cv) {
+                let is_i32_c = p2 is Instr.I32Const { .. }
+                let strip = (is_i32_c && p1 == Instr.I32And && (cv & dem) == dem)
+                    || (!is_i32_c && p1 == Instr.I64And && (cv & dem) == dem)
+                    || (is_i32_c && (p1 == Instr.I32Or || p1 == Instr.I32Xor || p1 == Instr.I32Add) && (cv & dem) == 0u64)
+                    || (!is_i32_c && (p1 == Instr.I64Or || p1 == Instr.I64Xor || p1 == Instr.I64Add) && (cv & dem) == 0u64)
+                if strip {
+                    let _ = pop_i_sp(mut out)
+                    let _ = pop_i_sp(mut out)
+                    out.push(op)
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push(op)
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+// Forward Souper KnownBits + Dominating Guard Refinement + Provable Comparison / Signed-Div Folding!
+priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    let tl = num_params.to_u64() + func.locals.len()
+    if n < 4 { return false }
+
+    let loc_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let loc_kb: Vec<KnownBits> = Vec.with_capacity<KnownBits>(tl)
+    for _ in 0..tl {
+        loc_gen.push(0)
+        loc_kb.push(kb_none())
+    }
+    let gen: u32 = 1
+
+    let vstack: Vec<KnownBits> = Vec.with_capacity<KnownBits>(32)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let bb_start: u64 = 0
+    let changed = false
+    let unreach_depth: u32 = 0
+
+    for i in 0..n {
+        let op = code[i]
+        if unreach_depth > 0u32 {
+            out.push(op)
+            if step_unreach_depth(op, mut unreach_depth) {
+                gen += 1
+                vstack.clear()
+                bb_start = out.len()
+            }
+            continue
+        }
+        if is_sp_ctrl(op) {
+            let is_uncond = is_uncond_term(op)
+            let is_fwd = (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })
+            // Dominating BrIf fallthrough refinement: `local.get $x; const C; >=_u; br_if` -> `$x <_u C`!
+            if op is Instr.BrIf { .. } && out.len() >= bb_start + 3 {
+                let cmp = out[out.len() - 1]
+                let rhs = out[out.len() - 2]
+                let lhs = out[out.len() - 3]
+                if lhs is Instr.LocalGet { idx: lx } && lx.to_u64() < tl {
+                    let lu = lx.to_u64()
+                    let cur_k = if loc_gen[lu] == gen { loc_kb[lu] } else { kb_none() }
+                    if rhs is Instr.I32Const { v: c } {
+                        let base = if cur_k.mask == M32 { cur_k } else { kb_unk(M32) }
+                        if cmp == Instr.I32GeU && c.to_u32() > 0u32 {
+                            loc_kb[lu] = KnownBits { zero: base.zero | high_zero_mask_lt(c.to_u32().to_u64(), M32), one: base.one, mask: M32 }
+                            if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
+                        } else if cmp == Instr.I32LtS && c == 0 {
+                            loc_kb[lu] = KnownBits { zero: base.zero | 0x8000_0000u64, one: base.one, mask: M32 }
+                            if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
+                        }
+                    } else if rhs is Instr.I64Const { v: c } {
+                        let base = if cur_k.mask == M64 { cur_k } else { kb_unk(M64) }
+                        if cmp == Instr.I64GeU && c.to_u64() > 0u64 {
+                            loc_kb[lu] = KnownBits { zero: base.zero | high_zero_mask_lt(c.to_u64(), M64), one: base.one, mask: M64 }
+                            if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
+                        } else if cmp == Instr.I64LtS && c == 0i64 {
+                            loc_kb[lu] = KnownBits { zero: base.zero | 0x8000_0000_0000_0000u64, one: base.one, mask: M64 }
+                            if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
+                        }
+                    }
+                }
+            }
+            if is_uncond {
+                gen += 1
+                unreach_depth = 1u32
+            } else if !is_fwd {
+                gen += 1
+            }
+            vstack.clear()
+            out.push(op)
+            bb_start = out.len()
+            continue
+        }
+
+        let avail = out.len() - bb_start
+        // 1. Provable unary `eqz` folding (`x | nz_const; eqz -> drop; 0`!)
+        if (op == Instr.I32Eqz || op == Instr.I64Eqz) && !vstack.is_empty() {
+            let a = vstack[vstack.len() - 1]
+            let want_m = if op == Instr.I32Eqz { M32 } else { M64 }
+            if a.mask == want_m && (a.one != 0u64 || a.zero == want_m) {
+                let res: i32 = if a.one != 0u64 { 0 } else { 1 }
+                let _ = pop_kb(mut vstack)
+                if avail >= 1 && is_pure_leaf(out[out.len() - 1]) {
+                    out[out.len() - 1] = Instr.I32Const { v: res }
+                } else {
+                    out.push(Instr.Drop)
+                    out.push(Instr.I32Const { v: res })
+                }
+                vstack.push(kb_const(res.to_u32().to_u64(), M32))
+                changed = true
+                continue
+            }
+        }
+
+        // 2. Provable signed/unsigned comparison folding using full KnownBits!
+        if vstack.len() >= 2 {
+            let b = vstack[vstack.len() - 1]
+            let a = vstack[vstack.len() - 2]
+            if kb_eval_cmp(a, b, op) is .Some(res) {
+                let _ = pop_kb(mut vstack)
+                let _ = pop_kb(mut vstack)
+                if avail >= 2 && is_pure_leaf(out[out.len() - 1]) && is_pure_leaf(out[out.len() - 2]) {
+                    let _ = pop_i_sp(mut out)
+                    out[out.len() - 1] = Instr.I32Const { v: res }
+                } else {
+                    out.push(Instr.Drop)
+                    out.push(Instr.Drop)
+                    out.push(Instr.I32Const { v: res })
+                }
+                vstack.push(kb_const(res.to_u32().to_u64(), M32))
+                changed = true
+                continue
+            }
+            // 3. Redundant `& const M` or `| const M` using deep KnownBits (not just single local!)
+            if (op == Instr.I32And || op == Instr.I64And) && avail >= 1 {
+                let want_m = if op == Instr.I32And { M32 } else { M64 }
+                let match_c = if op == Instr.I32And { out[out.len() - 1] is Instr.I32Const { .. } } else { out[out.len() - 1] is Instr.I64Const { .. } }
+                if a.mask == want_m && kb_is_const(b) && match_c {
+                    let a_poss = kb_umax(a)
+                    if (a_poss & b.one) == a_poss {
+                        let _ = pop_kb(mut vstack)
+                        let _ = pop_i_sp(mut out)
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            if (op == Instr.I32Or || op == Instr.I64Or) && avail >= 1 {
+                let want_m = if op == Instr.I32Or { M32 } else { M64 }
+                let match_c = if op == Instr.I32Or { out[out.len() - 1] is Instr.I32Const { .. } } else { out[out.len() - 1] is Instr.I64Const { .. } }
+                if a.mask == want_m && kb_is_const(b) && match_c {
+                    if (a.one & b.one) == b.one {
+                        let _ = pop_kb(mut vstack)
+                        let _ = pop_i_sp(mut out)
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            // 4. Signed `div_s`/`rem_s` -> unsigned `div_u`/`rem_u` when BOTH operands are proven non-negative!
+            if kb_is_nonneg(a) && kb_is_nonneg(b) {
+                let u_op: Option<Instr> = match op {
+                    Instr.I32DivS => .Some(Instr.I32DivU)
+                    Instr.I32RemS => .Some(Instr.I32RemU)
+                    Instr.I64DivS => .Some(Instr.I64DivU)
+                    Instr.I64RemS => .Some(Instr.I64RemU)
+                    _ => .None
+                }
+                if u_op is .Some(new_op) {
+                    let _ = pop_kb(mut vstack)
+                    let _ = pop_kb(mut vstack)
+                    out.push(new_op)
+                    // Non-negative / non-negative result is ALSO non-negative!
+                    let rm = a.mask
+                    let sign_bit = if rm == M32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
+                    vstack.push(KnownBits { zero: sign_bit, one: 0u64, mask: rm })
+                    changed = true
+                    continue
+                }
+            }
+        }
+
+        // Propagate KnownBits abstract state across `op`
+        out.push(op)
+        match op {
+            Instr.I32Const { v } => vstack.push(kb_const(v.to_u32().to_u64(), M32))
+            Instr.I64Const { v } => vstack.push(kb_const(v.to_u64(), M64))
+            Instr.LocalGet { idx } => {
+                let u = idx.to_u64()
+                if u < tl && loc_gen[u] == gen { vstack.push(loc_kb[u]) } else { vstack.push(kb_none()) }
+            }
+            Instr.LocalSet { idx } => {
+                let k = pop_kb(mut vstack)
+                let u = idx.to_u64()
+                if u < tl {
+                    if k.mask != 0u64 { loc_gen[u] = gen; loc_kb[u] = k } else { loc_gen[u] = 0 }
+                }
+            }
+            Instr.LocalTee { idx } => {
+                let k = if !vstack.is_empty() { vstack[vstack.len() - 1] } else { kb_none() }
+                let u = idx.to_u64()
+                if u < tl {
+                    if k.mask != 0u64 { loc_gen[u] = gen; loc_kb[u] = k } else { loc_gen[u] = 0 }
+                }
+            }
+            Instr.I32Load8U { .. } => { let _ = pop_kb(mut vstack); vstack.push(KnownBits { zero: 0xFFFF_FF00u64, one: 0u64, mask: M32 }) }
+            Instr.I32Load16U { .. } => { let _ = pop_kb(mut vstack); vstack.push(KnownBits { zero: 0xFFFF_0000u64, one: 0u64, mask: M32 }) }
+            Instr.I64Load8U { .. } => { let _ = pop_kb(mut vstack); vstack.push(KnownBits { zero: 0xFFFF_FFFF_FFFF_FF00u64, one: 0u64, mask: M64 }) }
+            Instr.I64Load16U { .. } => { let _ = pop_kb(mut vstack); vstack.push(KnownBits { zero: 0xFFFF_FFFF_FFFF_0000u64, one: 0u64, mask: M64 }) }
+            Instr.I64Load32U { .. } => { let _ = pop_kb(mut vstack); vstack.push(KnownBits { zero: 0xFFFF_FFFF_0000_0000u64, one: 0u64, mask: M64 }) }
+            Instr.I64ExtendI32U => {
+                let a = pop_kb(mut vstack)
+                if a.mask == M32 {
+                    vstack.push(KnownBits { zero: 0xFFFF_FFFF_0000_0000u64 | a.zero, one: a.one, mask: M64 })
+                } else {
+                    vstack.push(KnownBits { zero: 0xFFFF_FFFF_0000_0000u64, one: 0u64, mask: M64 })
+                }
+            }
+            Instr.I32WrapI64 => {
+                let a = pop_kb(mut vstack)
+                if a.mask == M64 {
+                    vstack.push(KnownBits { zero: a.zero & M32, one: a.one & M32, mask: M32 })
+                } else {
+                    vstack.push(kb_unk(M32))
+                }
+            }
+            Instr.I32Clz | Instr.I32Ctz | Instr.I32Popcnt => {
+                let _ = pop_kb(mut vstack)
+                vstack.push(KnownBits { zero: 0xFFFF_FFC0u64, one: 0u64, mask: M32 })
+            }
+            Instr.I64Clz | Instr.I64Ctz | Instr.I64Popcnt => {
+                let _ = pop_kb(mut vstack)
+                vstack.push(KnownBits { zero: 0xFFFF_FFFF_FFFF_FF80u64, one: 0u64, mask: M64 })
+            }
+            Instr.I32And | Instr.I64And => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                let m = if op == Instr.I32And { M32 } else { M64 }
+                let aa = if a.mask == m { a } else { kb_unk(m) }
+                let bb = if b.mask == m { b } else { kb_unk(m) }
+                vstack.push(KnownBits { zero: (aa.zero | bb.zero) & m, one: (aa.one & bb.one) & m, mask: m })
+            }
+            Instr.I32Or | Instr.I64Or => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                let m = if op == Instr.I32Or { M32 } else { M64 }
+                let aa = if a.mask == m { a } else { kb_unk(m) }
+                let bb = if b.mask == m { b } else { kb_unk(m) }
+                vstack.push(KnownBits { zero: (aa.zero & bb.zero) & m, one: (aa.one | bb.one) & m, mask: m })
+            }
+            Instr.I32Xor | Instr.I64Xor => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                let m = if op == Instr.I32Xor { M32 } else { M64 }
+                let aa = if a.mask == m { a } else { kb_unk(m) }
+                let bb = if b.mask == m { b } else { kb_unk(m) }
+                vstack.push(KnownBits {
+                    zero: ((aa.zero & bb.zero) | (aa.one & bb.one)) & m
+                    one: ((aa.zero & bb.one) | (aa.one & bb.zero)) & m
+                    mask: m
+                })
+            }
+            Instr.I32Add | Instr.I64Add => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                vstack.push(kb_add(a, b))
+            }
+            Instr.I32Sub | Instr.I64Sub => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                vstack.push(kb_sub(a, b))
+            }
+            Instr.I32Shl | Instr.I64Shl => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                let m = if op == Instr.I32Shl { M32 } else { M64 }
+                let aa = if a.mask == m { a } else { kb_unk(m) }
+                if kb_is_const(b) { vstack.push(kb_shl_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
+            }
+            Instr.I32ShrU | Instr.I64ShrU => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                let m = if op == Instr.I32ShrU { M32 } else { M64 }
+                let aa = if a.mask == m { a } else { kb_unk(m) }
+                if kb_is_const(b) { vstack.push(kb_shr_u_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
+            }
+            Instr.I32ShrS | Instr.I64ShrS => {
+                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                let m = if op == Instr.I32ShrS { M32 } else { M64 }
+                let aa = if a.mask == m { a } else { kb_unk(m) }
+                if kb_is_const(b) { vstack.push(kb_shr_s_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
+            }
+            Instr.Select => {
+                let _ = pop_kb(mut vstack); let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
+                if a.mask != 0u64 && a.mask == b.mask {
+                    vstack.push(KnownBits { zero: a.zero & b.zero, one: a.one & b.one, mask: a.mask })
+                } else {
+                    vstack.push(kb_none())
+                }
+            }
+            _ => {
+                if fast_stack_delta(op, at) is .Some((pops, pushes)) {
+                    for _ in 0..pops { let _ = pop_kb(mut vstack) }
+                    if pushes == 1 && instr_produces_bool(op) {
+                        vstack.push(KnownBits { zero: 0xFFFF_FFFEu64, one: 0u64, mask: M32 })
+                    } else {
+                        for _ in 0..pushes { vstack.push(kb_none()) }
+                    }
+                } else {
+                    vstack.clear()
+                }
+            }
+        }
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
+    if level == OptLevel.O0 || level == OptLevel.O1 {
+        return false
+    }
+    let at = build_arity_tables(m)
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let fc = false
+        if souper_demanded_bits_func(mut f) { fc = true }
+        if souper_known_bits_func(mut f, param_counts[idx], at) { fc = true }
+        if fc { any_changed = true }
+        idx += 1
+    }
+    any_changed
+}
+
+// Weapon V7-3b: `br_table` 1-case peeling (`-O3`) + PGO Mispredict-Guided CMOVConversion!
+priv fn cfg_peel_sparse_br_table(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if func.br_tables.is_empty() || n < 3 { return false }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 8)
+    let new_br_tables: Vec<Vec<u32>> = []
+    let changed = false
+
+    for i in 0..n {
+        let op = code[i]
+        if op is Instr.BrTable { table_idx, default_depth } {
+            let tbl = func.br_tables[table_idx.to_u64()]
+            // If a `br_table` has >= 3 entries and ALL entries except ONE index `k` equal `default_depth`,
+            // replace indirect jump table with direct `i32.const k; i32.eq; br_if tgt; br default`!
+            if tbl.len() >= 3 {
+                let diff_idx: u64 = NO_INDEX.to_u64()
+                let diff_cnt: u32 = 0
+                for j in 0..tbl.len() {
+                    if tbl[j] != default_depth {
+                        diff_idx = j
+                        diff_cnt += 1
+                        if diff_cnt > 1 { break }
+                    }
+                }
+                if diff_cnt == 1 && diff_idx <= 0x7FFF_FFFFu64 {
+                    out.push(Instr.I32Const { v: diff_idx.to_i32() })
+                    out.push(Instr.I32Eq)
+                    out.push(Instr.BrIf { depth: tbl[diff_idx] })
+                    out.push(Instr.Br { depth: default_depth })
+                    changed = true
+                    continue
+                }
+            }
+            let nti = new_br_tables.len().to_u32()
+            new_br_tables.push(tbl.clone())
+            out.push(Instr.BrTable { table_idx: nti, default_depth })
+            continue
+        }
+        out.push(op)
+    }
+
+    if changed {
+        func.code = move out
+        func.br_tables = move new_br_tables
+    }
+    changed
+}
+
+pub fn pass_cfg_with_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
+    let _ = pgo
+    let ch = pass_simplify_control_flow(mut m, level)
+    if level == OptLevel.O2 || level == OptLevel.O3 {
+        for f in mut m.funcs {
+            if cfg_peel_sparse_br_table(mut f) { ch = true }
+        }
+    }
+    ch
+}

@@ -151,9 +151,34 @@ pub fn pure_stack_delta(op: Instr) -> Option<(u32, u32)> {
     }
 }
 
-// Emit a `Drop` onto `out`, peeling away pure value-producing instructions
+// Emit a `Drop` onto `out`, peeling away pure value-producing subtrees
 // strictly when it reduces instruction count / byte size.
 priv fn emit_drop_peeled(mut out: Vec<Instr>) -> bool {
+    // Fast exact pure-subtree peel (up to 16 ops): if the entire top value on `out`
+    // is a pure expression tree (e.g. `((x & 255) + (y & 255))`), delete the whole tree!
+    if !out.is_empty() {
+        let pos = out.len()
+        let need: u32 = 1
+        let steps: u32 = 0
+        while pos > 0 && need > 0 && steps < 16 {
+            let op = out[pos - 1]
+            if !instr_is_pure(op) { break }
+            if pure_stack_delta(op) is .Some((pops, pushes)) {
+                if pushes != 1 { break }
+                need = need - 1 + pops
+                pos -= 1
+                steps += 1
+            } else {
+                break
+            }
+        }
+        if need == 0 && steps > 0 {
+            for _ in 0..steps {
+                let _ = pop_instr(mut out)
+            }
+            return true
+        }
+    }
     let changed = false
     let pending: u32 = 1
     while pending > 0 {

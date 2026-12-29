@@ -320,14 +320,9 @@ priv fn push_instr_wat(
             b.push_byte(32u8)
             b.push_u64(default_depth.to_u64())
         }
-        Instr.CallIndirect { type_idx, table_idx } => {
+        Instr.CallIndirect { type_idx, table_idx } | Instr.ReturnCallIndirect { type_idx, table_idx } => {
+            if op is Instr.ReturnCallIndirect { .. } { b.push_str("return_") }
             b.push_str("call_indirect (type ")
-            b.push_u64(type_idx.to_u64())
-            b.push_str(")")
-            if table_idx != 0 { b.push_byte(32u8); b.push_u64(table_idx.to_u64()) }
-        }
-        Instr.ReturnCallIndirect { type_idx, table_idx } => {
-            b.push_str("return_call_indirect (type ")
             b.push_u64(type_idx.to_u64())
             b.push_str(")")
             if table_idx != 0 { b.push_byte(32u8); b.push_u64(table_idx.to_u64()) }
@@ -390,6 +385,38 @@ priv fn push_instr_wat(
     }
 }
 
+priv fn push_limits_wat(mut b: std.bytes.Bytes, lim: Limits) {
+    b.push_u64(lim.min.to_u64())
+    if lim.max is .Some(mx) {
+        b.push_byte(32u8)
+        b.push_u64(mx.to_u64())
+    }
+}
+
+priv fn push_global_type_wat(mut b: std.bytes.Bytes, vt: ValType, mutable: bool) {
+    if mutable {
+        b.push_str("(mut ")
+        b.push_str(val_type_name(vt))
+        b.push_str(")")
+    } else {
+        b.push_str(val_type_name(vt))
+    }
+}
+
+priv fn push_val_type_list_wat(mut b: std.bytes.Bytes, prefix: str, types: Vec<ValType>, max_n: u64) {
+    b.push_str(prefix)
+    let show = if types.len() > max_n { max_n } else { types.len() }
+    for j in 0..show {
+        b.push_byte(32u8)
+        b.push_str(val_type_name(types[j]))
+    }
+    if types.len() > max_n {
+        b.push_str(" ;; +")
+        b.push_u64(types.len() - max_n)
+    }
+    b.push_str(")")
+}
+
 pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str {
     let b = std.bytes.Bytes.with_capacity(4096)
     let lines: u32 = 1
@@ -406,20 +433,10 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
         b.push_u64(i)
         b.push_str(";) (func")
         if !ft.params.is_empty() {
-            b.push_str(" (param")
-            for j in 0..ft.params.len() {
-                b.push_byte(32u8)
-                b.push_str(val_type_name(ft.params[j]))
-            }
-            b.push_str(")")
+            push_val_type_list_wat(mut b, " (param", ft.params, 0xFFFF_FFFFu64)
         }
         if !ft.results.is_empty() {
-            b.push_str(" (result")
-            for j in 0..ft.results.len() {
-                b.push_byte(32u8)
-                b.push_str(val_type_name(ft.results[j]))
-            }
-            b.push_str(")")
+            push_val_type_list_wat(mut b, " (result", ft.results, 0xFFFF_FFFFu64)
         }
         b.push_str("))\n")
         lines += 1
@@ -449,22 +466,12 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
             }
             ImportDesc.Memory { limits } => {
                 b.push_str("(memory ")
-                b.push_u64(limits.min.to_u64())
-                if limits.max is .Some(mx) {
-                    b.push_byte(32u8)
-                    b.push_u64(mx.to_u64())
-                }
+                push_limits_wat(mut b, limits)
                 b.push_str(")")
             }
             ImportDesc.Global { gt } => {
                 b.push_str("(global ")
-                if gt.mutable {
-                    b.push_str("(mut ")
-                    b.push_str(val_type_name(gt.val_type))
-                    b.push_str(")")
-                } else {
-                    b.push_str(val_type_name(gt.val_type))
-                }
+                push_global_type_wat(mut b, gt.val_type, gt.mutable)
                 b.push_str(")")
             }
         }
@@ -475,15 +482,10 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
     // Memories
     for i in 0..m.memories.len() {
         if lines >= limit_lines { break }
-        let lim = m.memories[i]
         b.push_str("  (memory (;")
         b.push_u64(i)
         b.push_str(";) ")
-        b.push_u64(lim.min.to_u64())
-        if lim.max is .Some(mx) {
-            b.push_byte(32u8)
-            b.push_u64(mx.to_u64())
-        }
+        push_limits_wat(mut b, m.memories[i])
         b.push_str(")\n")
         lines += 1
     }
@@ -496,13 +498,7 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
         b.push_str("  (global (;")
         b.push_u64(num_imp_g + i)
         b.push_str(";) ")
-        if g.mutable {
-            b.push_str("(mut ")
-            b.push_str(val_type_name(g.val_type))
-            b.push_str(")")
-        } else {
-            b.push_str(val_type_name(g.val_type))
-        }
+        push_global_type_wat(mut b, g.val_type, g.mutable)
         b.push_str(")\n")
         lines += 1
     }
@@ -548,17 +544,8 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
         b.push_str(")\n")
         lines += 1
         if !f.locals.is_empty() && lines < limit_lines {
-            b.push_str("    (local")
-            let show_locs = if f.locals.len() > 24 { 24u64 } else { f.locals.len() }
-            for j in 0..show_locs {
-                b.push_byte(32u8)
-                b.push_str(val_type_name(f.locals[j]))
-            }
-            if f.locals.len() > 24 {
-                b.push_str(" ;; +")
-                b.push_u64(f.locals.len() - 24)
-            }
-            b.push_str(")\n")
+            push_val_type_list_wat(mut b, "    (local", f.locals, 24u64)
+            b.push_byte(10u8)
             lines += 1
         }
         let indent: u32 = 2
@@ -571,12 +558,7 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
             }
             let op = f.code[j]
             match op {
-                Instr.End => {
-                    if indent > 2 { indent -= 1 }
-                }
-                Instr.Else => {
-                    if indent > 2 { indent -= 1 }
-                }
+                Instr.End | Instr.Else => { if indent > 2 { indent -= 1 } }
                 _ => ()
             }
             push_indent(mut b, indent)
@@ -584,10 +566,7 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
             b.push_byte(10u8)
             lines += 1
             match op {
-                Instr.Block { .. } => indent += 1
-                Instr.Loop { .. } => indent += 1
-                Instr.If { .. } => indent += 1
-                Instr.Else => indent += 1
+                Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else => indent += 1
                 _ => ()
             }
         }

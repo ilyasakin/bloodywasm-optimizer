@@ -1,7 +1,7 @@
 namespace bloodywasm_opt
 
 // ============================================================================
-// Optimization Pipeline Orchestrator (-O0 .. -Oz, --converge, v4.0)
+// Optimization Pipeline Orchestrator (-O0 .. -Oz, --converge, Auto-PGO, v7.0)
 // Pure Blood, Zero Unsafe, 100% Deterministic.
 // ============================================================================
 
@@ -15,7 +15,6 @@ pub enum OptLevel {
     Oz
 }
 
-@derive(Copy, Eq, Show)
 pub struct OptOptions {
     level: OptLevel = OptLevel.O2
     converge: bool = false
@@ -30,6 +29,8 @@ pub struct OptOptions {
     optimize_for_wire: bool = false
     enable_tail_call: bool = false
     traps_never_happen: bool = false
+    pgo_instrument: bool = false
+    pgo_profile_bytes: Vec<u8> = []
 }
 
 pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
@@ -48,6 +49,8 @@ pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
         optimize_for_wire: false
         enable_tail_call: false
         traps_never_happen: false
+        pgo_instrument: false
+        pgo_profile_bytes: []
     }
 }
 
@@ -73,6 +76,7 @@ pub fn opt_level_name(level: OptLevel) -> str {
 //   bit 9 (0x200): OPTIMIZE_FOR_WIRE (--optimize-for-wire)
 //   bit 10 (0x400): ENABLE_TAIL_CALL (--enable-tail-call)
 //   bit 11 (0x800): TRAPS_NEVER_HAPPEN (--traps-never-happen / --assume-no-traps; NEVER default)
+//   bit 12 (0x1000): PGO_INSTRUMENT (--pgo-instrument; zero-import counter instrumentation)
 pub fn opt_options_from_flags(flags: u32) -> OptOptions {
     let level = match flags & 0x07 {
         0 => OptLevel.O0
@@ -93,166 +97,288 @@ pub fn opt_options_from_flags(flags: u32) -> OptOptions {
     if (flags & 0x200) != 0 { opts.optimize_for_wire = true }
     if (flags & 0x400) != 0 { opts.enable_tail_call = true }
     if (flags & 0x800) != 0 { opts.traps_never_happen = true }
+    if (flags & 0x1000) != 0 { opts.pgo_instrument = true }
     opts
 }
 
-priv fn record_pass(
-    mut passes: Vec<PassStat>,
-    name: str,
-    bytes_before: u64,
-    bytes_after: u64,
-    changed: bool,
-    record: bool,
-) {
-    if !record {
+@derive(Copy, Eq)
+priv enum PassId {
+    StripCustom
+    SimplifyGlobals
+    ModuleDce
+    Gufa
+    Devirt
+    Sret
+    Tnh
+    VacuumTnh
+    EscapeSra
+    Mem2Reg
+    Vacuum
+    Souper
+    Aegraph
+    Peephole
+    Cfg
+    Locals
+    BceFusion
+    LoopSroa
+    GvnLicm
+    Coalesce
+    DedupTypes
+    Dae
+    HotCold
+    Inline
+    InlinePostDevirt
+    Icf
+    Outline
+    TailCall
+    MemPack
+    Reorder
+    WireCluster
+    PgoInstrument
+}
+
+priv struct PipeState {
+    passes: Vec<PassStat>
+    rec: bool
+    any_changed: bool
+    cur_bytes: u64
+}
+
+priv fn pass_id_name(id: PassId, is_post: bool) -> str {
+    let base = match id {
+        PassId.StripCustom => "strip-custom"
+        PassId.SimplifyGlobals => "simplify-globals"
+        PassId.ModuleDce => "module-dce"
+        PassId.Gufa => "gufa-global-effects"
+        PassId.Devirt => "devirt-rodata-ipsccp"
+        PassId.Sret => "sret-scalarize"
+        PassId.Tnh => "traps-never-happen"
+        PassId.VacuumTnh => "vacuum-dce-tnh"
+        PassId.EscapeSra => "escape-sra"
+        PassId.Mem2Reg => "mem2reg"
+        PassId.Vacuum => "vacuum-dce"
+        PassId.Souper => "souper-dataflow"
+        PassId.Aegraph => "aegraph"
+        PassId.Peephole => "precompute-peephole"
+        PassId.Cfg => "simplify-control-flow"
+        PassId.Locals => "simplify-locals"
+        PassId.BceFusion => "bce-fusion"
+        PassId.LoopSroa => "loop-sroa-simd"
+        PassId.GvnLicm => "gvn-rle-dse-licm"
+        PassId.Coalesce => "coalesce-reorder-locals"
+        PassId.DedupTypes => "dedup-types"
+        PassId.Dae => "dae"
+        PassId.HotCold => "hot-cold-split"
+        PassId.Inline => "inlining"
+        PassId.InlinePostDevirt => "inlining-post-devirt"
+        PassId.Icf => "icf"
+        PassId.Outline => "cross-func-outlining"
+        PassId.TailCall => "tail-call-opt"
+        PassId.MemPack => "memory-packing"
+        PassId.Reorder => "reorder-funcs-globals"
+        PassId.WireCluster => "wire-cluster"
+        PassId.PgoInstrument => "pgo-instrument"
+    }
+    if is_post { "$base-post" } else { base }
+}
+
+priv fn push_pass_stat(mut st: PipeState, move name: str, before: u64, after: u64, changed: bool) {
+    if !st.rec {
         return ()
     }
-    passes.push(PassStat {
-        name: name.clone()
-        bytes_before
-        bytes_after
-        delta: bytes_after.to_i64() - bytes_before.to_i64()
+    st.passes.push(PassStat {
+        name
+        bytes_before: before
+        bytes_after: after
+        delta: after.to_i64() - before.to_i64()
         changed
     })
 }
 
-priv fn finish_pass(
-    m: Module,
-    mut passes: Vec<PassStat>,
-    name: str,
-    ch: bool,
-    rec: bool,
-    mut any_changed: bool,
-    mut cur_bytes: u64,
+priv fn exec_pass(
+    mut m: Module,
+    opts: OptOptions,
+    pgo: PgoProfile,
+    mut st: PipeState,
+    id: PassId,
+    is_post: bool,
 ) -> bool {
-    let before = cur_bytes
-    if ch {
-        any_changed = true
-        if rec { cur_bytes = measure_module_bytes(m) }
+    let lvl = opts.level
+    let ch = match id {
+        PassId.StripCustom => pass_strip_custom(mut m, opts)
+        PassId.SimplifyGlobals => pass_simplify_globals(mut m)
+        PassId.ModuleDce => pass_module_dce(mut m)
+        PassId.Gufa => pass_gufa_and_global_effects(mut m, lvl)
+        PassId.Devirt => pass_devirt_with_pgo(mut m, lvl, pgo)
+        PassId.Sret => pass_sret_scalarize(mut m, lvl)
+        PassId.Tnh => pass_traps_never_happen(mut m, opts)
+        PassId.EscapeSra => pass_escape_sra(mut m, lvl)
+        PassId.Mem2Reg => pass_mem2reg(mut m, lvl)
+        PassId.Vacuum | PassId.VacuumTnh => pass_vacuum_dce(mut m)
+        PassId.Souper => pass_souper_dataflow(mut m, lvl)
+        PassId.Aegraph => pass_aegraph(mut m, lvl)
+        PassId.Peephole => pass_precompute_and_peephole(mut m, lvl)
+        PassId.Cfg => pass_cfg_with_pgo(mut m, lvl, pgo)
+        PassId.Locals => pass_simplify_locals(mut m)
+        PassId.BceFusion => pass_bce_and_load_store_fusion(mut m, lvl)
+        PassId.LoopSroa => pass_loop_sroa_and_simd(mut m, lvl)
+        PassId.GvnLicm => pass_gvn_rle_dse_licm(mut m, lvl)
+        PassId.Coalesce => pass_coalesce_and_reorder_locals(mut m)
+        PassId.DedupTypes => pass_dedup_types(mut m)
+        PassId.Dae => pass_dae(mut m)
+        PassId.HotCold => pass_hot_cold_with_pgo(mut m, lvl, pgo)
+        PassId.Inline | PassId.InlinePostDevirt => pass_inlining_with_pgo(mut m, lvl, pgo)
+        PassId.Icf => pass_icf_with_level(mut m, lvl)
+        PassId.Outline => pass_cross_func_outlining(mut m, lvl)
+        PassId.TailCall => pass_tail_call_opt(mut m, opts)
+        PassId.MemPack => pass_memory_packing(mut m)
+        PassId.Reorder => pass_reorder_funcs_globals(mut m)
+        PassId.WireCluster => pass_wire_cluster_with_pgo(mut m, opts, pgo)
+        PassId.PgoInstrument => pass_pgo_instrument(mut m)
     }
-    record_pass(mut passes, name, before, cur_bytes, ch, rec)
+    let before = st.cur_bytes
+    if ch {
+        st.any_changed = true
+        if st.rec { st.cur_bytes = measure_module_bytes(m) }
+    }
+    if st.rec {
+        let nm = pass_id_name(id, is_post)
+        push_pass_stat(mut st, move nm, before, st.cur_bytes, ch)
+    }
     ch
+}
+
+priv fn run_func_round(
+    mut m: Module,
+    opts: OptOptions,
+    pgo: PgoProfile,
+    mut st: PipeState,
+    speed_mode: bool,
+    heavy_round: bool,
+    is_post: bool,
+    do_heavy_pre: bool,
+) {
+    let lvl = opts.level
+    if !is_post && speed_mode {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Sret, false)
+    }
+    if do_heavy_pre && opts.traps_never_happen && lvl != OptLevel.O1 {
+        if exec_pass(mut m, opts, pgo, mut st, PassId.Tnh, is_post) {
+            let _ = exec_pass(mut m, opts, pgo, mut st, PassId.VacuumTnh, is_post)
+        }
+    }
+    if do_heavy_pre && speed_mode {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.EscapeSra, is_post)
+    }
+    if do_heavy_pre && lvl != OptLevel.O1 {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Mem2Reg, is_post)
+    }
+    if !is_post {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Vacuum, false)
+    }
+    if do_heavy_pre && heavy_round {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Souper, is_post)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Aegraph, is_post)
+    }
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Peephole, is_post)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Cfg, is_post)
+    if is_post {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Vacuum, true)
+    }
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Locals, is_post)
+    if do_heavy_pre && heavy_round {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.BceFusion, is_post)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.LoopSroa, is_post)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.GvnLicm, is_post)
+    }
 }
 
 priv fn run_one_iteration(
     mut m: Module,
     opts: OptOptions,
-    mut passes: Vec<PassStat>,
-    start_bytes: u64,
+    pgo: PgoProfile,
+    mut st: PipeState,
     iter: u32,
-) -> (bool, u64) {
-    let any_changed = false
+) -> bool {
+    st.any_changed = false
     let lvl = opts.level
-    let rec = opts.record_passes
-    let cur_bytes = start_bytes
     let speed_mode = lvl == OptLevel.O2 || lvl == OptLevel.O3
+    let heavy_round = speed_mode || ((lvl == OptLevel.Os || lvl == OptLevel.Oz) && iter == 0)
 
     if opts.strip_debug || opts.strip_producers || opts.strip_target_features {
-        let ch = pass_strip_custom(mut m, opts)
-        let _ = finish_pass(m, mut passes, "strip-custom", ch, rec, mut any_changed, mut cur_bytes)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.StripCustom, false)
     }
 
     if lvl == OptLevel.O0 {
-        if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
-        return (any_changed, cur_bytes)
+        if !st.rec && st.any_changed { st.cur_bytes = measure_module_bytes(m) }
+        return st.any_changed
     }
 
-    // 1. Fast whole-module cleanup: globals + DCE + devirt/rodata/IPSCCP
-    let _ = finish_pass(m, mut passes, "simplify-globals", pass_simplify_globals(mut m), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "module-dce", pass_module_dce(mut m), rec, mut any_changed, mut cur_bytes)
-    if speed_mode || ((lvl == OptLevel.Os || lvl == OptLevel.Oz) && iter == 0) {
-        let _ = finish_pass(m, mut passes, "devirt-rodata-ipsccp", pass_devirt_rodata_ipsccp(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+    // 1. Fast whole-module cleanup: globals + DCE + GUFA/GlobalEffects + devirt/rodata/IPSCCP
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.SimplifyGlobals, false)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.ModuleDce, false)
+    if heavy_round {
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Gufa, false)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Devirt, false)
     }
 
-    // 2. Core + Overdrive v3/v4 function-body optimizations:
-    //    sret (-O2/-O3) -> [opt-in TNH + vacuum] -> mem2reg -> vacuum/peephole/CFG/locals -> BCE/fusion -> loop SROA/SIMD -> GVN/RLE/DSE/LICM
-    //    Running peephole/CFG/locals BEFORE BCE/fusion ensures narrowed i32 addresses & peeled trap checks are fused BEFORE inlining!
-    if speed_mode {
-        let _ = finish_pass(m, mut passes, "sret-scalarize", pass_sret_scalarize(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    }
-    if opts.traps_never_happen && lvl != OptLevel.O1 {
-        let tnh_ch = finish_pass(m, mut passes, "traps-never-happen", pass_traps_never_happen(mut m, opts), rec, mut any_changed, mut cur_bytes)
-        if tnh_ch {
-            let _ = finish_pass(m, mut passes, "vacuum-dce-tnh", pass_vacuum_dce(mut m), rec, mut any_changed, mut cur_bytes)
-        }
-    }
-    if speed_mode {
-        let _ = finish_pass(m, mut passes, "escape-sra", pass_escape_sra(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    }
-    if lvl != OptLevel.O1 {
-        let _ = finish_pass(m, mut passes, "mem2reg", pass_mem2reg(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    }
-    let _ = finish_pass(m, mut passes, "vacuum-dce", pass_vacuum_dce(mut m), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "precompute-peephole", pass_precompute_and_peephole(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "simplify-control-flow", pass_simplify_control_flow(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "simplify-locals", pass_simplify_locals(mut m), rec, mut any_changed, mut cur_bytes)
-    if speed_mode || ((lvl == OptLevel.Os || lvl == OptLevel.Oz) && iter == 0) {
-        let _ = finish_pass(m, mut passes, "bce-fusion", pass_bce_and_load_store_fusion(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-        let _ = finish_pass(m, mut passes, "loop-sroa-simd", pass_loop_sroa_and_simd(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-        let _ = finish_pass(m, mut passes, "gvn-rle-dse-licm", pass_gvn_rle_dse_licm(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    }
+    // 2. Core + Overdrive v3–v7 function-body optimizations (pre-IPO)
+    run_func_round(mut m, opts, pgo, mut st, speed_mode, heavy_round, false, true)
 
     if lvl == OptLevel.O1 {
-        let _ = finish_pass(m, mut passes, "coalesce-reorder-locals", pass_coalesce_and_reorder_locals(mut m), rec, mut any_changed, mut cur_bytes)
-        let _ = finish_pass(m, mut passes, "dedup-types", pass_dedup_types(mut m), rec, mut any_changed, mut cur_bytes)
-        if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
-        return (any_changed, cur_bytes)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Coalesce, false)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.DedupTypes, false)
+        if !st.rec && st.any_changed { st.cur_bytes = measure_module_bytes(m) }
+        return st.any_changed
     }
 
     // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Hot-Cold Splitting (-O2/-O3), Inlining, Post-cleanup, ICF, Outlining, Tail-Call
-    let ch_dae = finish_pass(m, mut passes, "dae", pass_dae(mut m), rec, mut any_changed, mut cur_bytes)
+    let ch_dae = exec_pass(mut m, opts, pgo, mut st, PassId.Dae, false)
     if speed_mode {
-        let _ = finish_pass(m, mut passes, "hot-cold-split", pass_hot_cold_split(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.HotCold, false)
     }
-    let ch_inl = finish_pass(m, mut passes, "inlining", pass_inlining(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+    let ch_inl = exec_pass(mut m, opts, pgo, mut st, PassId.Inline, false)
     let inlined_or_dae = ch_dae || ch_inl
 
-    if inlined_or_dae && (speed_mode || iter == 0) {
-        let ch_dev = finish_pass(m, mut passes, "devirt-rodata-ipsccp-post", pass_devirt_rodata_ipsccp(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-        if ch_dev && lvl == OptLevel.O3 {
-            let _ = finish_pass(m, mut passes, "inlining-post-devirt", pass_inlining(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+    if inlined_or_dae && heavy_round {
+        if exec_pass(mut m, opts, pgo, mut st, PassId.Devirt, true) && lvl == OptLevel.O3 {
+            let _ = exec_pass(mut m, opts, pgo, mut st, PassId.InlinePostDevirt, false)
         }
     }
-    let _ = finish_pass(m, mut passes, "simplify-globals-post", pass_simplify_globals(mut m), rec, mut any_changed, mut cur_bytes)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.SimplifyGlobals, true)
 
-    if inlined_or_dae {
-        if opts.traps_never_happen {
-            let tnh2 = finish_pass(m, mut passes, "traps-never-happen-post", pass_traps_never_happen(mut m, opts), rec, mut any_changed, mut cur_bytes)
-            if tnh2 {
-                let _ = finish_pass(m, mut passes, "vacuum-dce-tnh-post", pass_vacuum_dce(mut m), rec, mut any_changed, mut cur_bytes)
-            }
-        }
-        if speed_mode {
-            let _ = finish_pass(m, mut passes, "escape-sra-post", pass_escape_sra(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-        }
-        let _ = finish_pass(m, mut passes, "mem2reg-post", pass_mem2reg(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    }
-    let _ = finish_pass(m, mut passes, "precompute-peephole-post", pass_precompute_and_peephole(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "simplify-control-flow-post", pass_simplify_control_flow(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "vacuum-dce-post", pass_vacuum_dce(mut m), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "simplify-locals-post", pass_simplify_locals(mut m), rec, mut any_changed, mut cur_bytes)
-    if inlined_or_dae && (speed_mode || iter == 0) {
-        let _ = finish_pass(m, mut passes, "bce-fusion-post", pass_bce_and_load_store_fusion(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-        let _ = finish_pass(m, mut passes, "loop-sroa-simd-post", pass_loop_sroa_and_simd(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-        let _ = finish_pass(m, mut passes, "gvn-rle-dse-licm-post", pass_gvn_rle_dse_licm(mut m, lvl), rec, mut any_changed, mut cur_bytes)
-    }
-    let _ = finish_pass(m, mut passes, "coalesce-reorder-locals", pass_coalesce_and_reorder_locals(mut m), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "icf", pass_icf_with_level(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+    run_func_round(mut m, opts, pgo, mut st, speed_mode, heavy_round, true, inlined_or_dae)
+
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Coalesce, false)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Icf, false)
 
     if (lvl == OptLevel.Os || lvl == OptLevel.Oz) && iter == 0 {
-        let _ = finish_pass(m, mut passes, "cross-func-outlining", pass_cross_func_outlining(mut m, lvl), rec, mut any_changed, mut cur_bytes)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Outline, false)
     }
     if opts.enable_tail_call {
-        let _ = finish_pass(m, mut passes, "tail-call-opt", pass_tail_call_opt(mut m, opts), rec, mut any_changed, mut cur_bytes)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.TailCall, false)
     }
-    let _ = finish_pass(m, mut passes, "module-dce-post", pass_module_dce(mut m), rec, mut any_changed, mut cur_bytes)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.ModuleDce, true)
 
     // 4. Final canonicalization: types & data packing
-    let _ = finish_pass(m, mut passes, "dedup-types", pass_dedup_types(mut m), rec, mut any_changed, mut cur_bytes)
-    let _ = finish_pass(m, mut passes, "memory-packing", pass_memory_packing(mut m), rec, mut any_changed, mut cur_bytes)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.DedupTypes, false)
+    let _ = exec_pass(mut m, opts, pgo, mut st, PassId.MemPack, false)
 
-    if !rec && any_changed { cur_bytes = measure_module_bytes(m) }
-    (any_changed, cur_bytes)
+    if !st.rec && st.any_changed { st.cur_bytes = measure_module_bytes(m) }
+    st.any_changed
+}
+
+priv fn finalize_opt_result(move rep: OptReport, move bytes: Vec<u8>, encode_json: bool) -> OptResult {
+    let ok = rep.ok
+    let err = rep.error.clone()
+    let rj = if encode_json { std.json.encode(rep) } else { "" }
+    OptResult {
+        ok
+        error: err
+        bytes: move bytes
+        report: move rep
+        report_json: rj
+    }
 }
 
 pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
@@ -269,19 +395,12 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
         DecodeError { message } => {
             let rep = OptReport {
                 ok: false
-                error: message.clone()
+                error: message
                 level: opt_level_name(options.level)
                 converge: options.converge
                 original_bytes
             }
-            let rj = std.json.encode(rep)
-            return OptResult {
-                ok: false
-                error: message
-                bytes: []
-                report: move rep
-                report_json: rj
-            }
+            return finalize_opt_result(move rep, [], true)
         }
     }
 
@@ -293,71 +412,77 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
         ""
     }
 
-    let passes: Vec<PassStat> = []
-    let canonical_bytes = if options.record_passes || options.converge {
-        measure_module_bytes(m)
+    let rec = options.record_passes
+    let iterations: u32 = 1
+    let st = PipeState { passes: [], rec, any_changed: false, cur_bytes: original_bytes }
+
+    // Zero-Import Auto-PGO Instrumentation Mode: preserve original 0..N-1 function indices 1:1
+    if options.pgo_instrument {
+        if rec { st.cur_bytes = measure_module_bytes(m) }
+        let empty_pgo = empty_pgo_profile()
+        let _ = exec_pass(mut m, options, empty_pgo, mut st, PassId.PgoInstrument, false)
     } else {
-        original_bytes
-    }
-    if options.record_passes && canonical_bytes != original_bytes {
-        record_pass(mut passes, "canonical-leb128", original_bytes, canonical_bytes, true, options.record_passes)
-    }
-
-    let cur_bytes = canonical_bytes
-    let max_iters: u32 = if options.converge && options.level != OptLevel.O0 {
-        if options.max_converge_iters == 0 { 1 } else if options.max_converge_iters > 16 { 16 } else { options.max_converge_iters }
-    } else {
-        1
-    }
-
-    let iterations: u32 = 0
-    let has_best = false
-    let best_bytes_len: u64 = 0xFFFF_FFFF_FFFF_FFFF
-    let best_snapshot: Vec<u8> = []
-
-    for iter in 0..max_iters {
-        iterations = iter + 1
-        let iter_start_bytes = cur_bytes
-        let (changed, next_bytes) = run_one_iteration(mut m, options, mut passes, cur_bytes, iter)
-        cur_bytes = next_bytes
-
-        if !options.converge {
-            break
+        let pgo = decode_pgo_profile(options.pgo_profile_bytes)
+        let canonical_bytes = if rec || options.converge {
+            measure_module_bytes(m)
+        } else {
+            original_bytes
+        }
+        st.cur_bytes = canonical_bytes
+        if rec && canonical_bytes != original_bytes {
+            push_pass_stat(mut st, "canonical-leb128", original_bytes, canonical_bytes, true)
         }
 
-        // Monotonic convergence guard: stop early once marginal gain < max(0.1%, 128 B) on large binaries,
-        // and restore previous best snapshot if an iteration ever failed to shrink.
-        if !has_best || cur_bytes < best_bytes_len {
-            best_bytes_len = cur_bytes
-            has_best = true
-            let gain = if iter_start_bytes > cur_bytes { iter_start_bytes - cur_bytes } else { 0u64 }
-            let min_gain: u64 = if iter_start_bytes >= 131072 {
-                let pct = iter_start_bytes / 1000
-                if pct > 128 { pct } else { 128 }
-            } else {
-                1
-            }
-            if !changed || gain < min_gain || iter + 1 >= max_iters {
+        let max_iters: u32 = if options.converge && options.level != OptLevel.O0 {
+            if options.max_converge_iters == 0 { 1 } else if options.max_converge_iters > 16 { 16 } else { options.max_converge_iters }
+        } else {
+            1
+        }
+
+        iterations = 0
+        let has_best = false
+        let best_bytes_len: u64 = 0xFFFF_FFFF_FFFF_FFFF
+        let best_snapshot: Vec<u8> = []
+
+        for iter in 0..max_iters {
+            iterations = iter + 1
+            let iter_start_bytes = st.cur_bytes
+            let changed = run_one_iteration(mut m, options, pgo, mut st, iter)
+
+            if !options.converge {
                 break
             }
-            best_snapshot = encode_module(m)
-        } else {
-            if !best_snapshot.is_empty() {
-                m = try { decode_module(best_snapshot)? } catch { DecodeError { .. } => move m }
-                cur_bytes = best_bytes_len
-            }
-            break
-        }
-    }
 
-    // Final layout passes run ONCE after convergence stabilizes:
-    //   reorder-funcs-globals + wire-cluster (BOLT HFSort/C3 in -O2/-O3; hybrid C3 <128 + SimHash >=128 + cold-tail in -Os/-Oz)
-    let lvl = options.level
-    let rec = options.record_passes
-    if lvl != OptLevel.O0 && lvl != OptLevel.O1 {
-        let dummy_any = false
-        let _ = finish_pass(m, mut passes, "reorder-funcs-globals", pass_reorder_funcs_globals(mut m), rec, mut dummy_any, mut cur_bytes)
-        let _ = finish_pass(m, mut passes, "wire-cluster", pass_wire_cluster(mut m, options), rec, mut dummy_any, mut cur_bytes)
+            if !has_best || st.cur_bytes < best_bytes_len {
+                best_bytes_len = st.cur_bytes
+                has_best = true
+                let gain = if iter_start_bytes > st.cur_bytes { iter_start_bytes - st.cur_bytes } else { 0u64 }
+                let min_gain: u64 = if iter_start_bytes >= 131072 {
+                    let pct = iter_start_bytes / 1000
+                    if pct > 128 { pct } else { 128 }
+                } else {
+                    1
+                }
+                if !changed || gain < min_gain || iter + 1 >= max_iters {
+                    break
+                }
+                best_snapshot = encode_module(m)
+            } else {
+                if !best_snapshot.is_empty() {
+                    m = try { decode_module(best_snapshot)? } catch { DecodeError { .. } => move m }
+                    st.cur_bytes = best_bytes_len
+                }
+                break
+            }
+        }
+
+        // Final layout passes run ONCE after convergence stabilizes:
+        //   reorder-funcs-globals + wire-cluster (BOLT HFSort/C3/HFSort+ in -O2/-O3; hybrid C3 <128 + SimHash >=128 + cold-tail in -Os/-Oz)
+        let lvl = options.level
+        if lvl != OptLevel.O0 && lvl != OptLevel.O1 {
+            let _ = exec_pass(mut m, options, pgo, mut st, PassId.Reorder, false)
+            let _ = exec_pass(mut m, options, pgo, mut st, PassId.WireCluster, false)
+        }
     }
 
     let funcs_after = m.funcs.len().to_u32()
@@ -393,21 +518,9 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
         instrs_after
         sections_before: move sections_before
         sections_after: move sections_after
-        passes: move passes
+        passes: move st.passes
         wat_before
         wat_after
     }
-    let report_json = if options.record_passes {
-        std.json.encode(rep)
-    } else {
-        ""
-    }
-
-    OptResult {
-        ok: true
-        error: ""
-        bytes: move out_bytes
-        report: move rep
-        report_json
-    }
+    finalize_opt_result(move rep, move out_bytes, rec)
 }

@@ -18,6 +18,8 @@ Package {
             "last_wat"
             "last_error_len"
             "last_error"
+            "set_pgo_profile"
+            "clear_pgo_profile"
         ]
     }
     deps: [

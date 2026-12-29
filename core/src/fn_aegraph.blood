@@ -1,0 +1,726 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Superweapon V7-1b: Flat-Arena Acyclic E-Graph (`aegraph`) Superoptimizer
+// Inspired by Cranelift's `egraph/` (single-pass scoped hash-consed arena,
+// zero union-find, zero recursion, bounded `ECLASS_LIMIT = 5`, dual extraction
+// cost: encoded Wasm bytes in `-Os`/`-Oz`, `latency * 1024^loop_depth` in `-O2`/`-O3`).
+// Unifies algebraic superoptimization + dominator-scoped GVN/CSE!
+// Pure Blood (caps: [], 0 unsafe, 100% deterministic, iterative O(N)).
+// ============================================================================
+
+@derive(Copy)
+priv struct ENode {
+    op: Instr
+    a: u32         // child 0 EId (NO_INDEX if leaf)
+    b: u32         // child 1 EId (NO_INDEX if leaf/unary)
+    c: u32         // child 2 EId (for Select, else NO_INDEX)
+    orig_cost: u32 // cost of the original expression as written
+    best_cost: u32 // minimum extracted cost in this e-class
+    best_node: u32 // EId of minimum-cost representative node in this e-class
+    cached_loc: u32 // NO_INDEX or local index currently holding this e-class value
+    loc_ver: u32   // version stamp of `cached_loc` when recorded
+    node_ops: u16  // exact op count of best tree (bounds extraction, zero truncation!)
+    depth: u16     // max tree depth (caps extraction size)
+    is_leaf: bool
+}
+
+priv fn pop_u32_eg(mut v: Vec<u32>) -> u32 {
+    v.pop() catch { NotFound {} => NO_INDEX }
+}
+
+priv fn is_eg_ctrl(op: Instr) -> bool {
+    match op {
+        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
+        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
+        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+        | Instr.Unreachable => true
+        _ => false
+    }
+}
+
+pub fn is_eg_comm(op: Instr) -> bool {
+    match op {
+        Instr.I32Add | Instr.I32Mul | Instr.I32And | Instr.I32Or | Instr.I32Xor
+        | Instr.I32Eq | Instr.I32Ne
+        | Instr.I64Add | Instr.I64Mul | Instr.I64And | Instr.I64Or | Instr.I64Xor
+        | Instr.I64Eq | Instr.I64Ne => true
+        _ => false
+    }
+}
+
+priv fn is_eg_pure_unary(op: Instr) -> bool {
+    match op {
+        Instr.I32Eqz | Instr.I64Eqz | Instr.I32Clz | Instr.I32Ctz | Instr.I32Popcnt
+        | Instr.I64Clz | Instr.I64Ctz | Instr.I64Popcnt
+        | Instr.I32WrapI64 | Instr.I64ExtendI32S | Instr.I64ExtendI32U
+        | Instr.I32Extend8S | Instr.I32Extend16S
+        | Instr.I64Extend8S | Instr.I64Extend16S | Instr.I64Extend32S => true
+        _ => false
+    }
+}
+
+pub fn is_eg_pure_binary(op: Instr) -> bool {
+    match op {
+        Instr.I32Add | Instr.I32Sub | Instr.I32Mul
+        | Instr.I32And | Instr.I32Or | Instr.I32Xor
+        | Instr.I32Shl | Instr.I32ShrS | Instr.I32ShrU | Instr.I32Rotl | Instr.I32Rotr
+        | Instr.I32Eq | Instr.I32Ne | Instr.I32LtS | Instr.I32LtU | Instr.I32GtS | Instr.I32GtU
+        | Instr.I32LeS | Instr.I32LeU | Instr.I32GeS | Instr.I32GeU
+        | Instr.I64Add | Instr.I64Sub | Instr.I64Mul
+        | Instr.I64And | Instr.I64Or | Instr.I64Xor
+        | Instr.I64Shl | Instr.I64ShrS | Instr.I64ShrU | Instr.I64Rotl | Instr.I64Rotr
+        | Instr.I64Eq | Instr.I64Ne | Instr.I64LtS | Instr.I64LtU | Instr.I64GtS | Instr.I64GtU
+        | Instr.I64LeS | Instr.I64LeU | Instr.I64GeS | Instr.I64GeU => true
+        _ => false
+    }
+}
+
+// Dual extraction cost: encoded Wasm bytes in `-Os`/`-Oz`; Cranelift latency in `-O2`/`-O3`!
+priv fn eg_op_cost(op: Instr, size_mode: bool) -> u32 {
+    if size_mode {
+        match op {
+            Instr.LocalGet { idx } => 1u32 + leb_u32_size(idx)
+            Instr.I32Const { v } => 1u32 + leb_i32_size(v)
+            Instr.I64Const { v } => 1u32 + leb_i64_size(v)
+            _ => 1u32
+        }
+    } else {
+        match op {
+            Instr.LocalGet { .. } | Instr.I32Const { .. } | Instr.I64Const { .. }
+            | Instr.I32WrapI64 | Instr.I64ExtendI32S | Instr.I64ExtendI32U => 1u32
+            Instr.I32Mul | Instr.I64Mul => 10u32
+            _ => 3u32
+        }
+    }
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > 0x7FFF_FFFFu32 - b { 0x7FFF_FFFFu32 } else { a + b }
+}
+
+// Hash function for O(1) open-addressing hash-consing (256 buckets, power-of-2 mask 255)
+@overflow(wrap)
+priv fn eg_hash(op_tag: u64, a: u32, b: u32, c: u32) -> u64 {
+    let h = op_tag * 0x9E37_79B9_7F4A_7C15u64
+    h = (h ^ a.to_u64()) * 0xBF58_476D_1CE4_E5B9u64
+    h = (h ^ b.to_u64()) * 0x94D0_49BB_1331_11EBu64
+    (h ^ c.to_u64()) ^ (h >> 27)
+}
+
+priv fn eg_op_key(op: Instr) -> u64 {
+    match op {
+        Instr.LocalGet { idx } => 0x1000_0000u64 | idx.to_u64()
+        Instr.I32Const { v } => 0x2000_0000_0000_0000u64 | v.to_u32().to_u64()
+        Instr.I64Const { v } => 0x3000_0000_0000_0000u64 ^ v.to_u64()
+        Instr.I32Add => 1u64
+        Instr.I32Sub => 2u64
+        Instr.I32Mul => 3u64
+        Instr.I32And => 4u64
+        Instr.I32Or => 5u64
+        Instr.I32Xor => 6u64
+        Instr.I32Shl => 7u64
+        Instr.I32ShrS => 8u64
+        Instr.I32ShrU => 9u64
+        Instr.I32Rotl => 10u64
+        Instr.I32Rotr => 11u64
+        Instr.I32Eq => 12u64
+        Instr.I32Ne => 13u64
+        Instr.I32Eqz => 14u64
+        Instr.I64Add => 21u64
+        Instr.I64Sub => 22u64
+        Instr.I64Mul => 23u64
+        Instr.I64And => 24u64
+        Instr.I64Or => 25u64
+        Instr.I64Xor => 26u64
+        Instr.I64Shl => 27u64
+        Instr.I64ShrS => 28u64
+        Instr.I64ShrU => 29u64
+        Instr.I64Rotl => 30u64
+        Instr.I64Rotr => 31u64
+        Instr.I64Eq => 32u64
+        Instr.I64Ne => 33u64
+        Instr.I64Eqz => 34u64
+        Instr.Select => 40u64
+        Instr.I32WrapI64 => 41u64
+        Instr.I64ExtendI32S => 42u64
+        Instr.I64ExtendI32U => 43u64
+        _ => 99u64
+    }
+}
+
+// Flat-arena acyclic E-Graph context per function
+priv struct AeGraph {
+    nodes: Vec<ENode>
+    ht: Vec<u64> // packed `(gen << 32) | eid` (256 buckets, 1 Vec instead of 2!)
+    gen: u32
+    loc_ver: Vec<u32>
+    size_mode: bool
+}
+
+priv fn eg_reset_scope(mut g: AeGraph) {
+    g.gen += 1
+    g.nodes.clear()
+}
+
+priv fn eg_lookup_or_add(
+    mut g: AeGraph,
+    op: Instr,
+    a_in: u32,
+    b_in: u32,
+    c: u32,
+    orig_cost: u32,
+    is_leaf: bool,
+) -> u32 {
+    let a = a_in
+    let b = b_in
+    if is_eg_comm(op) && a != NO_INDEX && b != NO_INDEX && a > b {
+        let tmp = a; a = b; b = tmp
+    }
+    let key = eg_op_key(op)
+    let h = eg_hash(key, a, b, c)
+    let mask = g.ht.len() - 1
+    let slot = h & mask
+    let gen_hi = g.gen.to_u64() << 32u64
+    for _ in 0..8 {
+        let entry = g.ht[slot]
+        if (entry >> 32u64) != g.gen.to_u64() {
+            break
+        }
+        let eid = (entry & 0xFFFF_FFFFu64).to_u32()
+        let nd = g.nodes[eid.to_u64()]
+        if nd.op == op && nd.a == a && nd.b == b && nd.c == c {
+            if op is Instr.LocalGet { idx } {
+                let u = idx.to_u64()
+                if u < g.loc_ver.len() && nd.loc_ver != g.loc_ver[u] {
+                    slot = (slot + 1) & mask
+                    continue
+                }
+            }
+            return eid
+        }
+        slot = (slot + 1) & mask
+    }
+
+    let c_op = eg_op_cost(op, g.size_mode)
+    let ca: u32 = if a != NO_INDEX { g.nodes[a.to_u64()].best_cost } else { 0u32 }
+    let cb: u32 = if b != NO_INDEX { g.nodes[b.to_u64()].best_cost } else { 0u32 }
+    let cc: u32 = if c != NO_INDEX { g.nodes[c.to_u64()].best_cost } else { 0u32 }
+    let bc = sat_add_u32(c_op, sat_add_u32(ca, sat_add_u32(cb, cc)))
+    let da: u16 = if a != NO_INDEX { g.nodes[a.to_u64()].depth } else { 0u16 }
+    let db: u16 = if b != NO_INDEX { g.nodes[b.to_u64()].depth } else { 0u16 }
+    let dc: u16 = if c != NO_INDEX { g.nodes[c.to_u64()].depth } else { 0u16 }
+    let md = if da > db { da } else { db }
+    let md2 = if dc > md { dc } else { md }
+    let oa: u16 = if a != NO_INDEX { g.nodes[a.to_u64()].node_ops } else { 0u16 }
+    let ob: u16 = if b != NO_INDEX { g.nodes[b.to_u64()].node_ops } else { 0u16 }
+    let oc: u16 = if c != NO_INDEX { g.nodes[c.to_u64()].node_ops } else { 0u16 }
+    let tot_ops: u16 = if oa + ob + oc > 60000u16 { 60000u16 } else { 1u16 + oa + ob + oc }
+    let lv: u32 = if op is Instr.LocalGet { idx } {
+        if idx.to_u64() < g.loc_ver.len() { g.loc_ver[idx.to_u64()] } else { 0u32 }
+    } else { 0u32 }
+
+    let eid = g.nodes.len().to_u32()
+    g.nodes.push(ENode {
+        op, a, b, c, orig_cost, best_cost: bc, best_node: eid,
+        cached_loc: NO_INDEX, loc_ver: lv, node_ops: tot_ops, depth: md2 + 1u16, is_leaf
+    })
+    if (g.ht[slot] >> 32u64) != g.gen.to_u64() {
+        g.ht[slot] = gen_hi | eid.to_u64()
+    }
+    eid
+}
+
+// Consider an alternative equivalent EId `alt` for `base`: if strictly cheaper, point `base.best_node` to `alt`!
+priv fn eg_improve(mut g: AeGraph, base: u32, alt: u32) {
+    if alt == NO_INDEX || base == NO_INDEX { return }
+    let bu = base.to_u64()
+    let au = alt.to_u64()
+    if g.nodes[au].best_cost < g.nodes[bu].best_cost {
+        g.nodes[bu].best_cost = g.nodes[au].best_cost
+        g.nodes[bu].best_node = g.nodes[au].best_node
+        g.nodes[bu].node_ops = g.nodes[au].node_ops
+    }
+}
+
+priv fn eg_const_i32(g: AeGraph, eid: u32) -> Option<i32> {
+    if eid == NO_INDEX { return .None }
+    let bn = g.nodes[eid.to_u64()].best_node.to_u64()
+    if g.nodes[bn].op is Instr.I32Const { v } { .Some(v) } else { .None }
+}
+
+priv fn eg_const_i64(g: AeGraph, eid: u32) -> Option<i64> {
+    if eid == NO_INDEX { return .None }
+    let bn = g.nodes[eid.to_u64()].best_node.to_u64()
+    if g.nodes[bn].op is Instr.I64Const { v } { .Some(v) } else { .None }
+}
+
+// Split a commutative binary ENode into `(non_const_eid, const_val)` regardless of canonical operand order!
+priv fn eg_split_const_i32(g: AeGraph, nd: ENode) -> Option<(u32, i32)> {
+    if eg_const_i32(g, nd.b) is .Some(v) { return .Some((nd.a, v)) }
+    if eg_const_i32(g, nd.a) is .Some(v) { return .Some((nd.b, v)) }
+    .None
+}
+
+priv fn eg_split_const_i64(g: AeGraph, nd: ENode) -> Option<(u32, i64)> {
+    if eg_const_i64(g, nd.b) is .Some(v) { return .Some((nd.a, v)) }
+    if eg_const_i64(g, nd.a) is .Some(v) { return .Some((nd.b, v)) }
+    .None
+}
+
+// Apply Cranelift-style equivalence rewrites upon inserting a binary node `(op, a, b)`!
+priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
+    let orig_c = sat_add_u32(eg_op_cost(op, g.size_mode), sat_add_u32(g.nodes[a.to_u64()].orig_cost, g.nodes[b.to_u64()].orig_cost))
+    let an = g.nodes[g.nodes[a.to_u64()].best_node.to_u64()]
+    let bn = g.nodes[g.nodes[b.to_u64()].best_node.to_u64()]
+
+    // 1. Constant folding!
+    if fold_binary_const(an.op, bn.op, op) is .Some(folded) {
+        let fe = eg_lookup_or_add(mut g, folded, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+        return fe
+    }
+
+    let eid = eg_lookup_or_add(mut g, op, a, b, NO_INDEX, orig_c, false)
+    if g.nodes.len() > 240 { return eid }
+
+    // 2. Same-operand identities (`x - x == 0`, `x ^ x == 0`, `x & x == x`, `x | x == x`, `x == x -> 1`, `x < x -> 0`)!
+    if a == b {
+        match op {
+            Instr.I32Sub | Instr.I32Xor | Instr.I32Ne | Instr.I64Ne
+            | Instr.I32LtS | Instr.I32LtU | Instr.I32GtS | Instr.I32GtU
+            | Instr.I64LtS | Instr.I64LtU | Instr.I64GtS | Instr.I64GtU => {
+                let z = eg_lookup_or_add(mut g, Instr.I32Const { v: 0 }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                eg_improve(mut g, eid, z)
+            }
+            Instr.I32Eq | Instr.I64Eq
+            | Instr.I32LeS | Instr.I32LeU | Instr.I32GeS | Instr.I32GeU
+            | Instr.I64LeS | Instr.I64LeU | Instr.I64GeS | Instr.I64GeU => {
+                let one = eg_lookup_or_add(mut g, Instr.I32Const { v: 1 }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                eg_improve(mut g, eid, one)
+            }
+            Instr.I32And | Instr.I32Or => eg_improve(mut g, eid, a)
+            Instr.I64Sub | Instr.I64Xor => {
+                let z = eg_lookup_or_add(mut g, Instr.I64Const { v: 0 }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                eg_improve(mut g, eid, z)
+            }
+            Instr.I64And | Instr.I64Or => eg_improve(mut g, eid, a)
+            _ => ()
+        }
+        return eid
+    }
+
+    // 3. Cancellation & absorption laws:
+    //    `(x ^ y) ^ y == x`, `(x + y) - y == x`, `(x - y) + y == x`, `0 - (0 - x) == x`,
+    //    `x & (x | y) == x`, `x | (x & y) == x`!
+    if op == Instr.I32Xor || op == Instr.I64Xor {
+        if an.op == op && (an.a == b || an.b == b) {
+            eg_improve(mut g, eid, if an.a == b { an.b } else { an.a })
+        } else if bn.op == op && (bn.a == a || bn.b == a) {
+            eg_improve(mut g, eid, if bn.a == a { bn.b } else { bn.a })
+        }
+    } else if op == Instr.I32Sub || op == Instr.I64Sub {
+        let add_op = if op == Instr.I32Sub { Instr.I32Add } else { Instr.I64Add }
+        if an.op == add_op && (an.a == b || an.b == b) {
+            eg_improve(mut g, eid, if an.a == b { an.b } else { an.a })
+        }
+        // `0 - (0 - x) == x`
+        if bn.op == op {
+            let z0 = if op == Instr.I32Sub { eg_const_i32(g, a) == .Some(0) && eg_const_i32(g, bn.a) == .Some(0) }
+                     else { eg_const_i64(g, a) == .Some(0i64) && eg_const_i64(g, bn.a) == .Some(0i64) }
+            if z0 { eg_improve(mut g, eid, bn.b) }
+        }
+    } else if op == Instr.I32Add || op == Instr.I64Add {
+        let sub_op = if op == Instr.I32Add { Instr.I32Sub } else { Instr.I64Sub }
+        if an.op == sub_op && an.b == b { eg_improve(mut g, eid, an.a) }
+        else if bn.op == sub_op && bn.b == a { eg_improve(mut g, eid, bn.a) }
+        // Distributive factoring: `(x * c1) + (x * c2) == x * (c1 + c2)` (order-independent)!
+        let mul_op = if op == Instr.I32Add { Instr.I32Mul } else { Instr.I64Mul }
+        if an.op == mul_op && bn.op == mul_op {
+            if op == Instr.I32Add {
+                if eg_split_const_i32(g, an) is .Some((x1, c1)) && eg_split_const_i32(g, bn) is .Some((x2, c2)) && x1 == x2 {
+                    let cs = eg_lookup_or_add(mut g, Instr.I32Const { v: wrap_i32_add(c1, c2) }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let alt = eg_lookup_or_add(mut g, mul_op, x1, cs, NO_INDEX, orig_c, false)
+                    eg_improve(mut g, eid, alt)
+                }
+            } else {
+                if eg_split_const_i64(g, an) is .Some((x1, c1)) && eg_split_const_i64(g, bn) is .Some((x2, c2)) && x1 == x2 {
+                    let cs = eg_lookup_or_add(mut g, Instr.I64Const { v: wrap_i64_add(c1, c2) }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let alt = eg_lookup_or_add(mut g, mul_op, x1, cs, NO_INDEX, orig_c, false)
+                    eg_improve(mut g, eid, alt)
+                }
+            }
+        }
+        // Dual-cost shift-add factoring: `(x << k) + x == x * ((1<<k)+1)` (cost model picks mul in -Oz, shift-add in -O3!)
+        let shl_op = if op == Instr.I32Add { Instr.I32Shl } else { Instr.I64Shl }
+        if (an.op == shl_op && an.a == b) || (bn.op == shl_op && bn.a == a) {
+            let sh_nd = if an.op == shl_op && an.a == b { an } else { bn }
+            if op == Instr.I32Add {
+                if eg_const_i32(g, sh_nd.b) is .Some(k) && k >= 1 && k <= 6 {
+                    let fac = ((1u32 << k.to_u32()) + 1u32).to_i32()
+                    let fc = eg_lookup_or_add(mut g, Instr.I32Const { v: fac }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let alt = eg_lookup_or_add(mut g, mul_op, sh_nd.a, fc, NO_INDEX, orig_c, false)
+                    eg_improve(mut g, eid, alt)
+                }
+            } else {
+                if eg_const_i64(g, sh_nd.b) is .Some(k) && k >= 1i64 && k <= 6i64 {
+                    let fac = ((1u64 << k.to_u64()) + 1u64).to_i64()
+                    let fc = eg_lookup_or_add(mut g, Instr.I64Const { v: fac }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let alt = eg_lookup_or_add(mut g, mul_op, sh_nd.a, fc, NO_INDEX, orig_c, false)
+                    eg_improve(mut g, eid, alt)
+                }
+            }
+        }
+    } else if op == Instr.I32And || op == Instr.I64And {
+        let or_op = if op == Instr.I32And { Instr.I32Or } else { Instr.I64Or }
+        if an.op == or_op && (an.a == b || an.b == b) { eg_improve(mut g, eid, b) }
+        else if bn.op == or_op && (bn.a == a || bn.b == a) { eg_improve(mut g, eid, a) }
+    } else if op == Instr.I32Or || op == Instr.I64Or {
+        let and_op = if op == Instr.I32Or { Instr.I32And } else { Instr.I64And }
+        if an.op == and_op && (an.a == b || an.b == b) { eg_improve(mut g, eid, b) }
+        else if bn.op == and_op && (bn.a == a || bn.b == a) { eg_improve(mut g, eid, a) }
+        // Distributive factoring: `(x & m1) | (x & m2) == x & (m1 | m2)` (order-independent)!
+        if an.op == and_op && bn.op == and_op {
+            if op == Instr.I32Or {
+                if eg_split_const_i32(g, an) is .Some((x1, c1)) && eg_split_const_i32(g, bn) is .Some((x2, c2)) && x1 == x2 {
+                    let cm = eg_lookup_or_add(mut g, Instr.I32Const { v: (c1.to_u32() | c2.to_u32()).to_i32() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let alt = eg_lookup_or_add(mut g, and_op, x1, cm, NO_INDEX, orig_c, false)
+                    eg_improve(mut g, eid, alt)
+                }
+            } else {
+                if eg_split_const_i64(g, an) is .Some((x1, c1)) && eg_split_const_i64(g, bn) is .Some((x2, c2)) && x1 == x2 {
+                    let cm = eg_lookup_or_add(mut g, Instr.I64Const { v: (c1.to_u64() | c2.to_u64()).to_i64() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let alt = eg_lookup_or_add(mut g, and_op, x1, cm, NO_INDEX, orig_c, false)
+                    eg_improve(mut g, eid, alt)
+                }
+            }
+        }
+        // Rotate synthesis across ANY complex subexpression `E`: `(E << k) | (E >>_u (W-k)) == rotl(E, k)`!
+        let shl_op = if op == Instr.I32Or { Instr.I32Shl } else { Instr.I64Shl }
+        let shru_op = if op == Instr.I32Or { Instr.I32ShrU } else { Instr.I64ShrU }
+        let rotl_op = if op == Instr.I32Or { Instr.I32Rotl } else { Instr.I64Rotl }
+        if (an.op == shl_op && bn.op == shru_op && an.a == bn.a)
+            || (an.op == shru_op && bn.op == shl_op && an.a == bn.a)
+        {
+            let shl_c = if an.op == shl_op { an.b } else { bn.b }
+            let shr_c = if an.op == shl_op { bn.b } else { an.b }
+            if op == Instr.I32Or {
+                if eg_const_i32(g, shl_c) is .Some(k1) && eg_const_i32(g, shr_c) is .Some(k2) {
+                    let s1 = k1.to_u32() & 31u32
+                    let s2 = k2.to_u32() & 31u32
+                    if s1 > 0u32 && s2 > 0u32 && s1 + s2 == 32u32 {
+                        let kc = eg_lookup_or_add(mut g, Instr.I32Const { v: s1.to_i32() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                        let alt = eg_lookup_or_add(mut g, rotl_op, an.a, kc, NO_INDEX, orig_c, false)
+                        eg_improve(mut g, eid, alt)
+                    }
+                }
+            } else {
+                if eg_const_i64(g, shl_c) is .Some(k1) && eg_const_i64(g, shr_c) is .Some(k2) {
+                    let s1 = k1.to_u64() & 63u64
+                    let s2 = k2.to_u64() & 63u64
+                    if s1 > 0u64 && s2 > 0u64 && s1 + s2 == 64u64 {
+                        let kc = eg_lookup_or_add(mut g, Instr.I64Const { v: s1.to_i64() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                        let alt = eg_lookup_or_add(mut g, rotl_op, an.a, kc, NO_INDEX, orig_c, false)
+                        eg_improve(mut g, eid, alt)
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Associative constant reassociation: `(x op c1) op c2 == x op (c1 op c2)` (order-independent!)
+    if op == Instr.I32Add || op == Instr.I32Mul || op == Instr.I32And || op == Instr.I32Or || op == Instr.I32Xor {
+        let cur_nd = g.nodes[eid.to_u64()]
+        if eg_split_const_i32(g, cur_nd) is .Some((other_e, c2)) {
+            let on = g.nodes[g.nodes[other_e.to_u64()].best_node.to_u64()]
+            if on.op == op {
+                if eg_split_const_i32(g, on) is .Some((x_e, c1)) {
+                    if fold_binary_const(Instr.I32Const { v: c1 }, Instr.I32Const { v: c2 }, op) is .Some(fc) {
+                        let ce = eg_lookup_or_add(mut g, fc, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                        let alt = eg_lookup_or_add(mut g, op, x_e, ce, NO_INDEX, orig_c, false)
+                        eg_improve(mut g, eid, alt)
+                    }
+                }
+            }
+        }
+    } else if op == Instr.I64Add || op == Instr.I64Mul || op == Instr.I64And || op == Instr.I64Or || op == Instr.I64Xor {
+        let cur_nd = g.nodes[eid.to_u64()]
+        if eg_split_const_i64(g, cur_nd) is .Some((other_e, c2)) {
+            let on = g.nodes[g.nodes[other_e.to_u64()].best_node.to_u64()]
+            if on.op == op {
+                if eg_split_const_i64(g, on) is .Some((x_e, c1)) {
+                    if fold_binary_const(Instr.I64Const { v: c1 }, Instr.I64Const { v: c2 }, op) is .Some(fc) {
+                        let ce = eg_lookup_or_add(mut g, fc, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                        let alt = eg_lookup_or_add(mut g, op, x_e, ce, NO_INDEX, orig_c, false)
+                        eg_improve(mut g, eid, alt)
+                    }
+                }
+            }
+        }
+    }
+
+    eid
+}
+
+priv fn eg_cached_local(g: AeGraph, eid: u32) -> Option<u32> {
+    let nd = g.nodes[eid.to_u64()]
+    if nd.cached_loc != NO_INDEX {
+        let lu = nd.cached_loc.to_u64()
+        if lu < g.loc_ver.len() && g.loc_ver[lu] == nd.loc_ver {
+            let lc = eg_op_cost(Instr.LocalGet { idx: nd.cached_loc }, g.size_mode)
+            if lc < nd.best_cost { return .Some(nd.cached_loc) }
+        }
+    }
+    let rep_id = nd.best_node
+    if rep_id != eid {
+        let rep = g.nodes[rep_id.to_u64()]
+        if rep.cached_loc != NO_INDEX {
+            let lu = rep.cached_loc.to_u64()
+            if lu < g.loc_ver.len() && g.loc_ver[lu] == rep.loc_ver {
+                let lc = eg_op_cost(Instr.LocalGet { idx: rep.cached_loc }, g.size_mode)
+                if lc < nd.best_cost { return .Some(rep.cached_loc) }
+            }
+        }
+    }
+    .None
+}
+
+// Iterative (0-recursion, 0-truncation!) extraction of an EId's minimum-cost representative into `out`!
+// Strictly acyclic (`best_cost` decreases at every descent, `node_ops <= 24` enforced at push).
+priv fn eg_extract(g: AeGraph, root: u32, mut out: Vec<Instr>) {
+    let stk_eid: Vec<u32> = [root]
+    let stk_post: Vec<bool> = [false]
+    while !stk_eid.is_empty() {
+        let eid = pop_u32_eg(mut stk_eid)
+        let is_post = stk_post.pop() catch { NotFound {} => false }
+        let nd = g.nodes[eid.to_u64()]
+        if is_post {
+            out.push(nd.op)
+            continue
+        }
+        if eg_cached_local(g, eid) is .Some(cloc) {
+            out.push(Instr.LocalGet { idx: cloc })
+            continue
+        }
+        let rep_id = nd.best_node
+        let rep = g.nodes[rep_id.to_u64()]
+        if rep.is_leaf {
+            out.push(rep.op)
+            continue
+        }
+        stk_eid.push(rep_id); stk_post.push(true)
+        if rep.c != NO_INDEX { stk_eid.push(rep.c); stk_post.push(false) }
+        // Canonical Wasm order for commutative ops: emit non-const LHS first, const RHS second
+        // (preserves `var; const; op` bigrams for Brotli-11 AND downstream loop/peephole matchers!)
+        if rep.a != NO_INDEX && rep.b != NO_INDEX && is_eg_comm(rep.op) {
+            let a_is_c = (eg_const_i32(g, rep.a) is .Some(_)) || (eg_const_i64(g, rep.a) is .Some(_))
+            let b_is_c = (eg_const_i32(g, rep.b) is .Some(_)) || (eg_const_i64(g, rep.b) is .Some(_))
+            if a_is_c && !b_is_c {
+                stk_eid.push(rep.a); stk_post.push(false)
+                stk_eid.push(rep.b); stk_post.push(false)
+            } else {
+                stk_eid.push(rep.b); stk_post.push(false)
+                stk_eid.push(rep.a); stk_post.push(false)
+            }
+        } else {
+            if rep.b != NO_INDEX { stk_eid.push(rep.b); stk_post.push(false) }
+            if rep.a != NO_INDEX { stk_eid.push(rep.a); stk_post.push(false) }
+        }
+    }
+}
+
+// Flush all pending e-graph values on `vstack` into `out` (in bottom-to-top stack order!)
+priv fn eg_flush_stack(g: AeGraph, mut vstack: Vec<u32>, mut out: Vec<Instr>, mut any_imp: bool) {
+    for k in 0..vstack.len() {
+        let eid = vstack[k]
+        let nd = g.nodes[eid.to_u64()]
+        if nd.best_cost < nd.orig_cost || eg_cached_local(g, eid) is .Some(_) {
+            any_imp = true
+        }
+        eg_extract(g, eid, mut out)
+    }
+    vstack.clear()
+}
+
+priv fn aegraph_func(mut func: FuncBody, num_params: u32, size_mode: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 6 { return false }
+    let tl = num_params.to_u64() + func.locals.len()
+
+    let ht: Vec<u64> = Vec.with_capacity<u64>(256)
+    for _ in 0..256 { ht.push(0u64) }
+    let loc_ver: Vec<u32> = Vec.with_capacity<u32>(tl)
+    for _ in 0..tl { loc_ver.push(1) }
+
+    let g = AeGraph {
+        nodes: Vec.with_capacity<ENode>(128)
+        ht: move ht
+        gen: 1
+        loc_ver: move loc_ver
+        size_mode
+    }
+
+    let vstack: Vec<u32> = Vec.with_capacity<u32>(16)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let improved = false
+    let unreach_depth: u32 = 0
+
+    for i in 0..n {
+        let op = code[i]
+        // Skip polymorphic unreachable tails cleanly (never mix unreachable types in E-Graph!)
+        if unreach_depth > 0u32 {
+            out.push(op)
+            if step_unreach_depth(op, mut unreach_depth) {
+                eg_reset_scope(mut g)
+            }
+            continue
+        }
+
+        if g.nodes.len() > 210 {
+            eg_flush_stack(g, mut vstack, mut out, mut improved)
+            eg_reset_scope(mut g)
+        }
+
+        if is_eg_ctrl(op) {
+            eg_flush_stack(g, mut vstack, mut out, mut improved)
+            if is_uncond_term(op) {
+                eg_reset_scope(mut g)
+                unreach_depth = 1u32
+            } else if !((op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })) {
+                eg_reset_scope(mut g)
+            }
+            out.push(op)
+            continue
+        }
+
+        // Pure leaves -> push EId onto `vstack`
+        if (op is Instr.LocalGet { .. }) || (op is Instr.I32Const { .. }) || (op is Instr.I64Const { .. }) {
+            let c = eg_op_cost(op, size_mode)
+            let eid = eg_lookup_or_add(mut g, op, NO_INDEX, NO_INDEX, NO_INDEX, c, true)
+            vstack.push(eid)
+            continue
+        }
+
+        // Pure unary -> combine with top of `vstack` (bounded tree ops <= 24!)
+        if is_eg_pure_unary(op) && !vstack.is_empty() {
+            let top_a = vstack[vstack.len() - 1]
+            if g.nodes[top_a.to_u64()].node_ops < 24u16 && g.nodes[top_a.to_u64()].depth < 8u16 {
+                let a = pop_u32_eg(mut vstack)
+                let orig_c = sat_add_u32(eg_op_cost(op, size_mode), g.nodes[a.to_u64()].orig_cost)
+                let an = g.nodes[g.nodes[a.to_u64()].best_node.to_u64()]
+                if fold_unary_const(an.op, op) is .Some(folded) {
+                    let fe = eg_lookup_or_add(mut g, folded, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                    vstack.push(fe)
+                } else {
+                    let eid = eg_lookup_or_add(mut g, op, a, NO_INDEX, NO_INDEX, orig_c, false)
+                    vstack.push(eid)
+                }
+                continue
+            }
+        }
+
+        // Pure binary -> e-graph rewrite + hash-cons (bounded tree ops <= 24!)
+        if is_eg_pure_binary(op) && vstack.len() >= 2 {
+            let tb = vstack[vstack.len() - 1]
+            let ta = vstack[vstack.len() - 2]
+            if g.nodes[ta.to_u64()].node_ops + g.nodes[tb.to_u64()].node_ops < 24u16
+                && g.nodes[ta.to_u64()].depth < 8u16 && g.nodes[tb.to_u64()].depth < 8u16
+            {
+                let b = pop_u32_eg(mut vstack)
+                let a = pop_u32_eg(mut vstack)
+                let eid = eg_add_binary(mut g, op, a, b)
+                vstack.push(eid)
+                continue
+            }
+        }
+
+        // Select -> `select(a, a, c) == a` (bounded tree ops <= 24!)
+        if op == Instr.Select && vstack.len() >= 3 {
+            let tc = vstack[vstack.len() - 1]
+            let tb = vstack[vstack.len() - 2]
+            let ta = vstack[vstack.len() - 3]
+            if g.nodes[ta.to_u64()].node_ops + g.nodes[tb.to_u64()].node_ops + g.nodes[tc.to_u64()].node_ops < 24u16
+                && g.nodes[ta.to_u64()].depth < 8u16 && g.nodes[tb.to_u64()].depth < 8u16 && g.nodes[tc.to_u64()].depth < 8u16
+            {
+                let c = pop_u32_eg(mut vstack)
+                let b = pop_u32_eg(mut vstack)
+                let a = pop_u32_eg(mut vstack)
+                let orig_c = sat_add_u32(
+                    eg_op_cost(op, size_mode),
+                    sat_add_u32(g.nodes[a.to_u64()].orig_cost, sat_add_u32(g.nodes[b.to_u64()].orig_cost, g.nodes[c.to_u64()].orig_cost)),
+                )
+                let eid = eg_lookup_or_add(mut g, op, a, b, c, orig_c, false)
+                if a == b { eg_improve(mut g, eid, a) }
+                vstack.push(eid)
+                continue
+            }
+        }
+
+        // LocalSet / LocalTee: flush, update local version, and bind e-class -> local for dominator CSE!
+        let wr_idx: u32 = match op {
+            Instr.LocalSet { idx } => idx
+            Instr.LocalTee { idx } => idx
+            _ => NO_INDEX
+        }
+        if wr_idx != NO_INDEX {
+            let saved_eid = if !vstack.is_empty() { vstack[vstack.len() - 1] } else { NO_INDEX }
+            eg_flush_stack(g, mut vstack, mut out, mut improved)
+            out.push(op)
+            let u = wr_idx.to_u64()
+            if u < g.loc_ver.len() {
+                g.loc_ver[u] += 1
+                if saved_eid != NO_INDEX {
+                    let su = saved_eid.to_u64()
+                    if !g.nodes[su].is_leaf {
+                        g.nodes[su].cached_loc = wr_idx
+                        g.nodes[su].loc_ver = g.loc_ver[u]
+                    }
+                    let bu = g.nodes[su].best_node.to_u64()
+                    if !g.nodes[bu].is_leaf {
+                        g.nodes[bu].cached_loc = wr_idx
+                        g.nodes[bu].loc_ver = g.loc_ver[u]
+                    }
+                }
+            }
+            continue
+        }
+
+        // Drop of a pure e-graph value -> delete completely!
+        if op == Instr.Drop && !vstack.is_empty() {
+            let _ = pop_u32_eg(mut vstack)
+            improved = true
+            continue
+        }
+
+        // Any other op (load/store/call/float/SIMD): flush pending pure values in exact order, emit op!
+        eg_flush_stack(g, mut vstack, mut out, mut improved)
+        out.push(op)
+    }
+
+    eg_flush_stack(g, mut vstack, mut out, mut improved)
+    if improved && out.len() <= n + 4 {
+        func.code = move out
+        return true
+    }
+    false
+}
+
+pub fn pass_aegraph(mut m: Module, level: OptLevel) -> bool {
+    if level == OptLevel.O0 || level == OptLevel.O1 {
+        return false
+    }
+    let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() {
+        param_counts.push(m.func_param_count(i))
+    }
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        if aegraph_func(mut f, param_counts[idx], size_mode) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

@@ -2096,3 +2096,213 @@ test "overdrive_v6_weapons" {
     }
     assert mul_pc > if_pc
 }
+
+test "overdrive_v7_souper_aegraph_brtable_pgo" {
+    // 1. Souper KnownBits carry-chain `kb_add`: `((x & 255) + (y & 255)) <_u 512` -> provably `1`!
+    let m_kb = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 255 }
+        Instr.I32And
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 255 }
+        Instr.I32And
+        Instr.I32Add
+        Instr.I32Const { v: 512 }
+        Instr.I32LtU
+        Instr.End
+    ])
+    assert pass_souper_dataflow(mut m_kb, OptLevel.O3)
+    assert pass_vacuum_dce(mut m_kb)
+    assert m_kb.funcs[0].code.len() == 2
+    assert m_kb.funcs[0].code[0] == (Instr.I32Const { v: 1 })
+
+    // 2. Souper KnownBits: `(x | 1) == 0` -> `0`, `(load8_u) >=_s 0` -> `1`, signed->unsigned `div_s`/`rem_s`!
+    let m_kb2 = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Or
+        Instr.I32Eqz
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 127 }
+        Instr.I32And
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 15 }
+        Instr.I32And
+        Instr.I32DivS
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_souper_dataflow(mut m_kb2, OptLevel.O3)
+    let has_div_u = for op in m_kb2.funcs[0].code {
+        if op == Instr.I32DivU { break true }
+    } else { false }
+    let has_eqz = for op in m_kb2.funcs[0].code {
+        if op == Instr.I32Eqz { break true }
+    } else { false }
+    assert has_div_u
+    assert !has_eqz
+
+    // 3. Souper Dominating `BrIf` guard refinement: `if (x >=_u 16) br 0; (x & 31)` -> `x`!
+    let m_grd = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 16 }
+        Instr.I32GeU
+        Instr.BrIf { depth: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 31 }
+        Instr.I32And
+        Instr.Return
+        Instr.End
+        Instr.I32Const { v: 0 }
+        Instr.End
+    ])
+    assert pass_souper_dataflow(mut m_grd, OptLevel.Oz)
+    let has_and = for op in m_grd.funcs[0].code {
+        if op == Instr.I32And { break true }
+    } else { false }
+    assert !has_and
+
+    // 4. Souper Backward `DemandedBits`: dead `& 0xFF` before `i32.store8` & dead upper `i64.or` before `i32.wrap_i64`!
+    let m_dem = make_test_module([ValType.I32, ValType.I32, ValType.I64], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Const { v: 255 }
+        Instr.I32And
+        Instr.I32Store8 { align: 0, offset: 0 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I64Const { v: 0x1_0000_0000i64 }
+        Instr.I64Or
+        Instr.I32WrapI64
+        Instr.End
+    ])
+    assert pass_souper_dataflow(mut m_dem, OptLevel.Oz)
+    let dem_has_and_or = for op in m_dem.funcs[0].code {
+        if op == Instr.I32And || op == Instr.I64Or { break true }
+    } else { false }
+    assert !dem_has_and_or
+
+    // 5. Acyclic E-Graph (`fn_aegraph`): `(x ^ y) ^ y -> x`, distributive `(x * 3) + (x * 5) -> x * 8`,
+    //    `0 - (0 - x) -> x`, generalized rotate `((x+1)<<5) | ((x+1)>>_u 27) -> rotl(x+1, 5)`,
+    //    and dominator-scoped GVN reuse of `b + a` after `a + b; local.set 2`!
+    let m_eg = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [ValType.I32], [
+        // (x ^ y) ^ y -> x
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Xor
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Xor
+        // (x * 3) + (x * 5) -> x * 8
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 3 }
+        Instr.I32Mul
+        Instr.I32Const { v: 5 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Mul
+        Instr.I32Add
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_aegraph(mut m_eg, OptLevel.Oz)
+    let eg_xors: u32 = 0
+    let eg_muls: u32 = 0
+    for op in m_eg.funcs[0].code {
+        if op == Instr.I32Xor { eg_xors += 1 }
+        if op == Instr.I32Mul { eg_muls += 1 }
+    }
+    assert eg_xors == 0
+    assert eg_muls == 1
+
+    // Generalized rotate + dominator GVN commutative `b + a` reuse!
+    let m_eg2 = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 2 }
+        // Complex rotate on `b + a` (reuses `local.get 2` via commutative hash-consing!)
+        Instr.LocalGet { idx: 1 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Add
+        Instr.I32Const { v: 5 }
+        Instr.I32Shl
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I32Add
+        Instr.I32Const { v: 27 }
+        Instr.I32ShrU
+        Instr.I32Or
+        Instr.End
+    ])
+    assert pass_aegraph(mut m_eg2, OptLevel.O3)
+    let has_rotl = for op in m_eg2.funcs[0].code {
+        if op == Instr.I32Rotl { break true }
+    } else { false }
+    let gvn_reused = for op in m_eg2.funcs[0].code {
+        if op == (Instr.LocalGet { idx: 2 }) { break true }
+    } else { false }
+    assert has_rotl
+    assert gvn_reused
+
+    // 6. Dual-cost extraction: `(x << 2) + x` -> `x * 5` in `-Oz`, stays `(x << 2) + x` in `-O3`!
+    let m_dc_oz = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 2 }
+        Instr.I32Shl
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_aegraph(mut m_dc_oz, OptLevel.Oz)
+    let dc_oz_mul = for op in m_dc_oz.funcs[0].code {
+        if op == Instr.I32Mul { break true }
+    } else { false }
+    assert dc_oz_mul
+
+    let m_dc_o3 = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 2 }
+        Instr.I32Shl
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Add
+        Instr.End
+    ])
+    let _ = pass_aegraph(mut m_dc_o3, OptLevel.O3)
+    let dc_o3_mul = for op in m_dc_o3.funcs[0].code {
+        if op == Instr.I32Mul { break true }
+    } else { false }
+    assert !dc_o3_mul
+
+    // 7. Sparse `br_table` 1-case peeling (`-O3`) -> `i32.const 2; i32.eq; br_if 1; br 0`!
+    let m_bt = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Block { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.BrTable { table_idx: 0, default_depth: 0 }
+        Instr.End
+        Instr.I32Const { v: 10 }
+        Instr.Return
+        Instr.End
+        Instr.I32Const { v: 20 }
+        Instr.End
+    ])
+    m_bt.funcs[0].br_tables.push([0u32, 0u32, 1u32, 0u32])
+    assert pass_cfg_with_pgo(mut m_bt, OptLevel.O3, empty_pgo_profile())
+    let bt_left = for op in m_bt.funcs[0].code {
+        if op is Instr.BrTable { .. } { break true }
+    } else { false }
+    assert !bt_left
+
+    // 8. Canonical `aegraph` emission preserves `var; const; op` order even when `const` appeared earlier!
+    let m_ord = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.I32Const { v: 1 }
+        Instr.Drop
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 1 }
+        Instr.I32Add
+        Instr.End
+    ])
+    assert pass_aegraph(mut m_ord, OptLevel.O3)
+    assert m_ord.funcs[0].code[0] == (Instr.LocalGet { idx: 0 })
+    assert m_ord.funcs[0].code[1] == (Instr.I32Const { v: 1 })
+    assert m_ord.funcs[0].code[2] == Instr.I32Add
+}

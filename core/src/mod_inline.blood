@@ -744,12 +744,13 @@ priv fn inline_call_into_buf(
     }
 }
 
-pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
+pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
     if level == OptLevel.O0 || level == OptLevel.O1 {
         return false
     }
     let any_changed = false
     let num_imp = m.num_imported_funcs()
+    let has_pgo = !pgo.func_counts.is_empty()
 
     // In -O3, Round 0 runs helper-only (effective-leaves + 1-cold-call loop-free helpers) so
     // psx_read32 / psx_write32 inline into cpu_step BEFORE single-caller loop-bodies fold into outer loops!
@@ -802,7 +803,7 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
             }
         }
 
-        let large_module = n_funcs > 700
+        let large_module = n_funcs > 700 && !has_pgo
         let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
         let elig_tier: Vec<u8> = Vec.with_capacity<u8>(n_funcs)
         let any_eligible = false
@@ -838,6 +839,16 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
         for caller_di in 0..n_funcs {
             if elig_tier[caller_di] != 0 {
                 continue
+            }
+            // PGO-guided I-cache protection: skip inlining into cold 0-count callers!
+            if has_pgo {
+                let fc = match pgo_func_count(m.funcs[caller_di], pgo) {
+                    .Some(c) => c
+                    .None => 0u64
+                }
+                if fc == 0 {
+                    continue
+                }
             }
             let caller = m.funcs[caller_di]
             let caller_type_idx = caller.type_idx
@@ -1012,4 +1023,8 @@ pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
     }
 
     any_changed
+}
+
+pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {
+    pass_inlining_pgo(mut m, level, empty_pgo_profile())
 }

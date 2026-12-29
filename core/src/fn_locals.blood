@@ -2089,24 +2089,24 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
     }
 
     if np + n_slots <= 128 {
-        sort_slots_by_type_then_refs(mut order)
+        sort_slots(mut order, true)
     } else {
         // First sort by refs descending to split hot (<128) vs cold (>=128)
-        sort_slots_by_refs_desc(mut order)
+        sort_slots(mut order, false)
         let hot_cap: u64 = if np < 128 { 128 - np } else { 0 }
         let hot_n = if hot_cap < n_slots { hot_cap } else { n_slots }
         // Group hot bucket by ValType, and cold bucket by ValType!
         if hot_n > 1 {
             let hot_slice: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(hot_n)
             for s in 0..hot_n { hot_slice.push(order[s]) }
-            sort_slots_by_type_then_refs(mut hot_slice)
+            sort_slots(mut hot_slice, true)
             for s in 0..hot_n { order[s] = hot_slice[s] }
         }
         if n_slots > hot_n + 1 {
             let cold_n = n_slots - hot_n
             let cold_slice: Vec<SlotInfo> = Vec.with_capacity<SlotInfo>(cold_n)
             for s in 0..cold_n { cold_slice.push(order[hot_n + s]) }
-            sort_slots_by_type_then_refs(mut cold_slice)
+            sort_slots(mut cold_slice, true)
             for s in 0..cold_n { order[hot_n + s] = cold_slice[s] }
         }
     }
@@ -2210,21 +2210,19 @@ priv fn sort_intervals(mut arr: Vec<LocalInterval>) {
     }
 }
 
-// Sort by ValType group (minimal local-decl header) and frequency descending within each group
-// (concentrates Brotli Huffman symbol probabilities onto small indices 0..3 -> huge ~19 KB br11 win!).
-priv fn slot_less_type_refs(a: SlotInfo, b: SlotInfo) -> bool {
-    if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
-    if a.refs != b.refs { return a.refs > b.refs }
+// Sort slots by `(vt_rank asc, refs desc)` when `by_type`, or `(refs desc, vt_rank asc)` otherwise.
+priv fn slot_less(a: SlotInfo, b: SlotInfo, by_type: bool) -> bool {
+    if by_type {
+        if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
+        if a.refs != b.refs { return a.refs > b.refs }
+    } else {
+        if a.refs != b.refs { return a.refs > b.refs }
+        if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
+    }
     a.slot_id < b.slot_id
 }
 
-priv fn slot_less_refs_desc(a: SlotInfo, b: SlotInfo) -> bool {
-    if a.refs != b.refs { return a.refs > b.refs }
-    if a.vt_rank != b.vt_rank { return a.vt_rank < b.vt_rank }
-    a.slot_id < b.slot_id
-}
-
-priv fn sort_slots_by_type_then_refs(mut arr: Vec<SlotInfo>) {
+priv fn sort_slots(mut arr: Vec<SlotInfo>, by_type: bool) {
     let n = arr.len()
     if n <= 1 { return () }
     let start = n / 2
@@ -2235,8 +2233,8 @@ priv fn sort_slots_by_type_then_refs(mut arr: Vec<SlotInfo>) {
             let child = root * 2 + 1
             if child >= n { break }
             let swap_i = root
-            if slot_less_type_refs(arr[swap_i], arr[child]) { swap_i = child }
-            if child + 1 < n && slot_less_type_refs(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if slot_less(arr[swap_i], arr[child], by_type) { swap_i = child }
+            if child + 1 < n && slot_less(arr[swap_i], arr[child + 1], by_type) { swap_i = child + 1 }
             if swap_i == root { break }
             let tmp = arr[root]
             arr[root] = arr[swap_i]
@@ -2254,50 +2252,8 @@ priv fn sort_slots_by_type_then_refs(mut arr: Vec<SlotInfo>) {
             let child = root * 2 + 1
             if child >= end { break }
             let swap_i = root
-            if slot_less_type_refs(arr[swap_i], arr[child]) { swap_i = child }
-            if child + 1 < end && slot_less_type_refs(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
-            if swap_i == root { break }
-            let tmp2 = arr[root]
-            arr[root] = arr[swap_i]
-            arr[swap_i] = tmp2
-            root = swap_i
-        }
-        end -= 1
-    }
-}
-
-priv fn sort_slots_by_refs_desc(mut arr: Vec<SlotInfo>) {
-    let n = arr.len()
-    if n <= 1 { return () }
-    let start = n / 2
-    while start > 0 {
-        start -= 1
-        let root = start
-        loop {
-            let child = root * 2 + 1
-            if child >= n { break }
-            let swap_i = root
-            if slot_less_refs_desc(arr[swap_i], arr[child]) { swap_i = child }
-            if child + 1 < n && slot_less_refs_desc(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
-            if swap_i == root { break }
-            let tmp = arr[root]
-            arr[root] = arr[swap_i]
-            arr[swap_i] = tmp
-            root = swap_i
-        }
-    }
-    let end = n - 1
-    while end > 0 {
-        let tmp = arr[end]
-        arr[end] = arr[0]
-        arr[0] = tmp
-        let root: u64 = 0
-        loop {
-            let child = root * 2 + 1
-            if child >= end { break }
-            let swap_i = root
-            if slot_less_refs_desc(arr[swap_i], arr[child]) { swap_i = child }
-            if child + 1 < end && slot_less_refs_desc(arr[swap_i], arr[child + 1]) { swap_i = child + 1 }
+            if slot_less(arr[swap_i], arr[child], by_type) { swap_i = child }
+            if child + 1 < end && slot_less(arr[swap_i], arr[child + 1], by_type) { swap_i = child + 1 }
             if swap_i == root { break }
             let tmp2 = arr[root]
             arr[root] = arr[swap_i]

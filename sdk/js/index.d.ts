@@ -32,6 +32,17 @@ export interface OptimizeOptions {
    * and eliminates trap-only branches. Disabled (`false`) by default.
    */
   trapsNeverHappen?: boolean;
+  /**
+   * Emit a zero-import Auto-PGO instrumented `.wasm` binary (`--pgo-instrument`, flag `0x1000`)
+   * preserving original function indices `0..N-1` 1:1 and exporting `__bwo_pgo_ptr()` / `__bwo_pgo_len()`.
+   */
+  pgoInstrument?: boolean;
+  /**
+   * Binary `.bwo-pgo` runtime profile collected from a `--pgo-instrument` run (`--pgo-use`).
+   * Guides BOLT `HFSort+` layout, Hot/Warm/Cold splitting, PGO inlining, Top-K `call_indirect`
+   * promotion, and mispredict-guided `CMOVConversion`.
+   */
+  pgoProfile?: Uint8Array | ArrayBuffer | ArrayBufferView;
 }
 
 export interface TopLevelOptimizeOptions extends OptimizeOptions {
@@ -203,10 +214,19 @@ export function inspectWasm(
   options?: InspectOptions
 ): Promise<InspectResult>;
 
+/**
+ * Extract the collected zero-import Auto-PGO `.bwo-pgo` profile buffer from an executed
+ * WebAssembly instance instrumented with `{ pgoInstrument: true }`.
+ */
+export function readPgoProfile(
+  instanceOrExports: WebAssembly.Instance | WebAssembly.Exports
+): Uint8Array;
+
 declare const _default: {
   createOptimizer: typeof createOptimizer;
   optimizeWasm: typeof optimizeWasm;
   inspectWasm: typeof inspectWasm;
+  readPgoProfile: typeof readPgoProfile;
   BloodyWasmOptimizer: typeof BloodyWasmOptimizer;
   BloodyWasmOptimizerError: typeof BloodyWasmOptimizerError;
   OPTIMIZATION_LEVELS: typeof OPTIMIZATION_LEVELS;

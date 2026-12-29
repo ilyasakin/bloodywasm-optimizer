@@ -1,0 +1,398 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Superweapon V7-4: Zero-Import Auto-PGO (Codec + Instrumenter + BOLT PGO Stack)
+// Owned by @passes-module. Pure Blood, Zero Unsafe, Zero Host Imports, 100% Deterministic.
+//
+// Collision-Free Architecture:
+//   - During training, ALL function entry counters (`mut i64` globals) and table-0
+//     `call_indirect` top-2 trackers (`mut i32` globals) live strictly in private Wasm
+//     globals — ZERO linear-memory writes and ZERO `memory.grow` during execution!
+//     This guarantees 100% compatibility with every guest allocator (`blood_alloc`,
+//     `dlmalloc`, Rust/C/Zig bump/slab allocators) AND 4-op fast-path entry overhead.
+//   - ONLY when the host calls `__bwo_pgo_ptr()` after training does it lazily grow
+//     linear memory once at the tail past the live heap and serialize `"BPGO"` v1.
+//
+// Binary Format ("BPGO" v1, little-endian):
+//   Header (16 bytes): magic="BPGO" (0x4F475042), version=1, num_funcs, num_icp
+//   Func Counts (num_funcs * 8 bytes): u64 LE call count per original defined func di
+//   ICP Records (num_icp * 32 bytes):
+//     func_idx (orig di), site_ord, top1_slot, top1_hits, top2_slot, top2_hits, total_hits, 0
+// ============================================================================
+
+const PGO_MAGIC: u32 = 0x4F47_5042
+const PGO_VERSION: u32 = 1
+const PGO_MAX_ICP_SITES: u64 = 64
+
+@derive(Copy, Eq)
+pub struct PgoIcpSite {
+    func_idx: u32
+    site_ord: u32
+    top1_slot: u32
+    top1_hits: u64
+    top2_slot: u32
+    top2_hits: u64
+    total_hits: u64
+}
+
+pub struct PgoProfile {
+    func_counts: Vec<u64>
+    icp_sites: Vec<PgoIcpSite>
+    branch_counts: Vec<u64>
+}
+
+pub fn empty_pgo_profile() -> PgoProfile {
+    PgoProfile {
+        func_counts: []
+        icp_sites: []
+        branch_counts: []
+    }
+}
+
+pub fn pgo_is_empty(pgo: PgoProfile) -> bool {
+    pgo.func_counts.is_empty() && pgo.icp_sites.is_empty() && pgo.branch_counts.is_empty()
+}
+
+pub fn pgo_func_count(f: FuncBody, pgo: PgoProfile) -> Option<u64> {
+    if pgo.func_counts.is_empty() || f.pgo_id == NO_INDEX {
+        return .None
+    }
+    let idx = f.pgo_id.to_u64()
+    if idx < pgo.func_counts.len() {
+        .Some(pgo.func_counts[idx])
+    } else {
+        .None
+    }
+}
+
+priv fn pgo_read_u32_le(bytes: Vec<u8>, off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn pgo_read_u64_le(bytes: Vec<u8>, off: u64) -> u64 {
+    let lo = pgo_read_u32_le(bytes, off).to_u64()
+    let hi = pgo_read_u32_le(bytes, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+pub fn decode_pgo_profile(bytes: Vec<u8>) -> PgoProfile {
+    if bytes.len() < 16 {
+        return empty_pgo_profile()
+    }
+    if pgo_read_u32_le(bytes, 0) != PGO_MAGIC || pgo_read_u32_le(bytes, 4) != PGO_VERSION {
+        return empty_pgo_profile()
+    }
+    let n_funcs = pgo_read_u32_le(bytes, 8).to_u64()
+    let n_icp = pgo_read_u32_le(bytes, 12).to_u64()
+    if n_funcs > 2_000_000 || n_icp > 16_384 {
+        return empty_pgo_profile()
+    }
+    let need = 16u64 + n_funcs * 8u64 + n_icp * 32u64
+    if bytes.len() < need {
+        return empty_pgo_profile()
+    }
+
+    let func_counts: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    for i in 0..n_funcs {
+        func_counts.push(pgo_read_u64_le(bytes, 16u64 + i * 8u64))
+    }
+
+    let icp_sites: Vec<PgoIcpSite> = []
+    let icp_base = 16u64 + n_funcs * 8u64
+    for i in 0..n_icp {
+        let off = icp_base + i * 32u64
+        let total_hits = pgo_read_u32_le(bytes, off + 24).to_u64()
+        if total_hits > 0 {
+            icp_sites.push(PgoIcpSite {
+                func_idx: pgo_read_u32_le(bytes, off)
+                site_ord: pgo_read_u32_le(bytes, off + 4)
+                top1_slot: pgo_read_u32_le(bytes, off + 8)
+                top1_hits: pgo_read_u32_le(bytes, off + 12).to_u64()
+                top2_slot: pgo_read_u32_le(bytes, off + 16)
+                top2_hits: pgo_read_u32_le(bytes, off + 20).to_u64()
+                total_hits
+            })
+        }
+    }
+
+    PgoProfile {
+        func_counts: move func_counts
+        icp_sites: move icp_sites
+        branch_counts: []
+    }
+}
+
+priv fn has_export_name(m: Module, name: str) -> bool {
+    for i in 0..m.exports.len() {
+        if m.exports[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_mem0_memory64(m: Module) -> bool {
+    for i in 0..m.imports.len() {
+        if m.imports[i].desc is ImportDesc.Memory { limits } {
+            return limits.memory64
+        }
+    }
+    if !m.memories.is_empty() {
+        return m.memories[0].memory64
+    }
+    false
+}
+
+priv fn push_pgo_global(mut m: Module, val_type: ValType, init_op: Instr) {
+    m.globals.push(GlobalDef { val_type, mutable: true, init: [init_op, Instr.End] })
+}
+
+priv fn push_pgo_func(mut m: Module, type_idx: u32, move locals: Vec<ValType>, move code: Vec<Instr>) -> u32 {
+    let fidx = m.num_imported_funcs() + m.funcs.len().to_u32()
+    m.funcs.push(FuncBody {
+        type_idx
+        locals: move locals
+        code: move code
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    })
+    fidx
+}
+
+priv fn push_icp_slot_update(mut code: Vec<Instr>, g_slot: u32, g_hits: u32, is_top1: bool) {
+    code.push(Instr.GlobalGet { idx: g_hits })
+    code.push(Instr.LocalTee { idx: 1 })
+    code.push(Instr.I32Eqz)
+    code.push(Instr.If { bt: BlockType.Empty })
+    code.push(Instr.LocalGet { idx: 0 })
+    code.push(Instr.GlobalSet { idx: g_slot })
+    code.push(Instr.I32Const { v: 1 })
+    code.push(Instr.GlobalSet { idx: g_hits })
+    code.push(Instr.Else)
+    code.push(Instr.GlobalGet { idx: g_slot })
+    code.push(Instr.LocalGet { idx: 0 })
+    code.push(Instr.I32Eq)
+    code.push(Instr.If { bt: BlockType.Empty })
+    code.push(Instr.LocalGet { idx: 1 })
+    code.push(Instr.I32Const { v: 1 })
+    code.push(Instr.I32Add)
+    code.push(Instr.GlobalSet { idx: g_hits })
+    if is_top1 {
+        code.push(Instr.Else)
+    } else {
+        code.push(Instr.End)
+        code.push(Instr.End)
+    }
+}
+
+priv fn build_pgo_icp_site_code(gb: u32) -> Vec<Instr> {
+    // params: 0=slot; local: 1=hits; globals: gb+0=s1, gb+1=h1, gb+2=s2, gb+3=h2, gb+4=tot
+    let code: Vec<Instr> = Vec.with_capacity<Instr>(40)
+    push_icp_slot_update(mut code, gb, gb + 1, true)
+    push_icp_slot_update(mut code, gb + 2, gb + 3, false)
+    code.push(Instr.End)
+    code.push(Instr.End)
+    code.push(Instr.GlobalGet { idx: gb + 4 })
+    code.push(Instr.I32Const { v: 1 })
+    code.push(Instr.I32Add)
+    code.push(Instr.GlobalSet { idx: gb + 4 })
+    code.push(Instr.LocalGet { idx: 0 })
+    code.push(Instr.End)
+    code
+}
+
+priv fn push_i32_store_const(mut code: Vec<Instr>, off: u32, val: i32) {
+    code.push(Instr.LocalGet { idx: 0 })
+    code.push(Instr.I32Const { v: val })
+    code.push(Instr.I32Store { align: 2, offset: off })
+}
+
+priv fn push_i32_store_global(mut code: Vec<Instr>, off: u32, gidx: u32) {
+    code.push(Instr.LocalGet { idx: 0 })
+    code.push(Instr.GlobalGet { idx: gidx })
+    code.push(Instr.I32Store { align: 2, offset: off })
+}
+
+pub fn pass_pgo_instrument(mut m: Module) -> bool {
+    if is_mem0_memory64(m) {
+        return false
+    }
+    if has_export_name(m, "__bwo_pgo_ptr") || has_export_name(m, "__bwo_pgo_len") {
+        return false
+    }
+
+    let n_def = m.funcs.len()
+    let num_imp = m.num_imported_funcs()
+    let num_imp_g = m.num_imported_globals()
+
+    // Discover up to PGO_MAX_ICP_SITES table-0 call_indirect sites across original defined funcs
+    let icp_sites: Vec<(u32, u32)> = []
+    for di in 0..n_def {
+        let code = m.funcs[di].code
+        let sord: u32 = 0
+        for pc in 0..code.len() {
+            if icp_sites.len() >= PGO_MAX_ICP_SITES { break }
+            if code[pc] is Instr.CallIndirect { table_idx, .. } {
+                if table_idx == 0 {
+                    icp_sites.push((di.to_u32(), sord))
+                    sord += 1
+                }
+            }
+        }
+        if icp_sites.len() >= PGO_MAX_ICP_SITES { break }
+    }
+    let n_icp = icp_sites.len()
+
+    let buf_len = 16u64 + n_def * 8u64 + n_icp * 32u64
+    if buf_len > 16_777_216u64 {
+        return false
+    }
+    let pages = ((buf_len + 65535u64) / 65536u64).to_u32()
+
+    // Ensure linear memory 0 exists with max-page headroom for end-of-training serialization
+    if m.num_imported_memories() == 0 {
+        if m.memories.is_empty() {
+            m.memories.push(Limits { min: 1, max: .None })
+        } else if m.memories[0].max is .Some(mx) {
+            let bumped = if mx + pages > MAX_SPEC_PAGES { MAX_SPEC_PAGES } else { mx + pages }
+            m.memories[0].max = .Some(bumped)
+        }
+    }
+    if !has_export_name(m, "memory") {
+        m.exports.push(ExportEntry { name: "memory", kind: ExportKind.Memory, index: 0 })
+    }
+
+    // Allocate private mutable globals: $base (-1), n_def x i64 func counters, n_icp*5 x i32 ICP counters
+    let base_gidx = num_imp_g + m.globals.len().to_u32()
+    push_pgo_global(mut m, ValType.I32, Instr.I32Const { v: -1 })
+    let fc_gbase = num_imp_g + m.globals.len().to_u32()
+    for _ in 0..n_def { push_pgo_global(mut m, ValType.I64, Instr.I64Const { v: 0 }) }
+    let icp_gbase = num_imp_g + m.globals.len().to_u32()
+    for _ in 0..(n_icp * 5) { push_pgo_global(mut m, ValType.I32, Instr.I32Const { v: 0 }) }
+
+    // Append helper functions AFTER 0..n_def-1 so every original index stays 1:1!
+    let icp_fbase = num_imp + m.funcs.len().to_u32()
+    if n_icp > 0 {
+        let t_i32_to_i32 = find_or_add_func_type(mut m, [ValType.I32], [ValType.I32])
+        for k in 0..n_icp {
+            let gb = icp_gbase + (k * 5).to_u32()
+            let _ = push_pgo_func(mut m, t_i32_to_i32, [ValType.I32], build_pgo_icp_site_code(gb))
+        }
+    }
+
+    // Exported __bwo_pgo_ptr() -> i32: lazily grows memory 0 ONCE past live heap and flushes BPGO!
+    let t_ret_i32 = find_or_add_func_type(mut m, [], [ValType.I32])
+    let ptr_code: Vec<Instr> = [
+        Instr.GlobalGet { idx: base_gidx },
+        Instr.LocalTee { idx: 0 },
+        Instr.I32Const { v: -1 },
+        Instr.I32Eq,
+        Instr.If { bt: BlockType.Empty },
+            Instr.I32Const { v: pages.to_i32() },
+            Instr.MemoryGrow { mem_idx: 0 },
+            Instr.LocalTee { idx: 1 },
+            Instr.I32Const { v: 0 },
+            Instr.I32LtS,
+            Instr.If { bt: BlockType.Empty },
+                Instr.I32Const { v: -2 },
+                Instr.GlobalSet { idx: base_gidx },
+                Instr.I32Const { v: 0 },
+                Instr.Return,
+            Instr.End,
+            Instr.LocalGet { idx: 1 },
+            Instr.I32Const { v: 16 },
+            Instr.I32Shl,
+            Instr.LocalTee { idx: 0 },
+            Instr.GlobalSet { idx: base_gidx },
+        Instr.End,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: -2 },
+        Instr.I32Eq,
+        Instr.If { bt: BlockType.Empty },
+            Instr.I32Const { v: 0 },
+            Instr.Return,
+        Instr.End
+    ]
+    push_i32_store_const(mut ptr_code, 0, PGO_MAGIC.to_i32())
+    push_i32_store_const(mut ptr_code, 4, PGO_VERSION.to_i32())
+    push_i32_store_const(mut ptr_code, 8, n_def.to_u32().to_i32())
+    push_i32_store_const(mut ptr_code, 12, n_icp.to_u32().to_i32())
+    for di in 0..n_def {
+        ptr_code.push(Instr.LocalGet { idx: 0 })
+        ptr_code.push(Instr.GlobalGet { idx: fc_gbase + di.to_u32() })
+        ptr_code.push(Instr.I64Store { align: 3, offset: (16u64 + di * 8u64).to_u32() })
+    }
+    let icp_base_off = 16u64 + n_def * 8u64
+    for k in 0..n_icp {
+        let off = (icp_base_off + k * 32u64).to_u32()
+        let gb = icp_gbase + (k * 5).to_u32()
+        push_i32_store_const(mut ptr_code, off, icp_sites[k].0.to_i32())
+        push_i32_store_const(mut ptr_code, off + 4, icp_sites[k].1.to_i32())
+        for j in 0..5u32 {
+            push_i32_store_global(mut ptr_code, off + 8 + j * 4, gb + j)
+        }
+        push_i32_store_const(mut ptr_code, off + 28, 0)
+    }
+    ptr_code.push(Instr.LocalGet { idx: 0 })
+    ptr_code.push(Instr.End)
+
+    let ptr_fidx = push_pgo_func(mut m, t_ret_i32, [ValType.I32, ValType.I32], move ptr_code)
+    m.exports.push(ExportEntry { name: "__bwo_pgo_ptr", kind: ExportKind.Func, index: ptr_fidx })
+
+    // Exported __bwo_pgo_len() -> i32
+    let len_fidx = push_pgo_func(mut m, t_ret_i32, [], [Instr.I32Const { v: buf_len.to_i32() }, Instr.End])
+    m.exports.push(ExportEntry { name: "__bwo_pgo_len", kind: ExportKind.Func, index: len_fidx })
+
+    // Instrument original defined functions 0..n_def-1 (zero extra locals, zero memory ops!)
+    let icp_cursor: u64 = 0
+    for di in 0..n_def {
+        let old_code = m.funcs[di].code
+        let clen = old_code.len()
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + 8)
+        let fcg = fc_gbase + di.to_u32()
+        new_code.push(Instr.GlobalGet { idx: fcg })
+        new_code.push(Instr.I64Const { v: 1 })
+        new_code.push(Instr.I64Add)
+        new_code.push(Instr.GlobalSet { idx: fcg })
+
+        for pc in 0..clen {
+            let op = old_code[pc]
+            if icp_cursor < n_icp {
+                if op is Instr.CallIndirect { table_idx, .. } {
+                    if table_idx == 0 {
+                        new_code.push(Instr.Call { func_idx: icp_fbase + icp_cursor.to_u32() })
+                        icp_cursor += 1
+                    }
+                }
+            }
+            new_code.push(op)
+        }
+        m.funcs[di].code = move new_code
+    }
+
+    true
+}
+
+pub fn pass_devirt_with_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
+    pass_devirt_rodata_ipsccp_pgo(mut m, level, pgo)
+}
+
+pub fn pass_hot_cold_with_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
+    pass_hot_cold_split_pgo(mut m, level, pgo)
+}
+
+pub fn pass_inlining_with_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
+    pass_inlining_pgo(mut m, level, pgo)
+}
+
+pub fn pass_wire_cluster_with_pgo(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> bool {
+    if !pgo.func_counts.is_empty() && (opts.level == OptLevel.O2 || opts.level == OptLevel.O3) && !opts.optimize_for_wire {
+        return run_hfsort_c3_layout_pgo(mut m, pgo)
+    }
+    pass_wire_cluster(mut m, opts)
+}

@@ -445,7 +445,6 @@ priv fn module_needs_data_count(m: Module) -> bool {
 priv fn emit_section(
     mut out: Vec<u8>,
     sec_id: u8,
-    sec_name: str,
     count: u32,
     sec_buf: Vec<u8>,
     mut stats: Vec<SectionStat>,
@@ -455,7 +454,7 @@ priv fn emit_section(
     out.push(sec_id)
     write_u32_leb(mut out, payload_len)
     append_bytes(mut out, sec_buf)
-    stats.push(SectionStat { id: sec_id, name: sec_name.clone(), bytes: total, count })
+    stats.push(SectionStat { id: sec_id, name: section_id_name(sec_id), bytes: total, count })
 }
 
 priv fn emit_custom_sections_after(
@@ -471,7 +470,9 @@ priv fn emit_custom_sections_after(
             sec_buf.clear()
             write_str(mut sec_buf, cs.name)
             append_bytes(mut sec_buf, cs.data)
-            emit_section(mut out, 0, "custom:${cs.name}", 1, sec_buf, mut stats)
+            emit_section(mut out, 0, 1, sec_buf, mut stats)
+            let last = stats.len() - 1
+            stats[last].name = "custom:${cs.name}"
         }
     }
 }
@@ -505,7 +506,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
                 sec_buf.push(val_type_byte(ft.results[j]))
             }
         }
-        emit_section(mut out, 1, "type", m.types.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 1, m.types.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 1, mut sec_buf, mut stats)
 
@@ -538,7 +539,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
                 }
             }
         }
-        emit_section(mut out, 2, "import", m.imports.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 2, m.imports.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 2, mut sec_buf, mut stats)
 
@@ -549,7 +550,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
         for i in 0..m.funcs.len() {
             write_u32_leb(mut sec_buf, m.funcs[i].type_idx)
         }
-        emit_section(mut out, 3, "function", m.funcs.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 3, m.funcs.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 3, mut sec_buf, mut stats)
 
@@ -562,7 +563,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             sec_buf.push(val_type_byte(tt.elem_type))
             write_limits(mut sec_buf, tt.limits)
         }
-        emit_section(mut out, 4, "table", m.tables.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 4, m.tables.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 4, mut sec_buf, mut stats)
 
@@ -573,7 +574,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
         for i in 0..m.memories.len() {
             write_limits(mut sec_buf, m.memories[i])
         }
-        emit_section(mut out, 5, "memory", m.memories.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 5, m.memories.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 5, mut sec_buf, mut stats)
 
@@ -587,7 +588,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             sec_buf.push(if g.mutable { 0x01 } else { 0x00 })
             write_const_expr(mut sec_buf, g.init)
         }
-        emit_section(mut out, 6, "global", m.globals.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 6, m.globals.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 6, mut sec_buf, mut stats)
 
@@ -607,7 +608,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             sec_buf.push(kb)
             write_u32_leb(mut sec_buf, e.index)
         }
-        emit_section(mut out, 7, "export", m.exports.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 7, m.exports.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 7, mut sec_buf, mut stats)
 
@@ -615,7 +616,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
     if m.start is .Some(s) {
         sec_buf.clear()
         write_u32_leb(mut sec_buf, s)
-        emit_section(mut out, 8, "start", 1, sec_buf, mut stats)
+        emit_section(mut out, 8, 1, sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 8, mut sec_buf, mut stats)
 
@@ -662,7 +663,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
                 }
             }
         }
-        emit_section(mut out, 9, "element", m.elems.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 9, m.elems.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 9, mut sec_buf, mut stats)
 
@@ -670,7 +671,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
     if module_needs_data_count(m) {
         sec_buf.clear()
         write_u32_leb(mut sec_buf, m.data.len().to_u32())
-        emit_section(mut out, 12, "datacount", 1, sec_buf, mut stats)
+        emit_section(mut out, 12, 1, sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 12, mut sec_buf, mut stats)
 
@@ -710,7 +711,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             write_u32_leb(mut sec_buf, body_buf.len().to_u32())
             append_bytes(mut sec_buf, body_buf)
         }
-        emit_section(mut out, 10, "code", m.funcs.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 10, m.funcs.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 10, mut sec_buf, mut stats)
 
@@ -733,7 +734,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             write_u32_leb(mut sec_buf, d.bytes.len().to_u32())
             append_bytes(mut sec_buf, d.bytes)
         }
-        emit_section(mut out, 11, "data", m.data.len().to_u32(), sec_buf, mut stats)
+        emit_section(mut out, 11, m.data.len().to_u32(), sec_buf, mut stats)
     }
     emit_custom_sections_after(mut out, m, 11, mut sec_buf, mut stats)
 

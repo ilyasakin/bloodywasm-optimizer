@@ -49,9 +49,193 @@ priv struct OutlineGroup {
     occ_indices: Vec<u32>
 }
 
-// Simulate exact typed stack transition for one straight-line outlineable instruction.
-// Returns `false` if the op is not outlineable (control flow, LocalSet/Tee, SIMD, unknown)
-// or if the simulated type stack underflows / mismatches.
+priv fn outline_vt_from_code(c: u32) -> ValType {
+    match c {
+        0 => ValType.I32
+        1 => ValType.I64
+        2 => ValType.F32
+        _ => ValType.F64
+    }
+}
+
+// Compact lookup-table signature for straight-line ops (0 = non-simple):
+//   0x10 | (in<<2) | out = 1-to-1, 0x20 | (in<<2) | out = 2-to-1, 0x30 | val = store.
+priv fn outline_simple_sig(op: Instr) -> u32 {
+    match op {
+        // Loads
+        Instr.I32Load { .. } => 0x10
+        Instr.I32Load8S { .. } => 0x10
+        Instr.I32Load8U { .. } => 0x10
+        Instr.I32Load16S { .. } => 0x10
+        Instr.I32Load16U { .. } => 0x10
+        Instr.I64Load { .. } => 0x11
+        Instr.I64Load8S { .. } => 0x11
+        Instr.I64Load8U { .. } => 0x11
+        Instr.I64Load16S { .. } => 0x11
+        Instr.I64Load16U { .. } => 0x11
+        Instr.I64Load32S { .. } => 0x11
+        Instr.I64Load32U { .. } => 0x11
+        Instr.F32Load { .. } => 0x12
+        Instr.F64Load { .. } => 0x13
+        // Stores
+        Instr.I32Store { .. } => 0x30
+        Instr.I32Store8 { .. } => 0x30
+        Instr.I32Store16 { .. } => 0x30
+        Instr.I64Store { .. } => 0x31
+        Instr.I64Store8 { .. } => 0x31
+        Instr.I64Store16 { .. } => 0x31
+        Instr.I64Store32 { .. } => 0x31
+        Instr.F32Store { .. } => 0x32
+        Instr.F64Store { .. } => 0x33
+        // Unary i32 -> i32
+        Instr.I32Eqz => 0x10
+        Instr.I32Clz => 0x10
+        Instr.I32Ctz => 0x10
+        Instr.I32Popcnt => 0x10
+        Instr.I32Extend8S => 0x10
+        Instr.I32Extend16S => 0x10
+        // Unary i64 -> i32 / i64
+        Instr.I64Eqz => 0x14
+        Instr.I32WrapI64 => 0x14
+        Instr.I64Clz => 0x15
+        Instr.I64Ctz => 0x15
+        Instr.I64Popcnt => 0x15
+        Instr.I64Extend8S => 0x15
+        Instr.I64Extend16S => 0x15
+        Instr.I64Extend32S => 0x15
+        // Binary i32 -> i32
+        Instr.I32Eq => 0x20
+        Instr.I32Ne => 0x20
+        Instr.I32LtS => 0x20
+        Instr.I32LtU => 0x20
+        Instr.I32GtS => 0x20
+        Instr.I32GtU => 0x20
+        Instr.I32LeS => 0x20
+        Instr.I32LeU => 0x20
+        Instr.I32GeS => 0x20
+        Instr.I32GeU => 0x20
+        Instr.I32Add => 0x20
+        Instr.I32Sub => 0x20
+        Instr.I32Mul => 0x20
+        Instr.I32DivS => 0x20
+        Instr.I32DivU => 0x20
+        Instr.I32RemS => 0x20
+        Instr.I32RemU => 0x20
+        Instr.I32And => 0x20
+        Instr.I32Or => 0x20
+        Instr.I32Xor => 0x20
+        Instr.I32Shl => 0x20
+        Instr.I32ShrS => 0x20
+        Instr.I32ShrU => 0x20
+        Instr.I32Rotl => 0x20
+        Instr.I32Rotr => 0x20
+        // Binary i64 -> i32
+        Instr.I64Eq => 0x24
+        Instr.I64Ne => 0x24
+        Instr.I64LtS => 0x24
+        Instr.I64LtU => 0x24
+        Instr.I64GtS => 0x24
+        Instr.I64GtU => 0x24
+        Instr.I64LeS => 0x24
+        Instr.I64LeU => 0x24
+        Instr.I64GeS => 0x24
+        Instr.I64GeU => 0x24
+        // Binary i64 -> i64
+        Instr.I64Add => 0x25
+        Instr.I64Sub => 0x25
+        Instr.I64Mul => 0x25
+        Instr.I64DivS => 0x25
+        Instr.I64DivU => 0x25
+        Instr.I64RemS => 0x25
+        Instr.I64RemU => 0x25
+        Instr.I64And => 0x25
+        Instr.I64Or => 0x25
+        Instr.I64Xor => 0x25
+        Instr.I64Shl => 0x25
+        Instr.I64ShrS => 0x25
+        Instr.I64ShrU => 0x25
+        Instr.I64Rotl => 0x25
+        Instr.I64Rotr => 0x25
+        // Float comparisons
+        Instr.F32Eq => 0x28
+        Instr.F32Ne => 0x28
+        Instr.F32Lt => 0x28
+        Instr.F32Gt => 0x28
+        Instr.F32Le => 0x28
+        Instr.F32Ge => 0x28
+        Instr.F64Eq => 0x2C
+        Instr.F64Ne => 0x2C
+        Instr.F64Lt => 0x2C
+        Instr.F64Gt => 0x2C
+        Instr.F64Le => 0x2C
+        Instr.F64Ge => 0x2C
+        // Unary/Binary f32
+        Instr.F32Abs => 0x1A
+        Instr.F32Neg => 0x1A
+        Instr.F32Ceil => 0x1A
+        Instr.F32Floor => 0x1A
+        Instr.F32Trunc => 0x1A
+        Instr.F32Nearest => 0x1A
+        Instr.F32Sqrt => 0x1A
+        Instr.F32Add => 0x2A
+        Instr.F32Sub => 0x2A
+        Instr.F32Mul => 0x2A
+        Instr.F32Div => 0x2A
+        Instr.F32Min => 0x2A
+        Instr.F32Max => 0x2A
+        Instr.F32Copysign => 0x2A
+        // Unary/Binary f64
+        Instr.F64Abs => 0x1F
+        Instr.F64Neg => 0x1F
+        Instr.F64Ceil => 0x1F
+        Instr.F64Floor => 0x1F
+        Instr.F64Trunc => 0x1F
+        Instr.F64Nearest => 0x1F
+        Instr.F64Sqrt => 0x1F
+        Instr.F64Add => 0x2F
+        Instr.F64Sub => 0x2F
+        Instr.F64Mul => 0x2F
+        Instr.F64Div => 0x2F
+        Instr.F64Min => 0x2F
+        Instr.F64Max => 0x2F
+        Instr.F64Copysign => 0x2F
+        // Conversions
+        Instr.I32TruncF32S => 0x18
+        Instr.I32TruncF32U => 0x18
+        Instr.I32TruncSatF32S => 0x18
+        Instr.I32TruncSatF32U => 0x18
+        Instr.I32ReinterpretF32 => 0x18
+        Instr.I32TruncF64S => 0x1C
+        Instr.I32TruncF64U => 0x1C
+        Instr.I32TruncSatF64S => 0x1C
+        Instr.I32TruncSatF64U => 0x1C
+        Instr.I64ExtendI32S => 0x11
+        Instr.I64ExtendI32U => 0x11
+        Instr.I64TruncF32S => 0x19
+        Instr.I64TruncF32U => 0x19
+        Instr.I64TruncSatF32S => 0x19
+        Instr.I64TruncSatF32U => 0x19
+        Instr.I64TruncF64S => 0x1D
+        Instr.I64TruncF64U => 0x1D
+        Instr.I64TruncSatF64S => 0x1D
+        Instr.I64TruncSatF64U => 0x1D
+        Instr.I64ReinterpretF64 => 0x1D
+        Instr.F32ConvertI32S => 0x12
+        Instr.F32ConvertI32U => 0x12
+        Instr.F32ReinterpretI32 => 0x12
+        Instr.F32ConvertI64S => 0x16
+        Instr.F32ConvertI64U => 0x16
+        Instr.F32DemoteF64 => 0x1E
+        Instr.F64ConvertI32S => 0x13
+        Instr.F64ConvertI32U => 0x13
+        Instr.F64ConvertI64S => 0x17
+        Instr.F64ConvertI64U => 0x17
+        Instr.F64ReinterpretI64 => 0x17
+        Instr.F64PromoteF32 => 0x1B
+        _ => 0
+    }
+}
+
 priv fn outline_step_types(
     op: Instr,
     m: Module,
@@ -60,12 +244,38 @@ priv fn outline_step_types(
     mut lmap_orig: Vec<u32>,
     mut lmap_vt: Vec<ValType>,
 ) -> bool {
+    let sig = outline_simple_sig(op)
+    if sig != 0 {
+        let kind = sig >> 4
+        if kind == 1 {
+            if stk.is_empty() { return false }
+            let t = stk.pop() catch { NotFound {} => ValType.I32 }
+            if t != outline_vt_from_code((sig >> 2) & 3) { return false }
+            stk.push(outline_vt_from_code(sig & 3))
+            return true
+        }
+        if kind == 2 {
+            if stk.len() < 2 { return false }
+            let t2 = stk.pop() catch { NotFound {} => ValType.I32 }
+            let t1 = stk.pop() catch { NotFound {} => ValType.I32 }
+            let inv = outline_vt_from_code((sig >> 2) & 3)
+            if t1 != inv || t2 != inv { return false }
+            stk.push(outline_vt_from_code(sig & 3))
+            return true
+        }
+        // kind == 3: store (addr: i32, val)
+        if stk.len() < 2 { return false }
+        let v = stk.pop() catch { NotFound {} => ValType.I32 }
+        let addr = stk.pop() catch { NotFound {} => ValType.I32 }
+        return addr == ValType.I32 && v == outline_vt_from_code(sig & 3)
+    }
+
     match op {
-        Instr.Nop => return true
+        Instr.Nop => true
         Instr.Drop => {
             if stk.is_empty() { return false }
             let _ = stk.pop() catch { NotFound {} => ValType.I32 }
-            return true
+            true
         }
         Instr.Select => {
             if stk.len() < 3 { return false }
@@ -74,7 +284,7 @@ priv fn outline_step_types(
             let v1 = stk.pop() catch { NotFound {} => ValType.I32 }
             if c != ValType.I32 || v1 != v2 { return false }
             stk.push(v1)
-            return true
+            true
         }
         Instr.LocalGet { idx } => {
             if m.local_type(func_di, idx) is .Some(vt) {
@@ -91,14 +301,11 @@ priv fn outline_step_types(
                 stk.push(vt)
                 return true
             }
-            return false
+            false
         }
         Instr.GlobalGet { idx } => {
-            if m.global_type(idx) is .Some(gt) {
-                stk.push(gt.val_type)
-                return true
-            }
-            return false
+            if m.global_type(idx) is .Some(gt) { stk.push(gt.val_type); return true }
+            false
         }
         Instr.GlobalSet { idx } => {
             if stk.is_empty() { return false }
@@ -106,43 +313,31 @@ priv fn outline_step_types(
                 let top = stk.pop() catch { NotFound {} => ValType.I32 }
                 return top == gt.val_type
             }
-            return false
+            false
         }
-        Instr.I32Const { .. } => { stk.push(ValType.I32); return true }
-        Instr.I64Const { .. } => { stk.push(ValType.I64); return true }
-        Instr.F32Const { .. } => { stk.push(ValType.F32); return true }
-        Instr.F64Const { .. } => { stk.push(ValType.F64); return true }
-        Instr.RefNull { rt } => { stk.push(rt); return true }
+        Instr.I32Const { .. } => { stk.push(ValType.I32); true }
+        Instr.I64Const { .. } => { stk.push(ValType.I64); true }
+        Instr.F32Const { .. } => { stk.push(ValType.F32); true }
+        Instr.F64Const { .. } => { stk.push(ValType.F64); true }
+        Instr.RefNull { rt } => { stk.push(rt); true }
         Instr.RefIsNull => {
             if stk.is_empty() { return false }
             let top = stk.pop() catch { NotFound {} => ValType.I32 }
             if top != ValType.FuncRef && top != ValType.ExternRef { return false }
             stk.push(ValType.I32)
-            return true
+            true
         }
-        Instr.RefFunc { .. } => { stk.push(ValType.FuncRef); return true }
-        Instr.MemorySize { .. } => { stk.push(ValType.I32); return true }
+        Instr.RefFunc { .. } => { stk.push(ValType.FuncRef); true }
+        Instr.MemorySize { .. } => { stk.push(ValType.I32); true }
         Instr.MemoryGrow { .. } => {
             if stk.is_empty() { return false }
             let t = stk.pop() catch { NotFound {} => ValType.I32 }
             if t != ValType.I32 { return false }
             stk.push(ValType.I32)
-            return true
+            true
         }
-        Instr.MemoryCopy { .. } => {
-            if stk.len() < 3 { return false }
-            let a = stk.pop() catch { NotFound {} => ValType.I32 }
-            let b = stk.pop() catch { NotFound {} => ValType.I32 }
-            let c = stk.pop() catch { NotFound {} => ValType.I32 }
-            return a == ValType.I32 && b == ValType.I32 && c == ValType.I32
-        }
-        Instr.MemoryFill { .. } => {
-            if stk.len() < 3 { return false }
-            let a = stk.pop() catch { NotFound {} => ValType.I32 }
-            let b = stk.pop() catch { NotFound {} => ValType.I32 }
-            let c = stk.pop() catch { NotFound {} => ValType.I32 }
-            return a == ValType.I32 && b == ValType.I32 && c == ValType.I32
-        }
+        Instr.MemoryCopy { .. } => outline_pop3_i32(mut stk)
+        Instr.MemoryFill { .. } => outline_pop3_i32(mut stk)
         Instr.Call { func_idx } => {
             if m.func_type(func_idx) is .Some(ft) {
                 let np = ft.params.len()
@@ -153,206 +348,21 @@ priv fn outline_step_types(
                     let t = stk.pop() catch { NotFound {} => ValType.I32 }
                     if t != ft.params[k] { return false }
                 }
-                for r in 0..ft.results.len() {
-                    stk.push(ft.results[r])
-                }
+                for r in 0..ft.results.len() { stk.push(ft.results[r]) }
                 return true
             }
-            return false
+            false
         }
-        // Loads: pop I32 -> push result type
-        Instr.I32Load { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Load8S { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Load8U { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Load16S { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Load16U { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I64Load { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64Load8S { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64Load8U { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64Load16S { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64Load16U { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64Load32S { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64Load32U { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.F32Load { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.F32)
-        Instr.F64Load { .. } => return step_1_to_1(mut stk, ValType.I32, ValType.F64)
-        // Stores: pop (I32, val_vt) -> push nothing
-        Instr.I32Store { .. } => return step_store(mut stk, ValType.I32)
-        Instr.I32Store8 { .. } => return step_store(mut stk, ValType.I32)
-        Instr.I32Store16 { .. } => return step_store(mut stk, ValType.I32)
-        Instr.I64Store { .. } => return step_store(mut stk, ValType.I64)
-        Instr.I64Store8 { .. } => return step_store(mut stk, ValType.I64)
-        Instr.I64Store16 { .. } => return step_store(mut stk, ValType.I64)
-        Instr.I64Store32 { .. } => return step_store(mut stk, ValType.I64)
-        Instr.F32Store { .. } => return step_store(mut stk, ValType.F32)
-        Instr.F64Store { .. } => return step_store(mut stk, ValType.F64)
-        // Comparisons
-        Instr.I32Eqz => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I64Eqz => return step_1_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I32Eq => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Ne => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32LtS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32LtU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32GtS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32GtU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32LeS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32LeU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32GeS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32GeU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I64Eq => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64Ne => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64LtS => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64LtU => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64GtS => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64GtU => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64LeS => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64LeU => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64GeS => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I64GeU => return step_2_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.F32Eq => return step_2_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.F32Ne => return step_2_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.F32Lt => return step_2_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.F32Gt => return step_2_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.F32Le => return step_2_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.F32Ge => return step_2_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.F64Eq => return step_2_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.F64Ne => return step_2_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.F64Lt => return step_2_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.F64Gt => return step_2_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.F64Le => return step_2_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.F64Ge => return step_2_to_1(mut stk, ValType.F64, ValType.I32)
-        // i32 unary & binary
-        Instr.I32Clz => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Ctz => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Popcnt => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Extend8S => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Extend16S => return step_1_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Add => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Sub => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Mul => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32DivS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32DivU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32RemS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32RemU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32And => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Or => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Xor => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Shl => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32ShrS => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32ShrU => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Rotl => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        Instr.I32Rotr => return step_2_to_1(mut stk, ValType.I32, ValType.I32)
-        // i64 unary & binary
-        Instr.I64Clz => return step_1_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Ctz => return step_1_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Popcnt => return step_1_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Extend8S => return step_1_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Extend16S => return step_1_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Extend32S => return step_1_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Add => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Sub => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Mul => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64DivS => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64DivU => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64RemS => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64RemU => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64And => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Or => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Xor => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Shl => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64ShrS => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64ShrU => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Rotl => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        Instr.I64Rotr => return step_2_to_1(mut stk, ValType.I64, ValType.I64)
-        // f32 unary & binary
-        Instr.F32Abs => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Neg => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Ceil => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Floor => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Trunc => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Nearest => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Sqrt => return step_1_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Add => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Sub => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Mul => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Div => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Min => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Max => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        Instr.F32Copysign => return step_2_to_1(mut stk, ValType.F32, ValType.F32)
-        // f64 unary & binary
-        Instr.F64Abs => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Neg => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Ceil => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Floor => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Trunc => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Nearest => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Sqrt => return step_1_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Add => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Sub => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Mul => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Div => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Min => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Max => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        Instr.F64Copysign => return step_2_to_1(mut stk, ValType.F64, ValType.F64)
-        // Conversions
-        Instr.I32WrapI64 => return step_1_to_1(mut stk, ValType.I64, ValType.I32)
-        Instr.I32TruncF32S => return step_1_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.I32TruncF32U => return step_1_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.I32TruncF64S => return step_1_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.I32TruncF64U => return step_1_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.I32TruncSatF32S => return step_1_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.I32TruncSatF32U => return step_1_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.I32TruncSatF64S => return step_1_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.I32TruncSatF64U => return step_1_to_1(mut stk, ValType.F64, ValType.I32)
-        Instr.I64ExtendI32S => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64ExtendI32U => return step_1_to_1(mut stk, ValType.I32, ValType.I64)
-        Instr.I64TruncF32S => return step_1_to_1(mut stk, ValType.F32, ValType.I64)
-        Instr.I64TruncF32U => return step_1_to_1(mut stk, ValType.F32, ValType.I64)
-        Instr.I64TruncF64S => return step_1_to_1(mut stk, ValType.F64, ValType.I64)
-        Instr.I64TruncF64U => return step_1_to_1(mut stk, ValType.F64, ValType.I64)
-        Instr.I64TruncSatF32S => return step_1_to_1(mut stk, ValType.F32, ValType.I64)
-        Instr.I64TruncSatF32U => return step_1_to_1(mut stk, ValType.F32, ValType.I64)
-        Instr.I64TruncSatF64S => return step_1_to_1(mut stk, ValType.F64, ValType.I64)
-        Instr.I64TruncSatF64U => return step_1_to_1(mut stk, ValType.F64, ValType.I64)
-        Instr.F32ConvertI32S => return step_1_to_1(mut stk, ValType.I32, ValType.F32)
-        Instr.F32ConvertI32U => return step_1_to_1(mut stk, ValType.I32, ValType.F32)
-        Instr.F32ConvertI64S => return step_1_to_1(mut stk, ValType.I64, ValType.F32)
-        Instr.F32ConvertI64U => return step_1_to_1(mut stk, ValType.I64, ValType.F32)
-        Instr.F32DemoteF64 => return step_1_to_1(mut stk, ValType.F64, ValType.F32)
-        Instr.F64ConvertI32S => return step_1_to_1(mut stk, ValType.I32, ValType.F64)
-        Instr.F64ConvertI32U => return step_1_to_1(mut stk, ValType.I32, ValType.F64)
-        Instr.F64ConvertI64S => return step_1_to_1(mut stk, ValType.I64, ValType.F64)
-        Instr.F64ConvertI64U => return step_1_to_1(mut stk, ValType.I64, ValType.F64)
-        Instr.F64PromoteF32 => return step_1_to_1(mut stk, ValType.F32, ValType.F64)
-        Instr.I32ReinterpretF32 => return step_1_to_1(mut stk, ValType.F32, ValType.I32)
-        Instr.I64ReinterpretF64 => return step_1_to_1(mut stk, ValType.F64, ValType.I64)
-        Instr.F32ReinterpretI32 => return step_1_to_1(mut stk, ValType.I32, ValType.F32)
-        Instr.F64ReinterpretI64 => return step_1_to_1(mut stk, ValType.I64, ValType.F64)
-        _ => return false
+        _ => false
     }
 }
 
-priv fn step_1_to_1(mut stk: Vec<ValType>, in_vt: ValType, out_vt: ValType) -> bool {
-    if stk.is_empty() { return false }
-    let t = stk.pop() catch { NotFound {} => ValType.I32 }
-    if t != in_vt { return false }
-    stk.push(out_vt)
-    true
-}
-
-priv fn step_2_to_1(mut stk: Vec<ValType>, in_vt: ValType, out_vt: ValType) -> bool {
-    if stk.len() < 2 { return false }
-    let t2 = stk.pop() catch { NotFound {} => ValType.I32 }
-    let t1 = stk.pop() catch { NotFound {} => ValType.I32 }
-    if t1 != in_vt || t2 != in_vt { return false }
-    stk.push(out_vt)
-    true
-}
-
-priv fn step_store(mut stk: Vec<ValType>, val_vt: ValType) -> bool {
-    if stk.len() < 2 { return false }
-    let v = stk.pop() catch { NotFound {} => ValType.I32 }
-    let addr = stk.pop() catch { NotFound {} => ValType.I32 }
-    addr == ValType.I32 && v == val_vt
+priv fn outline_pop3_i32(mut stk: Vec<ValType>) -> bool {
+    if stk.len() < 3 { return false }
+    let a = stk.pop() catch { NotFound {} => ValType.I32 }
+    let b = stk.pop() catch { NotFound {} => ValType.I32 }
+    let c = stk.pop() catch { NotFound {} => ValType.I32 }
+    a == ValType.I32 && b == ValType.I32 && c == ValType.I32
 }
 
 priv fn is_outline_start_op(op: Instr) -> bool {
@@ -368,8 +378,42 @@ priv fn is_outline_start_op(op: Instr) -> bool {
     }
 }
 
+// Shared memarg extractor (tag == 0 if not a load/store): eliminates 69 fnv calls + 46 leb calls!
+priv fn outline_mem_info(op: Instr) -> (u32, u32, u32) {
+    match op {
+        Instr.I32Load { align, offset } => (0x28, align, offset)
+        Instr.I64Load { align, offset } => (0x29, align, offset)
+        Instr.F32Load { align, offset } => (0x2A, align, offset)
+        Instr.F64Load { align, offset } => (0x2B, align, offset)
+        Instr.I32Load8S { align, offset } => (0x2C, align, offset)
+        Instr.I32Load8U { align, offset } => (0x2D, align, offset)
+        Instr.I32Load16S { align, offset } => (0x2E, align, offset)
+        Instr.I32Load16U { align, offset } => (0x2F, align, offset)
+        Instr.I64Load8S { align, offset } => (0x30, align, offset)
+        Instr.I64Load8U { align, offset } => (0x31, align, offset)
+        Instr.I64Load16S { align, offset } => (0x32, align, offset)
+        Instr.I64Load16U { align, offset } => (0x33, align, offset)
+        Instr.I64Load32S { align, offset } => (0x34, align, offset)
+        Instr.I64Load32U { align, offset } => (0x35, align, offset)
+        Instr.I32Store { align, offset } => (0x36, align, offset)
+        Instr.I64Store { align, offset } => (0x37, align, offset)
+        Instr.F32Store { align, offset } => (0x38, align, offset)
+        Instr.F64Store { align, offset } => (0x39, align, offset)
+        Instr.I32Store8 { align, offset } => (0x3A, align, offset)
+        Instr.I32Store16 { align, offset } => (0x3B, align, offset)
+        Instr.I64Store8 { align, offset } => (0x3C, align, offset)
+        Instr.I64Store16 { align, offset } => (0x3D, align, offset)
+        Instr.I64Store32 { align, offset } => (0x3E, align, offset)
+        _ => (0, 0, 0)
+    }
+}
+
 @overflow(wrap)
 priv fn hash_outline_op(h0: u64, op: Instr, lmap_orig: Vec<u32>) -> u64 {
+    let (mtag, malign, moff) = outline_mem_info(op)
+    if mtag != 0 {
+        return fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, mtag.to_u64()), malign.to_u64()), moff.to_u64())
+    }
     match op {
         Instr.LocalGet { idx } => {
             let slot: u64 = 99
@@ -385,29 +429,6 @@ priv fn hash_outline_op(h0: u64, op: Instr, lmap_orig: Vec<u32>) -> u64 {
         Instr.I64Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 0x42), v.to_u64())
         Instr.F32Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x43), bits.to_u64())
         Instr.F64Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x44), bits)
-        Instr.I32Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x28), align.to_u64()), offset.to_u64())
-        Instr.I64Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x29), align.to_u64()), offset.to_u64())
-        Instr.F32Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2A), align.to_u64()), offset.to_u64())
-        Instr.F64Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2B), align.to_u64()), offset.to_u64())
-        Instr.I32Load8S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2C), align.to_u64()), offset.to_u64())
-        Instr.I32Load8U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2D), align.to_u64()), offset.to_u64())
-        Instr.I32Load16S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2E), align.to_u64()), offset.to_u64())
-        Instr.I32Load16U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2F), align.to_u64()), offset.to_u64())
-        Instr.I64Load8S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x30), align.to_u64()), offset.to_u64())
-        Instr.I64Load8U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x31), align.to_u64()), offset.to_u64())
-        Instr.I64Load16S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x32), align.to_u64()), offset.to_u64())
-        Instr.I64Load16U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x33), align.to_u64()), offset.to_u64())
-        Instr.I64Load32S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x34), align.to_u64()), offset.to_u64())
-        Instr.I64Load32U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x35), align.to_u64()), offset.to_u64())
-        Instr.I32Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x36), align.to_u64()), offset.to_u64())
-        Instr.I64Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x37), align.to_u64()), offset.to_u64())
-        Instr.F32Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x38), align.to_u64()), offset.to_u64())
-        Instr.F64Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x39), align.to_u64()), offset.to_u64())
-        Instr.I32Store8 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3A), align.to_u64()), offset.to_u64())
-        Instr.I32Store16 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3B), align.to_u64()), offset.to_u64())
-        Instr.I64Store8 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3C), align.to_u64()), offset.to_u64())
-        Instr.I64Store16 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3D), align.to_u64()), offset.to_u64())
-        Instr.I64Store32 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3E), align.to_u64()), offset.to_u64())
         Instr.MemorySize { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x3F), mem_idx.to_u64())
         Instr.MemoryGrow { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x40), mem_idx.to_u64())
         Instr.MemoryCopy { dst_mem, src_mem } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0A), dst_mem.to_u64()), src_mem.to_u64())
@@ -563,8 +584,12 @@ priv fn outline_scalar_tag(op: Instr) -> u64 {
     }
 }
 
-// Zero-allocation O(1) encoded byte size for outlining candidates (eliminates millions of Vec allocs!)
+// Zero-allocation O(1) encoded byte size for outlining candidates
 priv fn outline_op_encoded_size(op: Instr) -> u32 {
+    let (mtag, malign, moff) = outline_mem_info(op)
+    if mtag != 0 {
+        return 1 + leb_u32_size(malign) + leb_u32_size(moff)
+    }
     match op {
         Instr.LocalGet { idx } => 1 + leb_u32_size(idx)
         Instr.GlobalGet { idx } => 1 + leb_u32_size(idx)
@@ -575,29 +600,6 @@ priv fn outline_op_encoded_size(op: Instr) -> u32 {
         Instr.I64Const { v } => 1 + leb_i64_size(v)
         Instr.F32Const { .. } => 5
         Instr.F64Const { .. } => 9
-        Instr.I32Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.F32Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.F64Load { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Load8S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Load8U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Load16S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Load16U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load8S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load8U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load16S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load16U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load32S { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Load32U { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.F32Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.F64Store { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Store8 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I32Store16 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Store8 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Store16 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
-        Instr.I64Store32 { align, offset } => 1 + leb_u32_size(align) + leb_u32_size(offset)
         Instr.MemorySize { .. } => 2
         Instr.MemoryGrow { .. } => 2
         Instr.MemoryCopy { .. } => 4
@@ -922,7 +924,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
         // Commit helper function!
         let (rep_orig_locs, param_vts) = extract_cand_locals(m, rep)
         let res_vts: Vec<ValType> = if rep.has_ret { [rep.ret_vt] } else { [] }
-        let helper_tidx = find_or_add_func_type(mut m, move param_vts, move res_vts)
 
         let rep_code = m.funcs[rep.func_di.to_u64()].code
         let h_len = (rep.end - rep.start).to_u64()
@@ -940,16 +941,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
             }
         }
         h_code.push(Instr.End)
-
-        m.funcs.push(FuncBody {
-            type_idx: helper_tidx
-            locals: []
-            code: move h_code
-            br_tables: []
-            v128_consts: []
-            simd_mem: []
-            select_types: []
-        })
+        push_outlined_helper(mut m, move param_vts, move res_vts, move h_code)
 
         // Mark PCs used and record replacements per function
         for ai in 0..avail.len() {
@@ -976,6 +968,37 @@ priv fn run_outline_round(mut m: Module) -> bool {
     true
 }
 
+priv fn push_outlined_helper(
+    mut m: Module,
+    move params: Vec<ValType>,
+    move results: Vec<ValType>,
+    move code: Vec<Instr>,
+) {
+    let tidx = find_or_add_func_type(mut m, move params, move results)
+    m.funcs.push(FuncBody {
+        type_idx: tidx
+        locals: []
+        code: move code
+        br_tables: []
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    })
+}
+
+priv fn emit_site_first_locals(old_code: Vec<Instr>, start: u64, end: u64, mut new_code: Vec<Instr>) {
+    let seen: Vec<u32> = []
+    for k_pc in start..end {
+        if old_code[k_pc] is Instr.LocalGet { idx } {
+            let exists = for li in 0..seen.len() { if seen[li] == idx { break true } } else { false }
+            if !exists {
+                seen.push(idx)
+                new_code.push(Instr.LocalGet { idx })
+            }
+        }
+    }
+}
+
 priv fn rewrite_outlined_sites(mut m: Module, n_funcs: u64, per_func_sites: Vec<Vec<SiteReplacement>>) {
     for fi in 0..n_funcs {
         let sites = per_func_sites[fi]
@@ -993,20 +1016,7 @@ priv fn rewrite_outlined_sites(mut m: Module, n_funcs: u64, per_func_sites: Vec<
             if si < s_order.len() {
                 let site = sites[s_order[si].to_u64()]
                 if pc == site.start.to_u64() {
-                    let seen_locs: Vec<u32> = []
-                    for k_pc in site.start.to_u64()..site.end.to_u64() {
-                        if old_code[k_pc] is Instr.LocalGet { idx } {
-                            let exists = for li in 0..seen_locs.len() {
-                                if seen_locs[li] == idx { break true }
-                            } else {
-                                false
-                            }
-                            if !exists {
-                                seen_locs.push(idx)
-                                new_code.push(Instr.LocalGet { idx })
-                            }
-                        }
-                    }
+                    emit_site_first_locals(old_code, site.start.to_u64(), site.end.to_u64(), mut new_code)
                     new_code.push(Instr.Call { func_idx: site.helper_func_idx })
                     pc = site.end.to_u64()
                     si += 1
@@ -1261,17 +1271,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                         h_code.push(Instr.Unreachable)
                         h_code.push(Instr.End)
                     }
-                    let empty_res: Vec<ValType> = []
-                    let tidx = find_or_add_func_type(mut m, move h_params, move empty_res)
-                    m.funcs.push(FuncBody {
-                        type_idx: tidx
-                        locals: []
-                        code: move h_code
-                        br_tables: []
-                        v128_consts: []
-                        simd_mem: []
-                        select_types: []
-                    })
+                    push_outlined_helper(mut m, move h_params, [], move h_code)
                     for gi in 0..k {
                         let si = grp[gi]
                         site_used[si] = true
@@ -1345,17 +1345,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                         h_code.push(Instr.Unreachable)
                         h_code.push(Instr.End)
                         h_code.push(Instr.End)
-                        let empty_res: Vec<ValType> = []
-                        let tidx = find_or_add_func_type(mut m, move h_params, move empty_res)
-                        m.funcs.push(FuncBody {
-                            type_idx: tidx
-                            locals: []
-                            code: move h_code
-                            br_tables: []
-                            v128_consts: []
-                            simd_mem: []
-                            select_types: []
-                        })
+                        push_outlined_helper(mut m, move h_params, [], move h_code)
                         for gi in 0..k {
                             let si = grp[gi]
                             site_used[si] = true
@@ -1447,15 +1437,10 @@ priv fn sa_op_is_barrier(op: Instr) -> bool {
     }
 }
 
-priv fn sa_hash_single_op(op: Instr, wildcard_consts: bool, empty_l: Vec<u32>) -> u64 {
-    if wildcard_consts {
-        match op {
-            Instr.I32Const { .. } => return 0x7777_0001u64
-            Instr.I64Const { .. } => return 0x7777_0002u64
-            _ => ()
-        }
-    }
+priv fn sa_hash_single_op(op: Instr, empty_l: Vec<u32>) -> u64 {
     match op {
+        Instr.I32Const { .. } => 0x7777_0001u64
+        Instr.I64Const { .. } => 0x7777_0002u64
         Instr.LocalGet { idx } => fnv_mix_u64(0x9000_0001u64, idx.to_u64())
         Instr.Block { bt } => fnv_mix_u64(0x9000_0002u64, match bt { BlockType.Value { vt } => val_type_byte(vt).to_u64() + 1, _ => 0 })
         Instr.If { bt } => fnv_mix_u64(0x9000_0003u64, match bt { BlockType.Value { vt } => val_type_byte(vt).to_u64() + 1, _ => 0 })
@@ -1568,6 +1553,54 @@ priv fn build_sa_and_lcp(toks: Vec<u32>, max_sym: u64) -> (Vec<u32>, Vec<u32>) {
     (move sa, move lcp)
 }
 
+priv fn sa_scan_closed_ctrl(
+    m: Module,
+    fi: u64,
+    start: u64,
+    lim: u64,
+    mut lmap_orig: Vec<u32>,
+    mut lmap_vt: Vec<ValType>,
+) -> (bool, u64, u64) {
+    let code = m.funcs[fi].code
+    let inner_d: u32 = 1
+    let b_bytes: u64 = 2
+    let q = start + 1
+    while q < lim && inner_d > 0 {
+        let iop = code[q]
+        match iop {
+            Instr.Block { .. } => { inner_d += 1; b_bytes += 2 }
+            Instr.If { .. } => { inner_d += 1; b_bytes += 2 }
+            Instr.Else => { b_bytes += 1 }
+            Instr.End => { inner_d -= 1; b_bytes += 1 }
+            Instr.Br { depth } => {
+                if depth >= inner_d { return (false, q, 0) }
+                b_bytes += 2
+            }
+            Instr.BrIf { depth } => {
+                if depth >= inner_d { return (false, q, 0) }
+                b_bytes += 2
+            }
+            Instr.Unreachable => { b_bytes += 1 }
+            Instr.LocalGet { idx } => {
+                let found = for li in 0..lmap_orig.len() { if lmap_orig[li] == idx { break true } } else { false }
+                if !found {
+                    if lmap_orig.len() >= 4 { return (false, q, 0) }
+                    if m.local_type(fi, idx) is .Some(vt) {
+                        lmap_orig.push(idx); lmap_vt.push(vt)
+                    } else { return (false, q, 0) }
+                }
+                b_bytes += 2
+            }
+            _ => {
+                if sa_op_is_barrier(iop) { return (false, q, 0) }
+                b_bytes += outline_op_encoded_size(iop).to_u64()
+            }
+        }
+        q += 1
+    }
+    (inner_d == 0, q, b_bytes)
+}
+
 // Verify & find longest balanced stack-safe sub-length `<= max_len` starting at `start_pc` in func `fi`.
 // Supports arbitrary mixes of straight-line ops AND closed `Block`/`If..Else` subtrees!
 // Returns `(best_len, has_ret, ret_vt, raw_bytes)` with `best_len == 0` if none >= min_len.
@@ -1596,45 +1629,8 @@ priv fn sa_find_balanced_prefix(
         let op = code[pc]
         match op {
             Instr.Block { bt } => {
-                // Scan closed Block subtree starting at pc
-                let inner_d: u32 = 1
-                let b_bytes: u64 = 2
-                let q = pc + 1
-                let ok_blk = true
-                while q < lim && inner_d > 0 {
-                    let iop = code[q]
-                    match iop {
-                        Instr.Block { .. } => { inner_d += 1; b_bytes += 2 }
-                        Instr.If { .. } => { inner_d += 1; b_bytes += 2 }
-                        Instr.Else => { b_bytes += 1 }
-                        Instr.End => { inner_d -= 1; b_bytes += 1 }
-                        Instr.Br { depth } => {
-                            if depth >= inner_d { ok_blk = false; break }
-                            b_bytes += 2
-                        }
-                        Instr.BrIf { depth } => {
-                            if depth >= inner_d { ok_blk = false; break }
-                            b_bytes += 2
-                        }
-                        Instr.Unreachable => { b_bytes += 1 }
-                        Instr.LocalGet { idx } => {
-                            let found = for li in 0..lmap_orig.len() { if lmap_orig[li] == idx { break true } } else { false }
-                            if !found {
-                                if lmap_orig.len() >= 4 { ok_blk = false; break }
-                                if m.local_type(fi, idx) is .Some(vt) {
-                                    lmap_orig.push(idx); lmap_vt.push(vt)
-                                } else { ok_blk = false; break }
-                            }
-                            b_bytes += 2
-                        }
-                        _ => {
-                            if sa_op_is_barrier(iop) { ok_blk = false; break }
-                            b_bytes += outline_op_encoded_size(iop).to_u64()
-                        }
-                    }
-                    q += 1
-                }
-                if !ok_blk || inner_d != 0 { break }
+                let (ok_blk, q, b_bytes) = sa_scan_closed_ctrl(m, fi, pc, lim, mut lmap_orig, mut lmap_vt)
+                if !ok_blk { break }
                 match bt {
                     BlockType.Empty => ()
                     BlockType.Value { vt } => stk.push(vt)
@@ -1644,48 +1640,11 @@ priv fn sa_find_balanced_prefix(
                 pc = q
             }
             Instr.If { bt } => {
-                // Must have I32 condition already on stk!
                 if stk.is_empty() { break }
                 let cond_vt = stk.pop() catch { NotFound {} => break }
                 if cond_vt != ValType.I32 { break }
-                let inner_d: u32 = 1
-                let b_bytes: u64 = 2
-                let q = pc + 1
-                let ok_if = true
-                while q < lim && inner_d > 0 {
-                    let iop = code[q]
-                    match iop {
-                        Instr.Block { .. } => { inner_d += 1; b_bytes += 2 }
-                        Instr.If { .. } => { inner_d += 1; b_bytes += 2 }
-                        Instr.Else => { b_bytes += 1 }
-                        Instr.End => { inner_d -= 1; b_bytes += 1 }
-                        Instr.Br { depth } => {
-                            if depth >= inner_d { ok_if = false; break }
-                            b_bytes += 2
-                        }
-                        Instr.BrIf { depth } => {
-                            if depth >= inner_d { ok_if = false; break }
-                            b_bytes += 2
-                        }
-                        Instr.Unreachable => { b_bytes += 1 }
-                        Instr.LocalGet { idx } => {
-                            let found = for li in 0..lmap_orig.len() { if lmap_orig[li] == idx { break true } } else { false }
-                            if !found {
-                                if lmap_orig.len() >= 4 { ok_if = false; break }
-                                if m.local_type(fi, idx) is .Some(vt) {
-                                    lmap_orig.push(idx); lmap_vt.push(vt)
-                                } else { ok_if = false; break }
-                            }
-                            b_bytes += 2
-                        }
-                        _ => {
-                            if sa_op_is_barrier(iop) { ok_if = false; break }
-                            b_bytes += outline_op_encoded_size(iop).to_u64()
-                        }
-                    }
-                    q += 1
-                }
-                if !ok_if || inner_d != 0 { break }
+                let (ok_if, q, b_bytes) = sa_scan_closed_ctrl(m, fi, pc, lim, mut lmap_orig, mut lmap_vt)
+                if !ok_if { break }
                 match bt {
                     BlockType.Empty => ()
                     BlockType.Value { vt } => stk.push(vt)
@@ -1729,18 +1688,15 @@ priv struct SaSiteRepl {
     c1: Instr
 }
 
-priv fn sa_ops_eq_mode(a: Instr, b: Instr, wildcard_consts: bool) -> bool {
-    if wildcard_consts {
-        match a {
-            Instr.I32Const { .. } => return b is Instr.I32Const { .. }
-            Instr.I64Const { .. } => return b is Instr.I64Const { .. }
-            _ => ()
-        }
+priv fn sa_ops_eq_wildcard(a: Instr, b: Instr) -> bool {
+    match a {
+        Instr.I32Const { .. } => b is Instr.I32Const { .. }
+        Instr.I64Const { .. } => b is Instr.I64Const { .. }
+        _ => a == b
     }
-    a == b
 }
 
-priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
+priv fn run_sa_lcp_mode(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs == 0 { return false }
     let num_imp = m.num_imported_funcs()
@@ -1765,7 +1721,7 @@ priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
             if barrier {
                 if pc >= seg_s + min_len && raw_hashes.len() + (pc - seg_s) + 1 <= 120000 {
                     for k in seg_s..pc {
-                        raw_hashes.push(sa_hash_single_op(code[k], wildcard_consts, empty_l))
+                        raw_hashes.push(sa_hash_single_op(code[k], empty_l))
                         tok_fi.push(fi.to_u32())
                         tok_pc.push(k.to_u32())
                         is_sep.push(false)
@@ -1897,7 +1853,7 @@ priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
             // Check exact/wildcarded instruction match & matching local types
             let oc = m.funcs[ofi].code
             let eq_ok = for k in 0..blen {
-                if !sa_ops_eq_mode(rep_code[rep_pc + k], oc[opc + k], wildcard_consts) { break false }
+                if !sa_ops_eq_wildcard(rep_code[rep_pc + k], oc[opc + k]) { break false }
             } else {
                 true
             }
@@ -1928,39 +1884,37 @@ priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
         let k = occ_fi.len()
         if k < 3 || (blen < 36 && k < 4) { continue }
 
-        // If wildcard_consts, find 1..2 differing scalar constant positions
+        // Find 0..2 differing scalar constant positions
         let diff_off0: u64 = NO_SPAN
         let diff_off1: u64 = NO_SPAN
         let diff_vt0 = ValType.I32
         let diff_vt1 = ValType.I32
         let n_cparams: u8 = 0
-        if wildcard_consts {
-            let too_many = for off in 0..blen {
-                let base_op = m.funcs[occ_fi[0].to_u64()].code[occ_pc[0].to_u64() + off]
-                let differs = for gi in 1..k {
-                    if m.funcs[occ_fi[gi].to_u64()].code[occ_pc[gi].to_u64() + off] != base_op { break true }
-                } else {
-                    false
-                }
-                if differs {
-                    if trap_const_vt(base_op) is .Some(cvt) {
-                        if n_cparams == 0 {
-                            diff_off0 = off; diff_vt0 = cvt; n_cparams = 1
-                        } else if n_cparams == 1 {
-                            diff_off1 = off; diff_vt1 = cvt; n_cparams = 2
-                        } else {
-                            break true
-                        }
-                    } else {
-                        break true
-                    }
-                }
+        let too_many = for off in 0..blen {
+            let base_op = m.funcs[occ_fi[0].to_u64()].code[occ_pc[0].to_u64() + off]
+            let differs = for gi in 1..k {
+                if m.funcs[occ_fi[gi].to_u64()].code[occ_pc[gi].to_u64() + off] != base_op { break true }
             } else {
                 false
             }
-            if too_many || rep_locs.len() + n_cparams.to_u64() > 4 {
-                continue
+            if differs {
+                if trap_const_vt(base_op) is .Some(cvt) {
+                    if n_cparams == 0 {
+                        diff_off0 = off; diff_vt0 = cvt; n_cparams = 1
+                    } else if n_cparams == 1 {
+                        diff_off1 = off; diff_vt1 = cvt; n_cparams = 2
+                    } else {
+                        break true
+                    }
+                } else {
+                    break true
+                }
             }
+        } else {
+            false
+        }
+        if too_many || rep_locs.len() + n_cparams.to_u64() > 4 {
+            continue
         }
 
         // Strict Brotli-aware profit check!
@@ -1983,7 +1937,6 @@ priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
         if n_cparams >= 1 { param_vts.push(diff_vt0) }
         if n_cparams >= 2 { param_vts.push(diff_vt1) }
         let res_vts: Vec<ValType> = if has_ret { [ret_vt] } else { [] }
-        let tidx = find_or_add_func_type(mut m, move param_vts, move res_vts)
 
         let h_code: Vec<Instr> = Vec.with_capacity<Instr>(blen + 1)
         let rc0 = m.funcs[occ_fi[0].to_u64()].code
@@ -2007,16 +1960,7 @@ priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
             }
         }
         h_code.push(Instr.End)
-
-        m.funcs.push(FuncBody {
-            type_idx: tidx
-            locals: []
-            code: move h_code
-            br_tables: []
-            v128_consts: []
-            simd_mem: []
-            select_types: []
-        })
+        push_outlined_helper(mut m, move param_vts, move res_vts, move h_code)
 
         for gi in 0..k {
             let ofi = occ_fi[gi].to_u64()
@@ -2057,16 +2001,7 @@ priv fn run_sa_lcp_mode(mut m: Module, wildcard_consts: bool) -> bool {
             if si < ord.len() {
                 let s = sites[ord[si].to_u64()]
                 if pc == s.start.to_u64() {
-                    let seen: Vec<u32> = []
-                    for kpc in s.start.to_u64()..s.end.to_u64() {
-                        if old_code[kpc] is Instr.LocalGet { idx } {
-                            let exists = for li in 0..seen.len() { if seen[li] == idx { break true } } else { false }
-                            if !exists {
-                                seen.push(idx)
-                                new_code.push(Instr.LocalGet { idx })
-                            }
-                        }
-                    }
+                    emit_site_first_locals(old_code, s.start.to_u64(), s.end.to_u64(), mut new_code)
                     if s.n_cparams >= 1 { new_code.push(s.c0) }
                     if s.n_cparams >= 2 { new_code.push(s.c1) }
                     new_code.push(Instr.Call { func_idx: s.helper_idx })
@@ -2091,7 +2026,7 @@ pub fn pass_cross_func_outlining(mut m: Module, level: OptLevel) -> bool {
     let ch1 = run_trap_guard_outline(mut m)
     // Single unified SA+LCP pass captures BOTH exact (0-const) AND 1..2 const-wildcard arbitrary-length
     // repeats (including mixed straight-line + closed Block/If subtrees) in ONE O(N log N) build!
-    let ch2 = run_sa_lcp_mode(mut m, true)
+    let ch2 = run_sa_lcp_mode(mut m)
     let ch3 = run_outline_round(mut m)
     ch1 || ch2 || ch3
 }
