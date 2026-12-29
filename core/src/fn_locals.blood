@@ -113,6 +113,30 @@ priv fn is_commutative_int_binop(op: Instr) -> bool {
 //   5. Single-use local sinking / stackification
 // ============================================================================
 
+priv fn mw_push_frame(mut f_st: Vec<u64>, kind: u64, reach: bool, mw0: u64, mw1: u64, mw2: u64, mw3: u64) {
+    let fl: u64 = kind | (if reach { 8u64 } else { 0u64 })
+    f_st.push(fl); f_st.push(mw0); f_st.push(mw1); f_st.push(mw2); f_st.push(mw3)
+    f_st.push(0); f_st.push(0); f_st.push(0); f_st.push(0)
+}
+
+priv fn mw_merge_target(mut f_st: Vec<u64>, depth: u32, mw0: u64, mw1: u64, mw2: u64, mw3: u64) {
+    let k = f_st.len() / 9
+    if depth.to_u64() < k {
+        let base = (k - 1 - depth.to_u64()) * 9
+        if (f_st[base] & 3u64) != 1u64 {
+            f_st[base] = f_st[base] | 16u64
+            f_st[base + 5] = f_st[base + 5] | mw0
+            f_st[base + 6] = f_st[base + 6] | mw1
+            f_st[base + 7] = f_st[base + 7] | mw2
+            f_st[base + 8] = f_st[base + 8] | mw3
+        }
+    }
+}
+
+priv fn pop_n_u64(mut v: Vec<u64>, count: u64) {
+    for _ in 0..count { let _ = pop_u64_l(mut v) }
+}
+
 priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
     let total_locals = num_params + func.locals.len().to_u32()
     if total_locals == 0 || func.code.len() <= 1 {
@@ -122,9 +146,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
     // ----------------------------------------------------------------------
     // Step 1: Full-function 256-bit `may_written` redundant zero-init elimination!
-    // In Wasm, all non-param locals start at 0. Tracks across Block/If/Else/Loop
-    // which non-param locals `0..255` MAY currently be non-zero, deleting EVERY
-    // proven-redundant `0_const; local.set $x` and `0_const; local.tee $x`!
+    // Uses 2 flat-stride `Vec<u64>`s (`loop_w` stride 4, `f_st` stride 9) — zero extra Vecs!
     // ----------------------------------------------------------------------
     {
         let code = func.code
@@ -132,64 +154,31 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let np = num_params.to_u64()
         let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-        // Pre-pass: compute non-zero writes inside each `Loop` in O(N)!
-        let loop_w0: Vec<u64> = Vec.with_capacity<u64>(n)
-        let loop_w1: Vec<u64> = Vec.with_capacity<u64>(n)
-        let loop_w2: Vec<u64> = Vec.with_capacity<u64>(n)
-        let loop_w3: Vec<u64> = Vec.with_capacity<u64>(n)
-        for _ in 0..n {
-            loop_w0.push(0)
-            loop_w1.push(0)
-            loop_w2.push(0)
-            loop_w3.push(0)
-        }
+        let loop_w: Vec<u64> = Vec.with_capacity<u64>(n * 4)
+        for _ in 0..(n * 4) { loop_w.push(0) }
         let open_is_loop1: Vec<bool> = []
         let open_loop_pcs: Vec<u64> = []
         for i in 0..n {
             match code[i] {
-                Instr.Loop { .. } => {
-                    open_is_loop1.push(true)
-                    open_loop_pcs.push(i)
-                }
-                Instr.Block { .. } => { open_is_loop1.push(false) }
-                Instr.If { .. } => { open_is_loop1.push(false) }
+                Instr.Loop { .. } => { open_is_loop1.push(true); open_loop_pcs.push(i) }
+                Instr.Block { .. } | Instr.If { .. } => { open_is_loop1.push(false) }
                 Instr.End => {
-                    if !open_is_loop1.is_empty() {
-                        if pop_bool_l(mut open_is_loop1) && !open_loop_pcs.is_empty() {
-                            let child_pc = pop_u64_l(mut open_loop_pcs)
-                            if !open_loop_pcs.is_empty() {
-                                let par_pc = open_loop_pcs[open_loop_pcs.len() - 1]
-                                loop_w0[par_pc] = loop_w0[par_pc] | loop_w0[child_pc]
-                                loop_w1[par_pc] = loop_w1[par_pc] | loop_w1[child_pc]
-                                loop_w2[par_pc] = loop_w2[par_pc] | loop_w2[child_pc]
-                                loop_w3[par_pc] = loop_w3[par_pc] | loop_w3[child_pc]
+                    if !open_is_loop1.is_empty() && pop_bool_l(mut open_is_loop1) && !open_loop_pcs.is_empty() {
+                        let child_b = pop_u64_l(mut open_loop_pcs) * 4
+                        if !open_loop_pcs.is_empty() {
+                            let par_b = open_loop_pcs[open_loop_pcs.len() - 1] * 4
+                            for w in 0..4u64 { loop_w[par_b + w] = loop_w[par_b + w] | loop_w[child_b + w] }
+                        }
+                    }
+                }
+                Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                    if !open_loop_pcs.is_empty() && idx >= num_params && idx < total_locals {
+                        if !(i > 0 && is_zero_const(code[i - 1])) {
+                            let li = idx.to_u64() - np
+                            if li < 256 {
+                                let cb = open_loop_pcs[open_loop_pcs.len() - 1] * 4 + (li >> 6)
+                                loop_w[cb] = loop_w[cb] | bit_u64(li & 63)
                             }
-                        }
-                    }
-                }
-                Instr.LocalSet { idx } => {
-                    if !open_loop_pcs.is_empty() && idx >= num_params && idx < total_locals {
-                        let is_z_prev = i > 0 && is_zero_const(code[i - 1])
-                        if !is_z_prev {
-                            let li = idx.to_u64() - np
-                            let cur_lp = open_loop_pcs[open_loop_pcs.len() - 1]
-                            if li < 64 { loop_w0[cur_lp] = loop_w0[cur_lp] | bit_u64(li) }
-                            else if li < 128 { loop_w1[cur_lp] = loop_w1[cur_lp] | bit_u64(li - 64) }
-                            else if li < 192 { loop_w2[cur_lp] = loop_w2[cur_lp] | bit_u64(li - 128) }
-                            else if li < 256 { loop_w3[cur_lp] = loop_w3[cur_lp] | bit_u64(li - 192) }
-                        }
-                    }
-                }
-                Instr.LocalTee { idx } => {
-                    if !open_loop_pcs.is_empty() && idx >= num_params && idx < total_locals {
-                        let is_z_prev = i > 0 && is_zero_const(code[i - 1])
-                        if !is_z_prev {
-                            let li = idx.to_u64() - np
-                            let cur_lp = open_loop_pcs[open_loop_pcs.len() - 1]
-                            if li < 64 { loop_w0[cur_lp] = loop_w0[cur_lp] | bit_u64(li) }
-                            else if li < 128 { loop_w1[cur_lp] = loop_w1[cur_lp] | bit_u64(li - 64) }
-                            else if li < 192 { loop_w2[cur_lp] = loop_w2[cur_lp] | bit_u64(li - 128) }
-                            else if li < 256 { loop_w3[cur_lp] = loop_w3[cur_lp] | bit_u64(li - 192) }
                         }
                     }
                 }
@@ -197,24 +186,13 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             }
         }
 
-        // Forward `may_written` dataflow pass
+        // Forward `may_written` dataflow pass (`f_st` stride 9: [flags, fe0..3, fx0..3])
         let mw0: u64 = 0
         let mw1: u64 = 0
         let mw2: u64 = 0
         let mw3: u64 = 0
         let cur_reach = true
-        let fk_st: Vec<u32> = []
-        let fhe_st: Vec<bool> = []
-        let fer_st: Vec<bool> = []
-        let fe0_st: Vec<u64> = []
-        let fe1_st: Vec<u64> = []
-        let fe2_st: Vec<u64> = []
-        let fe3_st: Vec<u64> = []
-        let fx0_st: Vec<u64> = []
-        let fx1_st: Vec<u64> = []
-        let fx2_st: Vec<u64> = []
-        let fx3_st: Vec<u64> = []
-        let fhx_st: Vec<bool> = []
+        let f_st: Vec<u64> = []
 
         let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
         let bb_start: u64 = 0
@@ -224,200 +202,106 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             let op = code[i]
             match op {
                 Instr.Block { .. } => {
-                    fk_st.push(0); fhe_st.push(false); fer_st.push(cur_reach)
-                    fe0_st.push(mw0); fe1_st.push(mw1); fe2_st.push(mw2); fe3_st.push(mw3)
-                    fx0_st.push(0); fx1_st.push(0); fx2_st.push(0); fx3_st.push(0); fhx_st.push(false)
-                    out.push(op)
-                    bb_start = out.len()
+                    mw_push_frame(mut f_st, 0, cur_reach, mw0, mw1, mw2, mw3)
+                    out.push(op); bb_start = out.len()
                 }
                 Instr.Loop { .. } => {
                     if cur_reach {
-                        mw0 = mw0 | loop_w0[i]
-                        mw1 = mw1 | loop_w1[i]
-                        mw2 = mw2 | loop_w2[i]
-                        mw3 = mw3 | loop_w3[i]
+                        let b = i * 4
+                        mw0 = mw0 | loop_w[b]; mw1 = mw1 | loop_w[b + 1]
+                        mw2 = mw2 | loop_w[b + 2]; mw3 = mw3 | loop_w[b + 3]
                     }
-                    fk_st.push(1); fhe_st.push(false); fer_st.push(cur_reach)
-                    fe0_st.push(mw0); fe1_st.push(mw1); fe2_st.push(mw2); fe3_st.push(mw3)
-                    fx0_st.push(0); fx1_st.push(0); fx2_st.push(0); fx3_st.push(0); fhx_st.push(false)
-                    out.push(op)
-                    bb_start = out.len()
+                    mw_push_frame(mut f_st, 1, cur_reach, mw0, mw1, mw2, mw3)
+                    out.push(op); bb_start = out.len()
                 }
                 Instr.If { .. } => {
-                    fk_st.push(2); fhe_st.push(false); fer_st.push(cur_reach)
-                    fe0_st.push(mw0); fe1_st.push(mw1); fe2_st.push(mw2); fe3_st.push(mw3)
-                    fx0_st.push(0); fx1_st.push(0); fx2_st.push(0); fx3_st.push(0); fhx_st.push(false)
-                    out.push(op)
-                    bb_start = out.len()
+                    mw_push_frame(mut f_st, 2, cur_reach, mw0, mw1, mw2, mw3)
+                    out.push(op); bb_start = out.len()
                 }
                 Instr.Else => {
-                    if !fk_st.is_empty() {
-                        let ti = fk_st.len() - 1
+                    if f_st.len() >= 9 {
+                        let base = f_st.len() - 9
                         if cur_reach {
-                            fx0_st[ti] = fx0_st[ti] | mw0
-                            fx1_st[ti] = fx1_st[ti] | mw1
-                            fx2_st[ti] = fx2_st[ti] | mw2
-                            fx3_st[ti] = fx3_st[ti] | mw3
-                            fhx_st[ti] = true
+                            f_st[base] = f_st[base] | 16u64
+                            f_st[base + 5] = f_st[base + 5] | mw0; f_st[base + 6] = f_st[base + 6] | mw1
+                            f_st[base + 7] = f_st[base + 7] | mw2; f_st[base + 8] = f_st[base + 8] | mw3
                         }
-                        fhe_st[ti] = true
-                        mw0 = fe0_st[ti]; mw1 = fe1_st[ti]; mw2 = fe2_st[ti]; mw3 = fe3_st[ti]
-                        cur_reach = fer_st[ti]
+                        f_st[base] = f_st[base] | 4u64
+                        mw0 = f_st[base + 1]; mw1 = f_st[base + 2]; mw2 = f_st[base + 3]; mw3 = f_st[base + 4]
+                        cur_reach = (f_st[base] & 8u64) != 0u64
                     }
-                    out.push(op)
-                    bb_start = out.len()
+                    out.push(op); bb_start = out.len()
                 }
                 Instr.End => {
-                    if !fk_st.is_empty() {
-                        let ti = fk_st.len() - 1
+                    if f_st.len() >= 9 {
+                        let base = f_st.len() - 9
+                        let fl = f_st[base]
+                        let hx = (fl & 16u64) != 0u64
+                        let x0 = f_st[base + 5]; let x1 = f_st[base + 6]
+                        let x2 = f_st[base + 7]; let x3 = f_st[base + 8]
                         if cur_reach {
-                            fx0_st[ti] = fx0_st[ti] | mw0
-                            fx1_st[ti] = fx1_st[ti] | mw1
-                            fx2_st[ti] = fx2_st[ti] | mw2
-                            fx3_st[ti] = fx3_st[ti] | mw3
-                            fhx_st[ti] = true
-                        }
-                        let fk = pop_u32_l(mut fk_st)
-                        let fhe = pop_bool_l(mut fhe_st)
-                        let er = pop_bool_l(mut fer_st)
-                        let e0 = pop_u64_l(mut fe0_st); let e1 = pop_u64_l(mut fe1_st)
-                        let e2 = pop_u64_l(mut fe2_st); let e3 = pop_u64_l(mut fe3_st)
-                        let x0 = pop_u64_l(mut fx0_st); let x1 = pop_u64_l(mut fx1_st)
-                        let x2 = pop_u64_l(mut fx2_st); let x3 = pop_u64_l(mut fx3_st)
-                        let hx = pop_bool_l(mut fhx_st)
-                        if fk == 2 && !fhe && er {
-                            x0 = x0 | e0; x1 = x1 | e1; x2 = x2 | e2; x3 = x3 | e3
+                            x0 = x0 | mw0; x1 = x1 | mw1; x2 = x2 | mw2; x3 = x3 | mw3
                             hx = true
                         }
-                        cur_reach = hx
-                        if hx {
-                            mw0 = x0; mw1 = x1; mw2 = x2; mw3 = x3
-                        } else {
-                            mw0 = 0; mw1 = 0; mw2 = 0; mw3 = 0
+                        if (fl & 3u64) == 2u64 && (fl & 4u64) == 0u64 && (fl & 8u64) != 0u64 {
+                            x0 = x0 | f_st[base + 1]; x1 = x1 | f_st[base + 2]
+                            x2 = x2 | f_st[base + 3]; x3 = x3 | f_st[base + 4]
+                            hx = true
                         }
+                        pop_n_u64(mut f_st, 9)
+                        cur_reach = hx
+                        if hx { mw0 = x0; mw1 = x1; mw2 = x2; mw3 = x3 }
+                        else { mw0 = 0; mw1 = 0; mw2 = 0; mw3 = 0 }
                     }
-                    out.push(op)
-                    bb_start = out.len()
+                    out.push(op); bb_start = out.len()
                 }
                 Instr.Br { depth } => {
-                    if cur_reach {
-                        let k = fk_st.len()
-                        if depth.to_u64() < k {
-                            let t = k - 1 - depth.to_u64()
-                            if fk_st[t] != 1 {
-                                fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
-                                fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
-                                fhx_st[t] = true
-                            }
-                        }
-                    }
-                    cur_reach = false
-                    out.push(op)
-                    bb_start = out.len()
+                    if cur_reach { mw_merge_target(mut f_st, depth, mw0, mw1, mw2, mw3) }
+                    cur_reach = false; out.push(op); bb_start = out.len()
                 }
                 Instr.BrIf { depth } => {
-                    if cur_reach {
-                        let k = fk_st.len()
-                        if depth.to_u64() < k {
-                            let t = k - 1 - depth.to_u64()
-                            if fk_st[t] != 1 {
-                                fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
-                                fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
-                                fhx_st[t] = true
-                            }
-                        }
-                    }
-                    out.push(op)
-                    bb_start = out.len()
+                    if cur_reach { mw_merge_target(mut f_st, depth, mw0, mw1, mw2, mw3) }
+                    out.push(op); bb_start = out.len()
                 }
                 Instr.BrTable { table_idx, default_depth } => {
                     if cur_reach {
-                        let k = fk_st.len()
-                        if default_depth.to_u64() < k {
-                            let t = k - 1 - default_depth.to_u64()
-                            if fk_st[t] != 1 {
-                                fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
-                                fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
-                                fhx_st[t] = true
-                            }
-                        }
+                        mw_merge_target(mut f_st, default_depth, mw0, mw1, mw2, mw3)
                         let ti = table_idx.to_u64()
                         if ti < func.br_tables.len() {
                             let tbl = func.br_tables[ti]
-                            for j in 0..tbl.len() {
-                                let d = tbl[j]
-                                if d.to_u64() < k {
-                                    let t = k - 1 - d.to_u64()
-                                    if fk_st[t] != 1 {
-                                        fx0_st[t] = fx0_st[t] | mw0; fx1_st[t] = fx1_st[t] | mw1
-                                        fx2_st[t] = fx2_st[t] | mw2; fx3_st[t] = fx3_st[t] | mw3
-                                        fhx_st[t] = true
-                                    }
-                                }
-                            }
+                            for j in 0..tbl.len() { mw_merge_target(mut f_st, tbl[j], mw0, mw1, mw2, mw3) }
                         }
                     }
-                    cur_reach = false
-                    out.push(op)
-                    bb_start = out.len()
+                    cur_reach = false; out.push(op); bb_start = out.len()
                 }
-                Instr.Return => { cur_reach = false; out.push(op); bb_start = out.len() }
-                Instr.ReturnCall { .. } => { cur_reach = false; out.push(op); bb_start = out.len() }
-                Instr.ReturnCallIndirect { .. } => { cur_reach = false; out.push(op); bb_start = out.len() }
-                Instr.Unreachable => { cur_reach = false; out.push(op); bb_start = out.len() }
-                Instr.LocalSet { idx } => {
+                Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } | Instr.Unreachable => {
+                    cur_reach = false; out.push(op); bb_start = out.len()
+                }
+                Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                    let is_tee = op is Instr.LocalTee { .. }
                     if cur_reach && idx >= num_params && idx < total_locals {
                         let li = idx.to_u64() - np
                         let is_z = out.len() > bb_start && is_zero_const(out[out.len() - 1])
                         if li < 256 {
                             if is_z && !bit256_get(mw0, mw1, mw2, mw3, li) {
-                                let _ = pop_l(mut out)
+                                if !is_tee { let _ = pop_l(mut out) }
                                 step1_changed = true
                                 continue
                             }
+                            let bit = bit_u64(li & 63)
                             if is_z {
-                                if li < 64 { mw0 = mw0 & (all_ones ^ bit_u64(li)) }
-                                else if li < 128 { mw1 = mw1 & (all_ones ^ bit_u64(li - 64)) }
-                                else if li < 192 { mw2 = mw2 & (all_ones ^ bit_u64(li - 128)) }
-                                else { mw3 = mw3 & (all_ones ^ bit_u64(li - 192)) }
+                                let m = all_ones ^ bit
+                                if li < 64 { mw0 = mw0 & m } else if li < 128 { mw1 = mw1 & m }
+                                else if li < 192 { mw2 = mw2 & m } else { mw3 = mw3 & m }
                             } else {
-                                if li < 64 { mw0 = mw0 | bit_u64(li) }
-                                else if li < 128 { mw1 = mw1 | bit_u64(li - 64) }
-                                else if li < 192 { mw2 = mw2 | bit_u64(li - 128) }
-                                else { mw3 = mw3 | bit_u64(li - 192) }
+                                if li < 64 { mw0 = mw0 | bit } else if li < 128 { mw1 = mw1 | bit }
+                                else if li < 192 { mw2 = mw2 | bit } else { mw3 = mw3 | bit }
                             }
                         }
                     }
                     out.push(op)
                 }
-                Instr.LocalTee { idx } => {
-                    if cur_reach && idx >= num_params && idx < total_locals {
-                        let li = idx.to_u64() - np
-                        let is_z = out.len() > bb_start && is_zero_const(out[out.len() - 1])
-                        if li < 256 {
-                            if is_z && !bit256_get(mw0, mw1, mw2, mw3, li) {
-                                // Keep the 0 const on stack, drop the redundant tee!
-                                step1_changed = true
-                                continue
-                            }
-                            if is_z {
-                                if li < 64 { mw0 = mw0 & (all_ones ^ bit_u64(li)) }
-                                else if li < 128 { mw1 = mw1 & (all_ones ^ bit_u64(li - 64)) }
-                                else if li < 192 { mw2 = mw2 & (all_ones ^ bit_u64(li - 128)) }
-                                else { mw3 = mw3 & (all_ones ^ bit_u64(li - 192)) }
-                            } else {
-                                if li < 64 { mw0 = mw0 | bit_u64(li) }
-                                else if li < 128 { mw1 = mw1 | bit_u64(li - 64) }
-                                else if li < 192 { mw2 = mw2 | bit_u64(li - 128) }
-                                else { mw3 = mw3 | bit_u64(li - 192) }
-                            }
-                        }
-                    }
-                    out.push(op)
-                }
-                _ => {
-                    out.push(op)
-                }
+                _ => { out.push(op) }
             }
         }
         if step1_changed {
@@ -501,52 +385,15 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 continue
             }
 
-            if op is Instr.LocalSet { idx } {
-                // Self-assign: `local.get $x; local.set $x` -> delete both!
-                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalGet { idx }) {
-                    let _ = pop_l(mut out)
-                    step2_changed = true
-                    continue
-                }
-                // Record new state before emitting (first invalidate anyone copying `idx`!)
-                let new_kind: u8 = 0
-                let new_copy: u32 = NO_INDEX
-                let new_const: Instr = Instr.Nop
-                if !out.is_empty() {
-                    let prev = out[out.len() - 1]
-                    if prev is Instr.LocalGet { idx: src } && src != idx && src < total_locals {
-                        new_kind = 1
-                        new_copy = src
-                    } else if is_small_const(prev) {
-                        new_kind = 2
-                        new_const = prev
-                    }
-                }
-                // Invalidate any local that was a Copy of `idx`
-                let a = 0u64
-                while a < active_copies.len() {
-                    let dst = active_copies[a].to_u64()
-                    if state_gen[dst] == cur_gen && state_kind[dst] == 1 && state_copy[dst] == idx {
-                        state_kind[dst] = 0
-                    }
-                    a += 1
-                }
-                if idx < total_locals {
-                    state_gen[idx.to_u64()] = cur_gen
-                    state_kind[idx.to_u64()] = new_kind
-                    state_copy[idx.to_u64()] = new_copy
-                    state_const[idx.to_u64()] = new_const
-                    if new_kind == 1 {
-                        active_copies.push(idx)
-                    }
-                }
-                out.push(op)
-                continue
+            let wr_idx: u32 = match op {
+                Instr.LocalSet { idx } => idx
+                Instr.LocalTee { idx } => idx
+                _ => NO_INDEX
             }
-
-            if op is Instr.LocalTee { idx } {
-                // Self-tee: `local.get $x; local.tee $x` -> `local.get $x`
-                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalGet { idx }) {
+            if wr_idx != NO_INDEX {
+                let is_tee = op is Instr.LocalTee { .. }
+                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalGet { idx: wr_idx }) {
+                    if !is_tee { let _ = pop_l(mut out) }
                     step2_changed = true
                     continue
                 }
@@ -555,30 +402,25 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 let new_const: Instr = Instr.Nop
                 if !out.is_empty() {
                     let prev = out[out.len() - 1]
-                    if prev is Instr.LocalGet { idx: src } && src != idx && src < total_locals {
-                        new_kind = 1
-                        new_copy = src
+                    if prev is Instr.LocalGet { idx: src } && src != wr_idx && src < total_locals {
+                        new_kind = 1; new_copy = src
                     } else if is_small_const(prev) {
-                        new_kind = 2
-                        new_const = prev
+                        new_kind = 2; new_const = prev
                     }
                 }
-                let a = 0u64
-                while a < active_copies.len() {
+                for a in 0..active_copies.len() {
                     let dst = active_copies[a].to_u64()
-                    if state_gen[dst] == cur_gen && state_kind[dst] == 1 && state_copy[dst] == idx {
+                    if state_gen[dst] == cur_gen && state_kind[dst] == 1 && state_copy[dst] == wr_idx {
                         state_kind[dst] = 0
                     }
-                    a += 1
                 }
-                if idx < total_locals {
-                    state_gen[idx.to_u64()] = cur_gen
-                    state_kind[idx.to_u64()] = new_kind
-                    state_copy[idx.to_u64()] = new_copy
-                    state_const[idx.to_u64()] = new_const
-                    if new_kind == 1 {
-                        active_copies.push(idx)
-                    }
+                if wr_idx < total_locals {
+                    let u = wr_idx.to_u64()
+                    state_gen[u] = cur_gen
+                    state_kind[u] = new_kind
+                    state_copy[u] = new_copy
+                    state_const[u] = new_const
+                    if new_kind == 1 { active_copies.push(wr_idx) }
                 }
                 out.push(op)
                 continue
@@ -782,70 +624,54 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
             let end_to_open: Vec<u32> = Vec.with_capacity<u32>(n)
             let open_has_else: Vec<bool> = Vec.with_capacity<bool>(n)
-            let loop_r_lo: Vec<u64> = Vec.with_capacity<u64>(n)
-            let loop_r_hi: Vec<u64> = Vec.with_capacity<u64>(n)
+            let loop_r: Vec<u64> = Vec.with_capacity<u64>(n * 2)
             let dag: Vec<bool> = Vec.with_capacity<bool>(n)
             for _ in 0..n {
-                end_to_open.push(NO_INDEX)
-                open_has_else.push(false)
-                loop_r_lo.push(0)
-                loop_r_hi.push(0)
-                dag.push(false)
+                end_to_open.push(NO_INDEX); open_has_else.push(false)
+                loop_r.push(0); loop_r.push(0); dag.push(false)
             }
             let open_pcs: Vec<u32> = []
             let open_is_lp: Vec<bool> = []
             let open_lps: Vec<u64> = []
             for i in 0..(n - 1) {
                 match code[i] {
-                    Instr.Block { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(false) }
+                    Instr.Block { .. } | Instr.If { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(false) }
                     Instr.Loop { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(true); open_lps.push(i) }
-                    Instr.If { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(false) }
                     Instr.Else => {
-                        if !open_pcs.is_empty() {
-                            open_has_else[open_pcs[open_pcs.len() - 1].to_u64()] = true
-                        }
+                        if !open_pcs.is_empty() { open_has_else[open_pcs[open_pcs.len() - 1].to_u64()] = true }
                     }
                     Instr.End => {
                         if !open_pcs.is_empty() {
                             let opc = pop_u32_l(mut open_pcs)
                             end_to_open[i] = opc
                             if pop_bool_l(mut open_is_lp) && !open_lps.is_empty() {
-                                let clp = pop_u64_l(mut open_lps)
+                                let cb = pop_u64_l(mut open_lps) * 2
                                 if !open_lps.is_empty() {
-                                    let plp = open_lps[open_lps.len() - 1]
-                                    loop_r_lo[plp] = loop_r_lo[plp] | loop_r_lo[clp]
-                                    loop_r_hi[plp] = loop_r_hi[plp] | loop_r_hi[clp]
+                                    let pb = open_lps[open_lps.len() - 1] * 2
+                                    loop_r[pb] = loop_r[pb] | loop_r[cb]
+                                    loop_r[pb + 1] = loop_r[pb + 1] | loop_r[cb + 1]
                                 }
                             }
                         }
                     }
                     Instr.LocalGet { idx } => {
                         if !open_lps.is_empty() && idx < 128 {
-                            let clp = open_lps[open_lps.len() - 1]
-                            if idx < 64 { loop_r_lo[clp] = loop_r_lo[clp] | bit_u64(idx.to_u64()) }
-                            else { loop_r_hi[clp] = loop_r_hi[clp] | bit_u64((idx - 64).to_u64()) }
+                            let cb = open_lps[open_lps.len() - 1] * 2 + (idx.to_u64() >> 6)
+                            loop_r[cb] = loop_r[cb] | bit_u64(idx.to_u64() & 63)
                         }
                     }
                     _ => ()
                 }
             }
 
-            let action: Vec<u8> = Vec.with_capacity<u8>(n) // 0=keep, 1=to_drop, 2=delete_tee
+            let action: Vec<u8> = Vec.with_capacity<u8>(n)
             for _ in 0..n { action.push(0) }
             let any_dead = false
 
+            // `b_st` flat stride 9: [flags(kind|(he<<2)), end_lo, end_hi, else_lo, else_hi, tgt_lo, tgt_hi, uni_lo, uni_hi]
             let live_lo: u64 = 0
             let live_hi: u64 = 0
-            let b_kind: Vec<u32> = []
-            let b_he: Vec<bool> = []
-            let b_end_lo: Vec<u64> = []
-            let b_end_hi: Vec<u64> = []
-            let b_else_lo: Vec<u64> = []
-            let b_else_hi: Vec<u64> = []
-            let b_tgt_lo: Vec<u64> = []
-            let b_tgt_hi: Vec<u64> = []
-            let b_uni_lo: Vec<u64> = []
-            let b_uni_hi: Vec<u64> = []
+            let b_st: Vec<u64> = []
 
             let rev = n - 1
             while rev > 0 {
@@ -854,107 +680,75 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 match op {
                     Instr.End => {
                         let opc = end_to_open[rev]
-                        let pu_lo = if !b_uni_lo.is_empty() { b_uni_lo[b_uni_lo.len() - 1] } else { 0u64 }
-                        let pu_hi = if !b_uni_hi.is_empty() { b_uni_hi[b_uni_hi.len() - 1] } else { 0u64 }
-                        let kd: u32 = 0
-                        let he = false
+                        let pu_lo = if b_st.len() >= 9 { b_st[b_st.len() - 2] } else { 0u64 }
+                        let pu_hi = if b_st.len() >= 9 { b_st[b_st.len() - 1] } else { 0u64 }
+                        let fl: u64 = 0
                         let t_lo = live_lo
                         let t_hi = live_hi
                         if opc != NO_INDEX {
                             let ou = opc.to_u64()
-                            he = open_has_else[ou]
+                            if open_has_else[ou] { fl = fl | 4u64 }
                             match code[ou] {
                                 Instr.Loop { .. } => {
-                                    kd = 1
-                                    t_lo = pu_lo | live_lo | loop_r_lo[ou]
-                                    t_hi = pu_hi | live_hi | loop_r_hi[ou]
+                                    fl = fl | 1u64
+                                    t_lo = pu_lo | live_lo | loop_r[ou * 2]
+                                    t_hi = pu_hi | live_hi | loop_r[ou * 2 + 1]
                                 }
-                                Instr.If { .. } => { kd = 2 }
-                                _ => { kd = 0 }
+                                Instr.If { .. } => { fl = fl | 2u64 }
+                                _ => ()
                             }
                         }
-                        b_kind.push(kd)
-                        b_he.push(he)
-                        b_end_lo.push(live_lo); b_end_hi.push(live_hi)
-                        b_else_lo.push(live_lo); b_else_hi.push(live_hi)
-                        b_tgt_lo.push(t_lo); b_tgt_hi.push(t_hi)
-                        b_uni_lo.push(pu_lo | t_lo); b_uni_hi.push(pu_hi | t_hi)
+                        b_st.push(fl); b_st.push(live_lo); b_st.push(live_hi)
+                        b_st.push(live_lo); b_st.push(live_hi); b_st.push(t_lo); b_st.push(t_hi)
+                        b_st.push(pu_lo | t_lo); b_st.push(pu_hi | t_hi)
                     }
                     Instr.Else => {
-                        if !b_kind.is_empty() {
-                            let ti = b_kind.len() - 1
-                            b_else_lo[ti] = live_lo
-                            b_else_hi[ti] = live_hi
-                            live_lo = b_end_lo[ti]
-                            live_hi = b_end_hi[ti]
+                        if b_st.len() >= 9 {
+                            let base = b_st.len() - 9
+                            b_st[base + 3] = live_lo; b_st[base + 4] = live_hi
+                            live_lo = b_st[base + 1]; live_hi = b_st[base + 2]
                         }
                     }
-                    Instr.Block { .. } => {
-                        if !b_kind.is_empty() {
-                            let _ = pop_u32_l(mut b_kind); let _ = pop_bool_l(mut b_he)
-                            let _ = pop_u64_l(mut b_end_lo); let _ = pop_u64_l(mut b_end_hi)
-                            let _ = pop_u64_l(mut b_else_lo); let _ = pop_u64_l(mut b_else_hi)
-                            let _ = pop_u64_l(mut b_tgt_lo); let _ = pop_u64_l(mut b_tgt_hi)
-                            let _ = pop_u64_l(mut b_uni_lo); let _ = pop_u64_l(mut b_uni_hi)
-                        }
-                    }
-                    Instr.Loop { .. } => {
-                        if !b_kind.is_empty() {
-                            let _ = pop_u32_l(mut b_kind); let _ = pop_bool_l(mut b_he)
-                            let _ = pop_u64_l(mut b_end_lo); let _ = pop_u64_l(mut b_end_hi)
-                            let _ = pop_u64_l(mut b_else_lo); let _ = pop_u64_l(mut b_else_hi)
-                            let _ = pop_u64_l(mut b_tgt_lo); let _ = pop_u64_l(mut b_tgt_hi)
-                            let _ = pop_u64_l(mut b_uni_lo); let _ = pop_u64_l(mut b_uni_hi)
-                        }
+                    Instr.Block { .. } | Instr.Loop { .. } => {
+                        if b_st.len() >= 9 { pop_n_u64(mut b_st, 9) }
                     }
                     Instr.If { .. } => {
-                        if !b_kind.is_empty() {
-                            let _ = pop_u32_l(mut b_kind)
-                            let he = pop_bool_l(mut b_he)
-                            let end_lo = pop_u64_l(mut b_end_lo); let end_hi = pop_u64_l(mut b_end_hi)
-                            let els_lo = pop_u64_l(mut b_else_lo); let els_hi = pop_u64_l(mut b_else_hi)
-                            let _ = pop_u64_l(mut b_tgt_lo); let _ = pop_u64_l(mut b_tgt_hi)
-                            let _ = pop_u64_l(mut b_uni_lo); let _ = pop_u64_l(mut b_uni_hi)
-                            if he {
-                                live_lo = live_lo | els_lo
-                                live_hi = live_hi | els_hi
+                        if b_st.len() >= 9 {
+                            let base = b_st.len() - 9
+                            if (b_st[base] & 4u64) != 0u64 {
+                                live_lo = live_lo | b_st[base + 3]; live_hi = live_hi | b_st[base + 4]
                             } else {
-                                live_lo = live_lo | end_lo
-                                live_hi = live_hi | end_hi
+                                live_lo = live_lo | b_st[base + 1]; live_hi = live_hi | b_st[base + 2]
                             }
+                            pop_n_u64(mut b_st, 9)
                         }
                     }
-                    Instr.Return => { live_lo = 0; live_hi = 0 }
-                    Instr.ReturnCall { .. } => { live_lo = 0; live_hi = 0 }
-                    Instr.ReturnCallIndirect { .. } => { live_lo = 0; live_hi = 0 }
-                    Instr.Unreachable => { live_lo = 0; live_hi = 0 }
+                    Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } | Instr.Unreachable => {
+                        live_lo = 0; live_hi = 0
+                    }
                     Instr.Br { depth } => {
-                        let k = b_kind.len()
+                        let k = b_st.len() / 9
                         if depth.to_u64() < k {
-                            let t = k - 1 - depth.to_u64()
-                            live_lo = b_tgt_lo[t]
-                            live_hi = b_tgt_hi[t]
+                            let base = (k - 1 - depth.to_u64()) * 9
+                            live_lo = b_st[base + 5]; live_hi = b_st[base + 6]
                         } else {
-                            live_lo = 0
-                            live_hi = 0
+                            live_lo = 0; live_hi = 0
                         }
                     }
                     Instr.BrIf { depth } => {
-                        let k = b_kind.len()
+                        let k = b_st.len() / 9
                         if depth.to_u64() < k {
-                            let t = k - 1 - depth.to_u64()
-                            live_lo = live_lo | b_tgt_lo[t]
-                            live_hi = live_hi | b_tgt_hi[t]
+                            let base = (k - 1 - depth.to_u64()) * 9
+                            live_lo = live_lo | b_st[base + 5]; live_hi = live_hi | b_st[base + 6]
                         }
                     }
                     Instr.BrTable { table_idx, default_depth } => {
-                        let k = b_kind.len()
+                        let k = b_st.len() / 9
                         let nlo: u64 = 0
                         let nhi: u64 = 0
                         if default_depth.to_u64() < k {
-                            let t = k - 1 - default_depth.to_u64()
-                            nlo = nlo | b_tgt_lo[t]
-                            nhi = nhi | b_tgt_hi[t]
+                            let base = (k - 1 - default_depth.to_u64()) * 9
+                            nlo = nlo | b_st[base + 5]; nhi = nhi | b_st[base + 6]
                         }
                         let ti = table_idx.to_u64()
                         if ti < func.br_tables.len() {
@@ -962,57 +756,31 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                             for j in 0..tbl.len() {
                                 let d = tbl[j]
                                 if d.to_u64() < k {
-                                    let t = k - 1 - d.to_u64()
-                                    nlo = nlo | b_tgt_lo[t]
-                                    nhi = nhi | b_tgt_hi[t]
+                                    let base = (k - 1 - d.to_u64()) * 9
+                                    nlo = nlo | b_st[base + 5]; nhi = nhi | b_st[base + 6]
                                 }
                             }
                         }
-                        live_lo = nlo
-                        live_hi = nhi
+                        live_lo = nlo; live_hi = nhi
                     }
-                    Instr.LocalSet { idx } => {
+                    Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
                         if idx < 128 {
-                            let is_live = if idx < 64 {
-                                (live_lo & bit_u64(idx.to_u64())) != 0
-                            } else {
-                                (live_hi & bit_u64((idx - 64).to_u64())) != 0
-                            }
+                            let bit = bit_u64(idx.to_u64() & 63)
+                            let is_live = if idx < 64 { (live_lo & bit) != 0 } else { (live_hi & bit) != 0 }
                             if !is_live {
-                                action[rev] = 1
+                                action[rev] = if op is Instr.LocalTee { .. } { 2 } else { 1 }
                                 any_dead = true
                             }
-                            if idx < 64 { live_lo = live_lo & (all_ones ^ bit_u64(idx.to_u64())) }
-                            else { live_hi = live_hi & (all_ones ^ bit_u64((idx - 64).to_u64())) }
-                        }
-                    }
-                    Instr.LocalTee { idx } => {
-                        if idx < 128 {
-                            let is_live = if idx < 64 {
-                                (live_lo & bit_u64(idx.to_u64())) != 0
-                            } else {
-                                (live_hi & bit_u64((idx - 64).to_u64())) != 0
-                            }
-                            if !is_live {
-                                action[rev] = 2
-                                any_dead = true
-                            }
-                            if idx < 64 { live_lo = live_lo & (all_ones ^ bit_u64(idx.to_u64())) }
-                            else { live_hi = live_hi & (all_ones ^ bit_u64((idx - 64).to_u64())) }
+                            if idx < 64 { live_lo = live_lo & (all_ones ^ bit) }
+                            else { live_hi = live_hi & (all_ones ^ bit) }
                         }
                     }
                     Instr.LocalGet { idx } => {
                         if idx < 128 {
-                            let is_live_after = if idx < 64 {
-                                (live_lo & bit_u64(idx.to_u64())) != 0
-                            } else {
-                                (live_hi & bit_u64((idx - 64).to_u64())) != 0
-                            }
-                            if !is_live_after {
-                                dag[rev] = true
-                            }
-                            if idx < 64 { live_lo = live_lo | bit_u64(idx.to_u64()) }
-                            else { live_hi = live_hi | bit_u64((idx - 64).to_u64()) }
+                            let bit = bit_u64(idx.to_u64() & 63)
+                            let is_live_after = if idx < 64 { (live_lo & bit) != 0 } else { (live_hi & bit) != 0 }
+                            if !is_live_after { dag[rev] = true }
+                            if idx < 64 { live_lo = live_lo | bit } else { live_hi = live_hi | bit }
                         }
                     }
                     _ => ()

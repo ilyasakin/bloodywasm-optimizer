@@ -241,7 +241,7 @@ pub fn inspect_wasm(handle: u64, input: [u8], flags: u32) -> i32 {
         let emit_wat = (flags & 0x80) != 0
         let in_vec = copy_input_bytes(input)
         let rep = bloodywasm_opt.inspect_wasm(in_vec, emit_wat)
-        let json = std.json.encode(rep)
+        let json = bloodywasm_opt.encode_inspect_report_json(rep)
         let n = json.len().to_i32()
         st.last_report_json = json
         if !rep.ok {

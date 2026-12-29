@@ -314,6 +314,30 @@ priv fn u32_imm_opcode_info(op: Instr) -> (u8, u32) {
     }
 }
 
+priv fn fc_opcode_info(op: Instr) -> (u8, u8, u32, u32) {
+    match op {
+        Instr.I32TruncSatF32S => (0, 0, 0, 0)
+        Instr.I32TruncSatF32U => (1, 0, 0, 0)
+        Instr.I32TruncSatF64S => (2, 0, 0, 0)
+        Instr.I32TruncSatF64U => (3, 0, 0, 0)
+        Instr.I64TruncSatF32S => (4, 0, 0, 0)
+        Instr.I64TruncSatF32U => (5, 0, 0, 0)
+        Instr.I64TruncSatF64S => (6, 0, 0, 0)
+        Instr.I64TruncSatF64U => (7, 0, 0, 0)
+        Instr.MemoryInit { data_idx, mem_idx } => (8, 2, data_idx, mem_idx)
+        Instr.DataDrop { data_idx } => (9, 1, data_idx, 0)
+        Instr.MemoryCopy { dst_mem, src_mem } => (10, 2, dst_mem, src_mem)
+        Instr.MemoryFill { mem_idx } => (11, 1, mem_idx, 0)
+        Instr.TableInit { elem_idx, table_idx } => (12, 2, elem_idx, table_idx)
+        Instr.ElemDrop { elem_idx } => (13, 1, elem_idx, 0)
+        Instr.TableCopy { dst_table, src_table } => (14, 2, dst_table, src_table)
+        Instr.TableGrow { table_idx } => (15, 1, table_idx, 0)
+        Instr.TableSize { table_idx } => (16, 1, table_idx, 0)
+        Instr.TableFill { table_idx } => (17, 1, table_idx, 0)
+        _ => (0xFF, 0, 0, 0)
+    }
+}
+
 priv fn write_instr(
     mut out: Vec<u8>,
     op: Instr,
@@ -339,6 +363,14 @@ priv fn write_instr(
         write_memarg(mut out, align, offset)
         return ()
     }
+    let (fc, n_imms, a, b) = fc_opcode_info(op)
+    if fc != 0xFF {
+        out.push(0xFC)
+        out.push(fc)
+        if n_imms >= 1 { write_u32_leb(mut out, a) }
+        if n_imms >= 2 { write_u32_leb(mut out, b) }
+        return ()
+    }
     match op {
         Instr.Block { bt } => { out.push(0x02); write_blocktype(mut out, bt) }
         Instr.Loop { bt } => { out.push(0x03); write_blocktype(mut out, bt) }
@@ -352,11 +384,10 @@ priv fn write_instr(
             }
             write_u32_leb(mut out, default_depth)
         }
-        Instr.CallIndirect { type_idx, table_idx } => {
-            out.push(0x11); write_u32_leb(mut out, type_idx); write_u32_leb(mut out, table_idx)
-        }
-        Instr.ReturnCallIndirect { type_idx, table_idx } => {
-            out.push(0x13); write_u32_leb(mut out, type_idx); write_u32_leb(mut out, table_idx)
+        Instr.CallIndirect { type_idx, table_idx } | Instr.ReturnCallIndirect { type_idx, table_idx } => {
+            out.push(if op is Instr.ReturnCallIndirect { .. } { 0x13 } else { 0x11 })
+            write_u32_leb(mut out, type_idx)
+            write_u32_leb(mut out, table_idx)
         }
         Instr.SelectTyped { idx } => {
             out.push(0x1C)
@@ -369,24 +400,6 @@ priv fn write_instr(
         Instr.F32Const { bits } => { out.push(0x43); write_f32_bits(mut out, bits) }
         Instr.F64Const { bits } => { out.push(0x44); write_f64_bits(mut out, bits) }
         Instr.RefNull { rt } => { out.push(0xD0); out.push(val_type_byte(rt)) }
-        Instr.I32TruncSatF32S => { out.push(0xFC); out.push(0) }
-        Instr.I32TruncSatF32U => { out.push(0xFC); out.push(1) }
-        Instr.I32TruncSatF64S => { out.push(0xFC); out.push(2) }
-        Instr.I32TruncSatF64U => { out.push(0xFC); out.push(3) }
-        Instr.I64TruncSatF32S => { out.push(0xFC); out.push(4) }
-        Instr.I64TruncSatF32U => { out.push(0xFC); out.push(5) }
-        Instr.I64TruncSatF64S => { out.push(0xFC); out.push(6) }
-        Instr.I64TruncSatF64U => { out.push(0xFC); out.push(7) }
-        Instr.MemoryInit { data_idx, mem_idx } => { out.push(0xFC); out.push(8); write_u32_leb(mut out, data_idx); write_u32_leb(mut out, mem_idx) }
-        Instr.DataDrop { data_idx } => { out.push(0xFC); out.push(9); write_u32_leb(mut out, data_idx) }
-        Instr.MemoryCopy { dst_mem, src_mem } => { out.push(0xFC); out.push(10); write_u32_leb(mut out, dst_mem); write_u32_leb(mut out, src_mem) }
-        Instr.MemoryFill { mem_idx } => { out.push(0xFC); out.push(11); write_u32_leb(mut out, mem_idx) }
-        Instr.TableInit { elem_idx, table_idx } => { out.push(0xFC); out.push(12); write_u32_leb(mut out, elem_idx); write_u32_leb(mut out, table_idx) }
-        Instr.ElemDrop { elem_idx } => { out.push(0xFC); out.push(13); write_u32_leb(mut out, elem_idx) }
-        Instr.TableCopy { dst_table, src_table } => { out.push(0xFC); out.push(14); write_u32_leb(mut out, dst_table); write_u32_leb(mut out, src_table) }
-        Instr.TableGrow { table_idx } => { out.push(0xFC); out.push(15); write_u32_leb(mut out, table_idx) }
-        Instr.TableSize { table_idx } => { out.push(0xFC); out.push(16); write_u32_leb(mut out, table_idx) }
-        Instr.TableFill { table_idx } => { out.push(0xFC); out.push(17); write_u32_leb(mut out, table_idx) }
         Instr.SimdOp { sub } => { out.push(0xFD); write_u32_leb(mut out, sub) }
         Instr.SimdConst { sub, idx } => {
             out.push(0xFD); write_u32_leb(mut out, sub)
@@ -395,16 +408,11 @@ priv fn write_instr(
             write_f64_bits(mut out, bits.hi)
         }
         Instr.SimdLane { sub, lane } => { out.push(0xFD); write_u32_leb(mut out, sub); out.push(lane) }
-        Instr.SimdMem { sub, aux_idx } => {
+        Instr.SimdMem { sub, aux_idx } | Instr.SimdMemLane { sub, aux_idx } => {
             out.push(0xFD); write_u32_leb(mut out, sub)
             let ma = simd_mem[aux_idx.to_u64()]
             write_memarg(mut out, ma.align, ma.offset)
-        }
-        Instr.SimdMemLane { sub, aux_idx } => {
-            out.push(0xFD); write_u32_leb(mut out, sub)
-            let ma = simd_mem[aux_idx.to_u64()]
-            write_memarg(mut out, ma.align, ma.offset)
-            out.push(ma.lane)
+            if op is Instr.SimdMemLane { .. } { out.push(ma.lane) }
         }
         _ => ()
     }
@@ -781,10 +789,15 @@ pub fn instr_encoded_size(
     if mb != 0xFF {
         return 1 + leb_u32_size(align).to_u64() + leb_u32_size(offset).to_u64()
     }
+    let (fc, n_imms, a, b) = fc_opcode_info(op)
+    if fc != 0xFF {
+        let sz = 2u64
+        if n_imms >= 1 { sz += leb_u32_size(a).to_u64() }
+        if n_imms >= 2 { sz += leb_u32_size(b).to_u64() }
+        return sz
+    }
     match op {
-        Instr.Block { bt } => 1 + blocktype_size(bt)
-        Instr.Loop { bt } => 1 + blocktype_size(bt)
-        Instr.If { bt } => 1 + blocktype_size(bt)
+        Instr.Block { bt } | Instr.Loop { bt } | Instr.If { bt } => 1 + blocktype_size(bt)
         Instr.BrTable { table_idx, default_depth } => {
             let targets = br_tables[table_idx.to_u64()]
             let sz = 1u64 + leb_u32_size(targets.len().to_u32()).to_u64() + leb_u32_size(default_depth).to_u64()
@@ -793,8 +806,9 @@ pub fn instr_encoded_size(
             }
             sz
         }
-        Instr.CallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
-        Instr.ReturnCallIndirect { type_idx, table_idx } => 1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
+        Instr.CallIndirect { type_idx, table_idx } | Instr.ReturnCallIndirect { type_idx, table_idx } => {
+            1 + leb_u32_size(type_idx).to_u64() + leb_u32_size(table_idx).to_u64()
+        }
         Instr.SelectTyped { idx } => {
             let vts = select_types[idx.to_u64()]
             1 + leb_u32_size(vts.len().to_u32()).to_u64() + vts.len()
@@ -804,34 +818,13 @@ pub fn instr_encoded_size(
         Instr.F32Const { .. } => 5
         Instr.F64Const { .. } => 9
         Instr.RefNull { .. } => 2
-        Instr.I32TruncSatF32S => 2
-        Instr.I32TruncSatF32U => 2
-        Instr.I32TruncSatF64S => 2
-        Instr.I32TruncSatF64U => 2
-        Instr.I64TruncSatF32S => 2
-        Instr.I64TruncSatF32U => 2
-        Instr.I64TruncSatF64S => 2
-        Instr.I64TruncSatF64U => 2
-        Instr.MemoryInit { data_idx, mem_idx } => 2 + leb_u32_size(data_idx).to_u64() + leb_u32_size(mem_idx).to_u64()
-        Instr.DataDrop { data_idx } => 2 + leb_u32_size(data_idx).to_u64()
-        Instr.MemoryCopy { dst_mem, src_mem } => 2 + leb_u32_size(dst_mem).to_u64() + leb_u32_size(src_mem).to_u64()
-        Instr.MemoryFill { mem_idx } => 2 + leb_u32_size(mem_idx).to_u64()
-        Instr.TableInit { elem_idx, table_idx } => 2 + leb_u32_size(elem_idx).to_u64() + leb_u32_size(table_idx).to_u64()
-        Instr.ElemDrop { elem_idx } => 2 + leb_u32_size(elem_idx).to_u64()
-        Instr.TableCopy { dst_table, src_table } => 2 + leb_u32_size(dst_table).to_u64() + leb_u32_size(src_table).to_u64()
-        Instr.TableGrow { table_idx } => 2 + leb_u32_size(table_idx).to_u64()
-        Instr.TableSize { table_idx } => 2 + leb_u32_size(table_idx).to_u64()
-        Instr.TableFill { table_idx } => 2 + leb_u32_size(table_idx).to_u64()
         Instr.SimdOp { sub } => 1 + leb_u32_size(sub).to_u64()
         Instr.SimdConst { sub, .. } => 1 + leb_u32_size(sub).to_u64() + 16
         Instr.SimdLane { sub, .. } => 1 + leb_u32_size(sub).to_u64() + 1
-        Instr.SimdMem { sub, aux_idx } => {
+        Instr.SimdMem { sub, aux_idx } | Instr.SimdMemLane { sub, aux_idx } => {
             let ma = simd_mem[aux_idx.to_u64()]
-            1 + leb_u32_size(sub).to_u64() + leb_u32_size(ma.align).to_u64() + leb_u32_size(ma.offset).to_u64()
-        }
-        Instr.SimdMemLane { sub, aux_idx } => {
-            let ma = simd_mem[aux_idx.to_u64()]
-            1 + leb_u32_size(sub).to_u64() + leb_u32_size(ma.align).to_u64() + leb_u32_size(ma.offset).to_u64() + 1
+            let extra = if op is Instr.SimdMemLane { .. } { 1u64 } else { 0u64 }
+            1 + leb_u32_size(sub).to_u64() + leb_u32_size(ma.align).to_u64() + leb_u32_size(ma.offset).to_u64() + extra
         }
         _ => 1
     }

@@ -687,14 +687,6 @@ priv fn cands_canonically_eq(m: Module, a: OutlineCand, b: OutlineCand) -> bool 
     ranges_canonically_eq(m, a.func_di, a.start, a.end, b.func_di, b.start, b.end)
 }
 
-@derive(Copy)
-priv struct SiteReplacement {
-    func_di: u32
-    start: u32
-    end: u32
-    helper_func_idx: u32
-}
-
 priv fn run_outline_round(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs == 0 {
@@ -874,9 +866,13 @@ priv fn run_outline_round(mut m: Module) -> bool {
     let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
     for _ in 0..total_pcs { pc_used.push(false) }
 
-    // Per-function list of accepted replacements
-    let per_func_sites: Vec<Vec<SiteReplacement>> = Vec.with_capacity<Vec<SiteReplacement>>(n_funcs)
-    for _ in 0..n_funcs { per_func_sites.push([]) }
+    // Flat global site arrays (zero Vec<Vec<SiteReplacement>> monomorphizations!)
+    let s_key: Vec<u64> = []
+    let s_end: Vec<u32> = []
+    let s_hidx: Vec<u32> = []
+    let s_flags: Vec<u32> = []
+    let s_c0: Vec<Instr> = []
+    let s_c1: Vec<Instr> = []
 
     let extracted: u32 = 0
     let max_helpers: u32 = 72
@@ -910,7 +906,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
         let site_b = rep.n_params.to_u64() * 2 + actual_call_sz
         let helper_b = raw_b + 7
         let min_sav2: u64 = if extracted >= 48 {
-            // Beyond top 48 helpers, only allow very high-ROI outlines (zero Brotli penalty!)
             if rep.n_params <= 1 { 80 } else { 160 }
         } else if rep.n_params <= 1 {
             if k >= 5 { 34 } else { 44 }
@@ -943,19 +938,18 @@ priv fn run_outline_round(mut m: Module) -> bool {
         h_code.push(Instr.End)
         push_outlined_helper(mut m, move param_vts, move res_vts, move h_code)
 
-        // Mark PCs used and record replacements per function
         for ai in 0..avail.len() {
             let c = cands[avail[ai].to_u64()]
             let base = func_offsets[c.func_di.to_u64()]
             for pc in c.start.to_u64()..c.end.to_u64() {
                 pc_used[base + pc] = true
             }
-            per_func_sites[c.func_di.to_u64()].push(SiteReplacement {
-                func_di: c.func_di
-                start: c.start
-                end: c.end
-                helper_func_idx: helper_idx
-            })
+            s_key.push((c.func_di.to_u64() << 32) | c.start.to_u64())
+            s_end.push(c.end)
+            s_hidx.push(helper_idx)
+            s_flags.push(1)
+            s_c0.push(Instr.Nop)
+            s_c1.push(Instr.Nop)
         }
         extracted += 1
     }
@@ -964,7 +958,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
         return false
     }
 
-    rewrite_outlined_sites(mut m, n_funcs, per_func_sites)
+    rewrite_flat_sites(mut m, s_key, s_end, s_hidx, s_flags, s_c0, s_c1)
     true
 }
 
@@ -999,26 +993,44 @@ priv fn emit_site_first_locals(old_code: Vec<Instr>, start: u64, end: u64, mut n
     }
 }
 
-priv fn rewrite_outlined_sites(mut m: Module, n_funcs: u64, per_func_sites: Vec<Vec<SiteReplacement>>) {
-    for fi in 0..n_funcs {
-        let sites = per_func_sites[fi]
-        if sites.is_empty() { continue }
-        let s_keys: Vec<u64> = Vec.with_capacity<u64>(sites.len())
-        for i in 0..sites.len() { s_keys.push(sites[i].start.to_u64()) }
-        let s_order = sort_indices_asc_u64(s_keys)
-
+// Unified flat-array site rewriter shared by ALL 3 outliners (zero Vec<Vec<Struct>>!):
+//   s_flags bits: 1 = emit_first_locals, 2 = emit c0, 4 = emit c1, 8 = emit trailing Unreachable
+priv fn rewrite_flat_sites(
+    mut m: Module,
+    s_key: Vec<u64>,
+    s_end: Vec<u32>,
+    s_hidx: Vec<u32>,
+    s_flags: Vec<u32>,
+    s_c0: Vec<Instr>,
+    s_c1: Vec<Instr>,
+) {
+    if s_key.is_empty() { return () }
+    let ord = sort_indices_asc_u64(s_key)
+    let cur: u64 = 0
+    while cur < ord.len() {
+        let fi = s_key[ord[cur].to_u64()] >> 32
+        let grp_end = cur + 1
+        while grp_end < ord.len() && (s_key[ord[grp_end].to_u64()] >> 32) == fi {
+            grp_end += 1
+        }
         let old_code = m.funcs[fi].code
         let clen = old_code.len()
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let pc: u64 = 0
-        let si: u64 = 0
+        let si = cur
         while pc < clen {
-            if si < s_order.len() {
-                let site = sites[s_order[si].to_u64()]
-                if pc == site.start.to_u64() {
-                    emit_site_first_locals(old_code, site.start.to_u64(), site.end.to_u64(), mut new_code)
-                    new_code.push(Instr.Call { func_idx: site.helper_func_idx })
-                    pc = site.end.to_u64()
+            if si < grp_end {
+                let k = ord[si].to_u64()
+                let st = s_key[k] & 0xFFFF_FFFFu64
+                if pc == st {
+                    let en = s_end[k].to_u64()
+                    let fl = s_flags[k]
+                    if (fl & 1) != 0 { emit_site_first_locals(old_code, st, en, mut new_code) }
+                    if (fl & 2) != 0 { new_code.push(s_c0[k]) }
+                    if (fl & 4) != 0 { new_code.push(s_c1[k]) }
+                    new_code.push(Instr.Call { func_idx: s_hidx[k] })
+                    if (fl & 8) != 0 { new_code.push(Instr.Unreachable) }
+                    pc = en
                     si += 1
                     continue
                 }
@@ -1027,6 +1039,7 @@ priv fn rewrite_outlined_sites(mut m: Module, n_funcs: u64, per_func_sites: Vec<
             pc += 1
         }
         m.funcs[fi].code = move new_code
+        cur = grp_end
     }
 }
 
@@ -1076,18 +1089,6 @@ priv struct TrapSite {
     vt1: ValType
     spec_hash: u64   // hash of (is_if, trap_idx, n_consts, c0, vt1) for file-hash specialized helper
     gen_hash: u64    // hash of (is_if, trap_idx, n_consts, vt0, vt1) for generic trap helper
-}
-
-@derive(Copy)
-priv struct TrapSiteRepl {
-    start: u32
-    end: u32
-    helper_idx: u32
-    drop_c0: bool
-    is_if: bool
-    n_consts: u8
-    c0: Instr
-    c1: Instr
 }
 
 priv fn trap_site_spec_eq(a: TrapSite, b: TrapSite) -> bool {
@@ -1208,8 +1209,12 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
 
     let site_used: Vec<bool> = Vec.with_capacity<bool>(sites.len())
     for _ in 0..sites.len() { site_used.push(false) }
-    let per_func: Vec<Vec<TrapSiteRepl>> = Vec.with_capacity<Vec<TrapSiteRepl>>(n_funcs)
-    for _ in 0..n_funcs { per_func.push([]) }
+    let t_key: Vec<u64> = []
+    let t_end: Vec<u32> = []
+    let t_hidx: Vec<u32> = []
+    let t_flags: Vec<u32> = []
+    let t_c0: Vec<Instr> = []
+    let t_c1: Vec<Instr> = []
 
     let helpers_added: u32 = 0
 
@@ -1276,16 +1281,13 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                         let si = grp[gi]
                         site_used[si] = true
                         let s = sites[si]
-                        per_func[s.func_di.to_u64()].push(TrapSiteRepl {
-                            start: s.start
-                            end: s.end
-                            helper_idx
-                            drop_c0: true
-                            is_if: s.is_if
-                            n_consts: s.n_consts
-                            c0: s.c0
-                            c1: s.c1
-                        })
+                        let fl: u32 = (if s.n_consts >= 2 { 4u32 } else { 0u32 }) | (if !s.is_if { 8u32 } else { 0u32 })
+                        t_key.push((s.func_di.to_u64() << 32) | s.start.to_u64())
+                        t_end.push(s.end)
+                        t_hidx.push(helper_idx)
+                        t_flags.push(fl)
+                        t_c0.push(s.c0)
+                        t_c1.push(s.c1)
                     }
                     helpers_added += 1
                 }
@@ -1350,16 +1352,13 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                             let si = grp[gi]
                             site_used[si] = true
                             let s = sites[si]
-                            per_func[s.func_di.to_u64()].push(TrapSiteRepl {
-                                start: s.start
-                                end: s.end
-                                helper_idx
-                                drop_c0: false
-                                is_if: true
-                                n_consts: s.n_consts
-                                c0: s.c0
-                                c1: s.c1
-                            })
+                            let fl: u32 = (if s.n_consts >= 1 { 2u32 } else { 0u32 }) | (if s.n_consts >= 2 { 4u32 } else { 0u32 })
+                            t_key.push((s.func_di.to_u64() << 32) | s.start.to_u64())
+                            t_end.push(s.end)
+                            t_hidx.push(helper_idx)
+                            t_flags.push(fl)
+                            t_c0.push(s.c0)
+                            t_c1.push(s.c1)
                         }
                         helpers_added += 1
                     }
@@ -1370,39 +1369,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
     }
 
     if helpers_added == 0 { return false }
-
-    // Rewrite affected functions cleanly in ascending PC order
-    for fi in 0..n_funcs {
-        let repls = per_func[fi]
-        if repls.is_empty() { continue }
-        let sk: Vec<u64> = Vec.with_capacity<u64>(repls.len())
-        for i in 0..repls.len() { sk.push(repls[i].start.to_u64()) }
-        let ord = sort_indices_asc_u64(sk)
-
-        let old_code = m.funcs[fi].code
-        let clen = old_code.len()
-        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
-        let pc: u64 = 0
-        let ri: u64 = 0
-        while pc < clen {
-            if ri < ord.len() {
-                let r = repls[ord[ri].to_u64()]
-                if pc == r.start.to_u64() {
-                    if !r.drop_c0 && r.n_consts >= 1 { new_code.push(r.c0) }
-                    if r.n_consts >= 2 { new_code.push(r.c1) }
-                    new_code.push(Instr.Call { func_idx: r.helper_idx })
-                    if !r.is_if { new_code.push(Instr.Unreachable) }
-                    pc = r.end.to_u64()
-                    ri += 1
-                    continue
-                }
-            }
-            new_code.push(old_code[pc])
-            pc += 1
-        }
-        m.funcs[fi].code = move new_code
-    }
-
+    rewrite_flat_sites(mut m, t_key, t_end, t_hidx, t_flags, t_c0, t_c1)
     true
 }
 
@@ -1678,16 +1645,6 @@ priv fn sa_find_balanced_prefix(
     (best_len, best_has_ret, best_ret_vt, best_bytes)
 }
 
-@derive(Copy)
-priv struct SaSiteRepl {
-    start: u32
-    end: u32
-    helper_idx: u32
-    n_cparams: u8
-    c0: Instr
-    c1: Instr
-}
-
 priv fn sa_ops_eq_wildcard(a: Instr, b: Instr) -> bool {
     match a {
         Instr.I32Const { .. } => b is Instr.I32Const { .. }
@@ -1804,8 +1761,12 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
     let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
     for _ in 0..total_pcs { pc_used.push(false) }
 
-    let per_func: Vec<Vec<SaSiteRepl>> = Vec.with_capacity<Vec<SaSiteRepl>>(n_funcs)
-    for _ in 0..n_funcs { per_func.push([]) }
+    let sa_key: Vec<u64> = []
+    let sa_end: Vec<u32> = []
+    let sa_hidx: Vec<u32> = []
+    let sa_flags: Vec<u32> = []
+    let sa_c0: Vec<Instr> = []
+    let sa_c1: Vec<Instr> = []
 
     let extracted: u32 = 0
     let max_ext: u32 = 36
@@ -1918,16 +1879,19 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
         }
 
         // Strict Brotli-aware profit check!
+        // Require >= 4 occurrences whenever any parameter/wildcard is passed so 3x helpers
+        // never fragment Brotli-11 LZ77 windows on medium modules like bloodquake!
+        let tot_params = rep_locs.len() + n_cparams.to_u64()
+        if k < 4 && (tot_params >= 2 || n_cparams >= 1) { continue }
         let helper_idx = num_imp + m.funcs.len().to_u32()
         let call_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
-        let tot_params = rep_locs.len() + n_cparams.to_u64()
         let extra_c_b: u64 = if n_cparams == 0 { 0 } else if n_cparams == 1 { 3 } else { 6 }
         let site_b = rep_locs.len() * 2 + extra_c_b + call_sz
         let helper_b = raw_b + 8
         let min_sav: u64 = if tot_params <= 1 {
             if k >= 4 { 56 } else { 120 }
         } else {
-            if k >= 4 { 116 } else { 176 }
+            116
         }
         if k * raw_b <= k * site_b + helper_b + min_sav { continue }
 
@@ -1970,52 +1934,19 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
             let oc = m.funcs[ofi].code
             let c0 = if n_cparams >= 1 { oc[opc + diff_off0] } else { Instr.Nop }
             let c1 = if n_cparams >= 2 { oc[opc + diff_off1] } else { Instr.Nop }
-            per_func[ofi].push(SaSiteRepl {
-                start: opc.to_u32()
-                end: (opc + blen).to_u32()
-                helper_idx
-                n_cparams
-                c0
-                c1
-            })
+            let fl: u32 = 1u32 | (if n_cparams >= 1 { 2u32 } else { 0u32 }) | (if n_cparams >= 2 { 4u32 } else { 0u32 })
+            sa_key.push((ofi << 32) | opc)
+            sa_end.push((opc + blen).to_u32())
+            sa_hidx.push(helper_idx)
+            sa_flags.push(fl)
+            sa_c0.push(c0)
+            sa_c1.push(c1)
         }
         extracted += 1
     }
 
     if extracted == 0 { return false }
-
-    // Rewrite affected functions cleanly
-    for fi in 0..n_funcs {
-        let sites = per_func[fi]
-        if sites.is_empty() { continue }
-        let sk: Vec<u64> = Vec.with_capacity<u64>(sites.len())
-        for i in 0..sites.len() { sk.push(sites[i].start.to_u64()) }
-        let ord = sort_indices_asc_u64(sk)
-
-        let old_code = m.funcs[fi].code
-        let clen = old_code.len()
-        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
-        let pc: u64 = 0
-        let si: u64 = 0
-        while pc < clen {
-            if si < ord.len() {
-                let s = sites[ord[si].to_u64()]
-                if pc == s.start.to_u64() {
-                    emit_site_first_locals(old_code, s.start.to_u64(), s.end.to_u64(), mut new_code)
-                    if s.n_cparams >= 1 { new_code.push(s.c0) }
-                    if s.n_cparams >= 2 { new_code.push(s.c1) }
-                    new_code.push(Instr.Call { func_idx: s.helper_idx })
-                    pc = s.end.to_u64()
-                    si += 1
-                    continue
-                }
-            }
-            new_code.push(old_code[pc])
-            pc += 1
-        }
-        m.funcs[fi].code = move new_code
-    }
-
+    rewrite_flat_sites(mut m, sa_key, sa_end, sa_hidx, sa_flags, sa_c0, sa_c1)
     true
 }
 

@@ -18,7 +18,7 @@ pub fn inspect_wasm(bytes: Vec<u8>, emit_wat: bool) -> InspectReport {
 }
 
 pub fn inspect_wasm_json(bytes: Vec<u8>, emit_wat: bool) -> str {
-    std.json.encode(build_inspect_report(bytes, emit_wat))
+    encode_inspect_report_json(build_inspect_report(bytes, emit_wat))
 }
 
 pub fn disassemble_wasm_wat(bytes: Vec<u8>, max_funcs: u32, max_lines: u32) -> str fails { DecodeError } {

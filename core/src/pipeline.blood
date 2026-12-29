@@ -5,7 +5,7 @@ namespace bloodywasm_opt
 // Pure Blood, Zero Unsafe, 100% Deterministic.
 // ============================================================================
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum OptLevel {
     O0
     O1
@@ -371,7 +371,7 @@ priv fn run_one_iteration(
 priv fn finalize_opt_result(move rep: OptReport, move bytes: Vec<u8>, encode_json: bool) -> OptResult {
     let ok = rep.ok
     let err = rep.error.clone()
-    let rj = if encode_json { std.json.encode(rep) } else { "" }
+    let rj = if encode_json { encode_opt_report_json(rep) } else { "" }
     OptResult {
         ok
         error: err

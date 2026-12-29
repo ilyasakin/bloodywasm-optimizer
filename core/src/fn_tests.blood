@@ -2306,3 +2306,118 @@ test "overdrive_v7_souper_aegraph_brtable_pgo" {
     assert m_ord.funcs[0].code[1] == (Instr.I32Const { v: 1 })
     assert m_ord.funcs[0].code[2] == Instr.I32Add
 }
+
+test "overdrive_v8_scev_simd_brtable" {
+    // 1. SCEV Range-Proven BCE (100% sound WITHOUT --traps-never-happen, `bloodpsx #3637` shape):
+    //    `loop { base + iv >=_u len -> br_if 1; ...; iv = iv + 1; iv != 127; br_if 0 }`
+    //    -> versions loop with pure pre-loop guard and deletes in-loop `i64.ge_u; br_if` in fast path!
+    let m_scev = make_test_module([ValType.I64, ValType.I64, ValType.I64], [ValType.I64], [], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Add
+        Instr.LocalGet { idx: 2 }
+        Instr.I64GeU
+        Instr.BrIf { depth: 1 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Const { v: 1 }
+        Instr.I64Add
+        Instr.LocalTee { idx: 1 }
+        Instr.I64Const { v: 127 }
+        Instr.I64Ne
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.End
+        Instr.LocalGet { idx: 1 }
+        Instr.End
+    ])
+    assert pass_souper_dataflow(mut m_scev, OptLevel.O3)
+    let has_if = for op in m_scev.funcs[0].code {
+        if op == (Instr.If { bt: BlockType.Empty }) { break true }
+    } else { false }
+    assert has_if
+    // Idempotency: second call must NOT re-version the fast or slow loop!
+    assert !pass_souper_dataflow(mut m_scev, OptLevel.O3)
+
+    // 2. SIMD128 Counted In-Place 2-Unrolled Map Loop Vectorizer (`bloodquake #205` 56,320-pixel loop!):
+    let m_simd = make_test_module([ValType.I32, ValType.I64], [], [ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty }
+        Instr.LocalGet { idx: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Load { align: 0, offset: 0 }
+        Instr.I32Const { v: -16777216 }
+        Instr.I32Or
+        Instr.I32Store { align: 0, offset: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 4 }
+        Instr.I32Add
+        Instr.LocalTee { idx: 2 }
+        Instr.LocalGet { idx: 2 }
+        Instr.I32Load { align: 0, offset: 0 }
+        Instr.I32Const { v: -16777216 }
+        Instr.I32Or
+        Instr.I32Store { align: 0, offset: 0 }
+        Instr.LocalGet { idx: 0 }
+        Instr.I32Const { v: 8 }
+        Instr.I32Add
+        Instr.LocalSet { idx: 0 }
+        Instr.LocalGet { idx: 1 }
+        Instr.I64Const { v: -2 }
+        Instr.I64Add
+        Instr.LocalTee { idx: 1 }
+        Instr.I64Eqz
+        Instr.I32Eqz
+        Instr.BrIf { depth: 0 }
+        Instr.End
+        Instr.End
+    ])
+    assert pass_loop_sroa_and_simd(mut m_simd, OptLevel.O3)
+    let has_v128_or = for op in m_simd.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_V128_OR }) { break true }
+    } else { false }
+    assert has_v128_or
+    // Idempotency: second call returns false!
+    assert !pass_loop_sroa_and_simd(mut m_simd, OptLevel.O3)
+
+    // 3. Page-Safe Straight-Line SLP 4-Lane Constant Store Vectorizer (`i32.const 64` -> `v128.store`)!
+    let m_slp = make_test_module([], [], [], [
+        Instr.I32Const { v: 64 }
+        Instr.I32Const { v: 42 }
+        Instr.I32Store { align: 2, offset: 0 }
+        Instr.I32Const { v: 64 }
+        Instr.I32Const { v: 42 }
+        Instr.I32Store { align: 2, offset: 4 }
+        Instr.I32Const { v: 64 }
+        Instr.I32Const { v: 42 }
+        Instr.I32Store { align: 2, offset: 8 }
+        Instr.I32Const { v: 64 }
+        Instr.I32Const { v: 42 }
+        Instr.I32Store { align: 2, offset: 12 }
+        Instr.End
+    ])
+    assert pass_loop_sroa_and_simd(mut m_slp, OptLevel.O3)
+    assert m_slp.funcs[0].code.len() == 5
+    assert m_slp.funcs[0].code[2] == (Instr.SimdOp { sub: SIMD_I32X4_SPLAT })
+
+    // 4. `br_table` Constant-Index Folding & `local.tee` Constant-Tag Jump-Threading!
+    let m_brt = make_test_module([], [ValType.I32], [ValType.I32], [
+        Instr.Block { bt: BlockType.Empty }
+        Instr.Block { bt: BlockType.Empty }
+        Instr.I32Const { v: 1 }
+        Instr.LocalTee { idx: 0 }
+        Instr.BrTable { table_idx: 0, default_depth: 0 }
+        Instr.End
+        Instr.I32Const { v: 10 }
+        Instr.Return
+        Instr.End
+        Instr.LocalGet { idx: 0 }
+        Instr.End
+    ])
+    m_brt.funcs[0].br_tables.push([0u32, 1u32, 0u32])
+    assert pass_simplify_control_flow(mut m_brt, OptLevel.Oz)
+    let brt_left = for op in m_brt.funcs[0].code {
+        if op is Instr.BrTable { .. } { break true }
+    } else { false }
+    assert !brt_left
+}

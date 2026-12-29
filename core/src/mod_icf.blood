@@ -854,6 +854,7 @@ priv fn merge_similar_funcs(mut m: Module) -> bool {
                     }
                     t_code.push(Instr.Call { func_idx: actual_helper_idx })
                     t_code.push(Instr.End)
+                    let old_pgo_id = m.funcs[mdi].pgo_id
                     m.funcs[mdi] = FuncBody {
                         type_idx: old_tidx
                         locals: []
@@ -862,6 +863,7 @@ priv fn merge_similar_funcs(mut m: Module) -> bool {
                         v128_consts: []
                         simd_mem: []
                         select_types: []
+                        pgo_id: old_pgo_id
                     }
                 }
 

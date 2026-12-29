@@ -515,3 +515,38 @@ test "wasm 2.0 tail-call return_call and return_call_indirect roundtrip, wat, an
     remap_table_indices(mut m2, [2u32])
     assert m2.funcs[1].code[2] == Instr.ReturnCallIndirect { type_idx: 1, table_idx: 2 }
 }
+
+test "compact json encoders produce valid escaped json" {
+    let rep = InspectReport {
+        ok: true
+        error: ""
+        total_bytes: 42
+        type_count: 1
+        func_count: 2
+        sections: [SectionStat { id: 1, name: "type", bytes: 10, count: 1 }]
+        imports: [InspectImport { module: "env", name: "a\"b\\c\n", kind: "func" }]
+        exports: [InspectExport { name: "run", kind: "func", index: 0 }]
+        wat: "(module\n)"
+    }
+    let j1 = encode_inspect_report_json(rep)
+    assert j1.contains("\"total_bytes\":42")
+    assert j1.contains("\"name\":\"a\\\"b\\\\c\\n\"")
+    assert j1.contains("\"wat\":\"(module\\n)\"")
+
+    let orep = OptReport {
+        ok: true
+        error: ""
+        level: "Oz"
+        converge: true
+        iterations: 2
+        original_bytes: 100
+        optimized_bytes: 80
+        saved_bytes: -5
+        saved_percent_x100: -500
+        passes: [PassStat { name: "vacuum-dce", bytes_before: 100, bytes_after: 80, delta: -20, changed: true }]
+    }
+    let j2 = encode_opt_report_json(orep)
+    assert j2.contains("\"level\":\"Oz\",\"converge\":true,\"iterations\":2")
+    assert j2.contains("\"saved_bytes\":-5,\"saved_percent_x100\":-500")
+    assert j2.contains("\"delta\":-20,\"changed\":true")
+}

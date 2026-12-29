@@ -572,10 +572,287 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
     changed
 }
 
+// ============================================================================
+// Weapon V8-1: SCEV (Scalar Evolution `{init, +, 1}`) Range-Proven BCE!
+// 100% SOUND without `--traps-never-happen`: proves `iv` stays in `[iv_0, max_iv]`
+// and versions the loop with a pure 0-local pre-loop guard:
+//   `if (guard) { <fast loop with bounds check DELETED> } else { <exact slow loop> }`
+// Directly strips per-iteration bounds checks in `bloodquake`, `bloodpsx`, `bloodpdf`!
+// ============================================================================
+
+priv fn local_written_in_slice(code: Vec<Instr>, s: u64, e: u64, loc: u32, skip_pc: u64) -> bool {
+    for p in s..e {
+        if p == skip_pc { continue }
+        if code[p] == (Instr.LocalSet { idx: loc }) || code[p] == (Instr.LocalTee { idx: loc }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn souper_scev_bce_func(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 14 { return false }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 64)
+    let new_br_tables: Vec<Vec<u32>> = []
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        if code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && bmap.match_end[i] != NO_INDEX
+        {
+            let le = bmap.match_end[i].to_u64()
+            if le >= i + 12 && le - i <= 120 {
+                // Find loop back-edge `BrIf { depth: 0 }` at `le - 1` (or `le - 2` before trailing `Br`)
+                let br_pc: u64 = if code[le - 1] == (Instr.BrIf { depth: 0 }) {
+                    le - 1
+                } else if le >= i + 13 && (code[le - 1] is Instr.Br { .. }) && code[le - 2] == (Instr.BrIf { depth: 0 }) {
+                    le - 2
+                } else { 0 }
+
+                if br_pc > i + 8 {
+                    // Verify innermost (no inner Loop) and NO other branch targeting depth 0!
+                    let ok_loop = true
+                    let nd: u32 = 0
+                    for p in (i + 1)..br_pc {
+                        let op = code[p]
+                        match op {
+                            Instr.Loop { .. } => { ok_loop = false; break }
+                            Instr.Block { .. } | Instr.If { .. } => { nd += 1 }
+                            Instr.End => { if nd > 0 { nd -= 1 } }
+                            Instr.Br { depth } | Instr.BrIf { depth } => {
+                                if depth == nd { ok_loop = false; break }
+                            }
+                            Instr.BrTable { table_idx, default_depth } => {
+                                if default_depth == nd { ok_loop = false; break }
+                                let tbl = func.br_tables[table_idx.to_u64()]
+                                for j in 0..tbl.len() {
+                                    if tbl[j] == nd { ok_loop = false; break }
+                                }
+                                if !ok_loop { break }
+                            }
+                            _ => ()
+                        }
+                    }
+
+                    // Match top-of-loop bounds check right at `i + 1`:
+                    //   Form A (4 ops): `get $iv; get $len; i64.ge_u; br_if $d (>=1)`
+                    //   Form B (6 ops): `get $base; get $iv; i64.add; get $len; i64.ge_u; br_if $d (>=1)`
+                    //   Form C (7 ops): `get $base; get $iv; tee $iv_prev; i64.add; get $len; i64.ge_u; br_if $d (>=1)`
+                    let chk_end: u64 = 0
+                    let iv_l: u32 = NO_INDEX
+                    let iv_prev_l: u32 = NO_INDEX
+                    let base_l: u32 = NO_INDEX
+                    let len_l: u32 = NO_INDEX
+                    if ok_loop {
+                        if code[i + 1] is Instr.LocalGet { idx: a0 }
+                            && code[i + 2] is Instr.LocalGet { idx: a1 }
+                            && a0 != a1
+                        {
+                            if code[i + 3] == Instr.I64GeU
+                                && code[i + 4] is Instr.BrIf { depth: bd } && bd >= 1
+                            {
+                                iv_l = a0; len_l = a1; chk_end = i + 5
+                            } else if i + 6 < br_pc
+                                && code[i + 3] == Instr.I64Add
+                                && code[i + 4] is Instr.LocalGet { idx: ll }
+                                && code[i + 5] == Instr.I64GeU
+                                && code[i + 6] is Instr.BrIf { depth: bd } && bd >= 1
+                            {
+                                base_l = a0; iv_l = a1; len_l = ll; chk_end = i + 7
+                            } else if i + 7 < br_pc
+                                && code[i + 3] is Instr.LocalTee { idx: pv }
+                                && pv != a0 && pv != a1
+                                && code[i + 4] == Instr.I64Add
+                                && code[i + 5] is Instr.LocalGet { idx: ll }
+                                && code[i + 6] == Instr.I64GeU
+                                && code[i + 7] is Instr.BrIf { depth: bd } && bd >= 1
+                            {
+                                base_l = a0; iv_l = a1; iv_prev_l = pv; len_l = ll; chk_end = i + 8
+                            }
+                        }
+                    }
+
+                    // Verify `$len` and optional `$base` are loop-invariant, and `$iv_prev` written ONLY at `i + 3`!
+                    let inv_ok = chk_end > 0
+                        && !local_written_in_slice(code, i + 1, le, len_l, 0)
+                        && (base_l == NO_INDEX || (base_l != iv_l && !local_written_in_slice(code, i + 1, le, base_l, 0)))
+                        && (iv_prev_l == NO_INDEX || !local_written_in_slice(code, i + 1, le, iv_prev_l, i + 3))
+
+                    // Find the single `{init, +, 1}` increment of `$iv` at loop top-level (`nd == 0`) inside `chk_end..br_pc`
+                    let inc_pc: u64 = 0
+                    if inv_ok {
+                        let iv_writes: u32 = 0
+                        let cur_nd: u32 = 0
+                        for p in chk_end..br_pc {
+                            let op = code[p]
+                            if (op is Instr.Block { .. }) || (op is Instr.If { .. }) { cur_nd += 1 }
+                            else if op == Instr.End && cur_nd > 0 { cur_nd -= 1 }
+                            if op == (Instr.LocalSet { idx: iv_l }) || op == (Instr.LocalTee { idx: iv_l }) {
+                                iv_writes += 1
+                                if cur_nd == 0 && p >= chk_end + 3
+                                    && (code[p - 3] == (Instr.LocalGet { idx: iv_l })
+                                        || (iv_prev_l != NO_INDEX && code[p - 3] == (Instr.LocalGet { idx: iv_prev_l })))
+                                    && code[p - 2] == (Instr.I64Const { v: 1 })
+                                    && code[p - 1] == Instr.I64Add
+                                {
+                                    inc_pc = p
+                                }
+                            }
+                        }
+                        if iv_writes != 1 || inc_pc == 0 { inv_ok = false }
+                    }
+
+                    // Match exit bound right before `br_pc`:
+                    //   exit_kind 1: `get $iv_prev; get $lim; i64.lt_u` -> `iv_0 <=_u lim && lim < u64::MAX`, `max_iv = lim`
+                    //   exit_kind 2: `tee $iv; const C (>0); i64.ne`    -> `iv_0 <_u C`, `max_iv = C - 1`
+                    //   exit_kind 3: `get $cnt; const -1; add; tee $cnt; (eqz; eqz | const 0; ne)` -> `cnt > 0 && iv + (cnt-1) >= iv`, `max_iv = iv + cnt - 1`
+                    let exit_kind: u32 = 0
+                    let lim_l: u32 = NO_INDEX
+                    let lim_c: i64 = 0
+                    let cnt_l: u32 = NO_INDEX
+                    if inv_ok && br_pc >= chk_end + 4 {
+                        if iv_prev_l != NO_INDEX
+                            && code[br_pc - 3] == (Instr.LocalGet { idx: iv_prev_l })
+                            && code[br_pc - 2] is Instr.LocalGet { idx: ll }
+                            && ll != iv_l && ll != iv_prev_l
+                            && !local_written_in_slice(code, i + 1, le, ll, 0)
+                            && code[br_pc - 1] == Instr.I64LtU
+                        {
+                            exit_kind = 1; lim_l = ll
+                        } else if inc_pc == br_pc - 3
+                            && code[inc_pc] == (Instr.LocalTee { idx: iv_l })
+                            && code[br_pc - 2] is Instr.I64Const { v: cv } && cv > 0i64
+                            && code[br_pc - 1] == Instr.I64Ne
+                        {
+                            exit_kind = 2; lim_c = cv
+                        } else if br_pc >= chk_end + 6
+                            && code[br_pc - 1] == Instr.I32Eqz
+                            && code[br_pc - 2] == Instr.I64Eqz
+                            && code[br_pc - 3] is Instr.LocalTee { idx: cl }
+                            && cl != iv_l && cl != len_l && cl != base_l
+                            && code[br_pc - 4] == Instr.I64Add
+                            && code[br_pc - 5] == (Instr.I64Const { v: -1i64 })
+                            && code[br_pc - 6] == (Instr.LocalGet { idx: cl })
+                            && !local_written_in_slice(code, i + 1, le, cl, br_pc - 3)
+                        {
+                            exit_kind = 3; cnt_l = cl
+                        }
+                    }
+
+                    if exit_kind != 0 {
+                        // Emit pure 0-local guard proving every iteration is strictly `<_u len` with ZERO wrap!
+                        // Helper: push `max_iv` expression inline (at most 4 ops!)
+                        if exit_kind == 1 {
+                            // `(iv_0 <=_u lim) & (lim <_u -1)`
+                            out.push(Instr.LocalGet { idx: iv_l })
+                            out.push(Instr.LocalGet { idx: lim_l })
+                            out.push(Instr.I64LeU)
+                            out.push(Instr.LocalGet { idx: lim_l })
+                            out.push(Instr.I64Const { v: -1i64 })
+                            out.push(Instr.I64LtU)
+                            out.push(Instr.I32And)
+                        } else if exit_kind == 2 {
+                            // `iv_0 <_u C`
+                            out.push(Instr.LocalGet { idx: iv_l })
+                            out.push(Instr.I64Const { v: lim_c })
+                            out.push(Instr.I64LtU)
+                        } else {
+                            // `(cnt >_u 0) & (iv_0 + (cnt - 1) >=_u iv_0)`
+                            out.push(Instr.LocalGet { idx: cnt_l })
+                            out.push(Instr.I64Const { v: 0i64 })
+                            out.push(Instr.I64GtU)
+                            out.push(Instr.LocalGet { idx: iv_l })
+                            out.push(Instr.LocalGet { idx: cnt_l })
+                            out.push(Instr.I64Const { v: 1i64 })
+                            out.push(Instr.I64Sub)
+                            out.push(Instr.I64Add)
+                            out.push(Instr.LocalGet { idx: iv_l })
+                            out.push(Instr.I64GeU)
+                            out.push(Instr.I32And)
+                        }
+
+                        // Emit `max_iv` check against `len` (plus `base + max_iv >=_u base` when `base_l != NO_INDEX`)!
+                        if base_l != NO_INDEX {
+                            out.push(Instr.LocalGet { idx: base_l })
+                            if exit_kind == 1 { out.push(Instr.LocalGet { idx: lim_l }) }
+                            else if exit_kind == 2 { out.push(Instr.I64Const { v: lim_c - 1i64 }) }
+                            else {
+                                out.push(Instr.LocalGet { idx: iv_l })
+                                out.push(Instr.LocalGet { idx: cnt_l })
+                                out.push(Instr.I64Const { v: 1i64 })
+                                out.push(Instr.I64Sub)
+                                out.push(Instr.I64Add)
+                            }
+                            out.push(Instr.I64Add)
+                            out.push(Instr.LocalGet { idx: base_l })
+                            out.push(Instr.I64GeU)
+                            out.push(Instr.I32And)
+                            out.push(Instr.LocalGet { idx: base_l })
+                        }
+                        if exit_kind == 1 { out.push(Instr.LocalGet { idx: lim_l }) }
+                        else if exit_kind == 2 { out.push(Instr.I64Const { v: lim_c - 1i64 }) }
+                        else {
+                            out.push(Instr.LocalGet { idx: iv_l })
+                            out.push(Instr.LocalGet { idx: cnt_l })
+                            out.push(Instr.I64Const { v: 1i64 })
+                            out.push(Instr.I64Sub)
+                            out.push(Instr.I64Add)
+                        }
+                        if base_l != NO_INDEX { out.push(Instr.I64Add) }
+                        out.push(Instr.LocalGet { idx: len_l })
+                        out.push(Instr.I64LtU)
+                        out.push(Instr.I32And)
+
+                        out.push(Instr.If { bt: BlockType.Empty })
+                        // Fast loop (bounds check DELETED; preserve `iv_prev = iv` if needed!)
+                        out.push(Instr.Loop { bt: BlockType.Empty })
+                        if iv_prev_l != NO_INDEX {
+                            out.push(Instr.LocalGet { idx: iv_l })
+                            out.push(Instr.LocalSet { idx: iv_prev_l })
+                        }
+                        emit_slice_inc_br_by_nd(code, chk_end, le + 1, 1, 1, mut out, func.br_tables, mut new_br_tables)
+                        out.push(Instr.Else)
+                        emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
+                        out.push(Instr.End)
+
+                        changed = true
+                        matched = true
+                        i = le + 1
+                    }
+                }
+            }
+        }
+        if !matched {
+            let op = code[i]
+            if op is Instr.BrTable { table_idx, default_depth } {
+                let nti = new_br_tables.len().to_u32()
+                new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
+                out.push(Instr.BrTable { table_idx: nti, default_depth })
+            } else {
+                out.push(op)
+            }
+            i += 1
+        }
+    }
+
+    if changed {
+        func.code = move out
+        func.br_tables = move new_br_tables
+    }
+    changed
+}
+
 pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
     if level == OptLevel.O0 || level == OptLevel.O1 {
         return false
     }
+    let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let at = build_arity_tables(m)
     let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
     for i in 0..m.funcs.len() {
@@ -587,6 +864,7 @@ pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
         let fc = false
         if souper_demanded_bits_func(mut f) { fc = true }
         if souper_known_bits_func(mut f, param_counts[idx], at) { fc = true }
+        if speed_mode && souper_scev_bce_func(mut f) { fc = true }
         if fc { any_changed = true }
         idx += 1
     }

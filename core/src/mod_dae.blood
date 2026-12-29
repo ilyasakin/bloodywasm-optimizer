@@ -543,15 +543,9 @@ priv fn run_dae_round(mut m: Module) -> bool {
             }
         }
 
-        m.funcs[di] = FuncBody {
-            type_idx: new_type_idx
-            locals: move new_locals
-            code: move new_code
-            br_tables: move f.br_tables
-            v128_consts: move f.v128_consts
-            simd_mem: move f.simd_mem
-            select_types: move f.select_types
-        }
+        m.funcs[di].type_idx = new_type_idx
+        m.funcs[di].locals = move new_locals
+        m.funcs[di].code = move new_code
     }
 
     true

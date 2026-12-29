@@ -627,14 +627,14 @@ priv fn decode_instructions(
                     15 => Instr.TableGrow { table_idx: c.read_u32_leb(data)? }
                     16 => Instr.TableSize { table_idx: c.read_u32_leb(data)? }
                     17 => Instr.TableFill { table_idx: c.read_u32_leb(data)? }
-                    _ => fail DecodeError { message: "illegal 0xFC sub-opcode ${std.text.show(sub)}" }
+                    _ => fail DecodeError { message: "illegal 0xFC sub-opcode" }
                 }
             }
             0xFD => {
                 let sub = c.read_u32_leb(data)?
                 decode_simd_instr(mut c, data, sub, mut v128_consts, mut simd_mem)?
             }
-            _ => fail DecodeError { message: "illegal opcode ${std.text.show(byte)}" }
+            _ => fail DecodeError { message: "illegal opcode" }
         }
         ops.push(op)
     }
@@ -651,6 +651,166 @@ priv fn decode_const_expr(mut c: Cursor, data: Vec<u8>) -> Vec<Instr> fails { De
     let dummy_sm: Vec<SimdMemArg> = []
     let dummy_st: Vec<Vec<ValType>> = []
     decode_instructions(mut c, data, mut dummy_bt, mut dummy_v128, mut dummy_sm, mut dummy_st)?
+}
+
+priv fn decode_valtype_vec(mut c: Cursor, bytes: Vec<u8>) -> Vec<ValType> fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    if count.to_u64() > c.remaining() {
+        fail DecodeError { message: "unexpected end" }
+    }
+    let out = Vec.with_capacity<ValType>(count.to_u64())
+    for _ in 0..count {
+        out.push(decode_valtype(c.read_u8(bytes)?)?)
+    }
+    out
+}
+
+priv fn decode_elem_section(mut c: Cursor, bytes: Vec<u8>, mut elems: Vec<ElemSegment>) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    for _ in 0..count {
+        let flag = c.read_u32_leb(bytes)?
+        if flag > 7 {
+            fail DecodeError { message: "malformed element segment flag" }
+        }
+        let mode = if (flag & 1) == 0 {
+            ElemMode.Active
+        } else if (flag & 2) == 0 {
+            ElemMode.Passive
+        } else {
+            ElemMode.Declarative
+        }
+        let table_idx: u32 = if flag == 2 || flag == 6 { c.read_u32_leb(bytes)? } else { 0 }
+        let offset_expr: Vec<Instr> = if mode == ElemMode.Active { decode_const_expr(mut c, bytes)? } else { [] }
+        let use_exprs = (flag & 4) != 0
+        let elem_type = if flag == 0 || flag == 4 {
+            ValType.FuncRef
+        } else if use_exprs {
+            decode_reftype(c.read_u8(bytes)?)?
+        } else {
+            if c.read_u8(bytes)? != 0x00 {
+                fail DecodeError { message: "malformed elemkind" }
+            }
+            ValType.FuncRef
+        }
+        let item_count = c.read_u32_leb(bytes)?
+        let func_idxs: Vec<u32> = []
+        let init_exprs: Vec<Vec<Instr>> = []
+        if use_exprs {
+            for _ in 0..item_count {
+                init_exprs.push(decode_const_expr(mut c, bytes)?)
+            }
+        } else {
+            if item_count.to_u64() > c.remaining() {
+                fail DecodeError { message: "unexpected end" }
+            }
+            for _ in 0..item_count {
+                func_idxs.push(c.read_u32_leb(bytes)?)
+            }
+        }
+        elems.push(ElemSegment {
+            mode
+            table_idx
+            offset_expr: move offset_expr
+            elem_type
+            use_exprs
+            func_idxs: move func_idxs
+            init_exprs: move init_exprs
+        })
+    }
+}
+
+priv fn decode_code_section(
+    mut c: Cursor,
+    bytes: Vec<u8>,
+    sec_end: u64,
+    func_type_idxs: Vec<u32>,
+    mut funcs: Vec<FuncBody>,
+) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    if count.to_u64() != func_type_idxs.len() {
+        fail DecodeError { message: "function and code section have inconsistent lengths" }
+    }
+    for idx in 0..count {
+        c.end = sec_end
+        let body_size = c.read_u32_leb(bytes)?.to_u64()
+        if body_size > sec_end - c.pos {
+            fail DecodeError { message: "unexpected end of function body" }
+        }
+        let body_end = c.pos + body_size
+        c.end = body_end
+
+        let local_decl_count = c.read_u32_leb(bytes)?
+        let locals: Vec<ValType> = []
+        let total_locals: u64 = 0
+        for _ in 0..local_decl_count {
+            let n = c.read_u32_leb(bytes)?
+            let vt = decode_valtype(c.read_u8(bytes)?)?
+            total_locals += n.to_u64()
+            if total_locals > 1000000 {
+                fail DecodeError { message: "too many locals" }
+            }
+            for _ in 0..n {
+                locals.push(vt)
+            }
+        }
+        let br_tables: Vec<Vec<u32>> = []
+        let v128_consts: Vec<V128Bits> = []
+        let simd_mem: Vec<SimdMemArg> = []
+        let select_types: Vec<Vec<ValType>> = []
+        let code = decode_instructions(
+            mut c,
+            bytes,
+            mut br_tables,
+            mut v128_consts,
+            mut simd_mem,
+            mut select_types,
+        )?
+        if c.pos != body_end {
+            fail DecodeError { message: "function body size mismatch" }
+        }
+        funcs.push(FuncBody {
+            type_idx: func_type_idxs[idx.to_u64()]
+            locals: move locals
+            code: move code
+            br_tables: move br_tables
+            v128_consts: move v128_consts
+            simd_mem: move simd_mem
+            select_types: move select_types
+            pgo_id: idx
+        })
+    }
+    c.end = sec_end
+}
+
+priv fn decode_data_section(
+    mut c: Cursor,
+    bytes: Vec<u8>,
+    data_count: Option<u32>,
+    mut data: Vec<DataSegment>,
+) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    if data_count is .Some(dc) {
+        if count != dc {
+            fail DecodeError { message: "data count and data section have inconsistent lengths" }
+        }
+    }
+    for _ in 0..count {
+        let flag = c.read_u32_leb(bytes)?
+        if flag > 2 {
+            fail DecodeError { message: "malformed data segment flag" }
+        }
+        let mem_idx: u32 = if flag == 2 { c.read_u32_leb(bytes)? } else { 0 }
+        let passive = flag == 1
+        let offset_expr: Vec<Instr> = if passive { [] } else { decode_const_expr(mut c, bytes)? }
+        let len = c.read_u32_leb(bytes)?.to_u64()
+        let seg_bytes = c.read_bytes(bytes, len)?
+        data.push(DataSegment {
+            mem_idx
+            offset_expr: move offset_expr
+            bytes: move seg_bytes
+            passive
+        })
+    }
 }
 
 pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
@@ -720,22 +880,8 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
                 if tag != 0x60 {
                     fail DecodeError { message: "expected functype 0x60" }
                 }
-                let p_count = c.read_u32_leb(bytes)?
-                if p_count.to_u64() > c.remaining() {
-                    fail DecodeError { message: "unexpected end" }
-                }
-                let params = Vec.with_capacity<ValType>(p_count.to_u64())
-                for _ in 0..p_count {
-                    params.push(decode_valtype(c.read_u8(bytes)?)?)
-                }
-                let r_count = c.read_u32_leb(bytes)?
-                if r_count.to_u64() > c.remaining() {
-                    fail DecodeError { message: "unexpected end" }
-                }
-                let results = Vec.with_capacity<ValType>(r_count.to_u64())
-                for _ in 0..r_count {
-                    results.push(decode_valtype(c.read_u8(bytes)?)?)
-                }
+                let params = decode_valtype_vec(mut c, bytes)?
+                let results = decode_valtype_vec(mut c, bytes)?
                 types.push(FuncType { params: move params, results: move results })
             }
         } else if sec_id == 2 {
@@ -796,167 +942,14 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
         } else if sec_id == 8 {
             start = .Some(c.read_u32_leb(bytes)?)
         } else if sec_id == 9 {
-            let count = c.read_u32_leb(bytes)?
-            for _ in 0..count {
-                let flag = c.read_u32_leb(bytes)?
-                if flag > 7 {
-                    fail DecodeError { message: "malformed element segment flag" }
-                }
-                let mode = if (flag & 1) == 0 {
-                    ElemMode.Active
-                } else if (flag & 2) == 0 {
-                    ElemMode.Passive
-                } else {
-                    ElemMode.Declarative
-                }
-                let table_idx: u32 = if flag == 2 || flag == 6 {
-                    c.read_u32_leb(bytes)?
-                } else {
-                    0
-                }
-                let offset_expr: Vec<Instr> = if mode == ElemMode.Active {
-                    decode_const_expr(mut c, bytes)?
-                } else {
-                    []
-                }
-                let use_exprs = (flag & 4) != 0
-                let elem_type = if flag == 0 || flag == 4 {
-                    ValType.FuncRef
-                } else if use_exprs {
-                    decode_reftype(c.read_u8(bytes)?)?
-                } else {
-                    let elemkind = c.read_u8(bytes)?
-                    if elemkind != 0x00 {
-                        fail DecodeError { message: "malformed elemkind" }
-                    }
-                    ValType.FuncRef
-                }
-                let item_count = c.read_u32_leb(bytes)?
-                let func_idxs: Vec<u32> = []
-                let init_exprs: Vec<Vec<Instr>> = []
-                if use_exprs {
-                    for _ in 0..item_count {
-                        init_exprs.push(decode_const_expr(mut c, bytes)?)
-                    }
-                } else {
-                    if item_count.to_u64() > c.remaining() {
-                        fail DecodeError { message: "unexpected end" }
-                    }
-                    for _ in 0..item_count {
-                        func_idxs.push(c.read_u32_leb(bytes)?)
-                    }
-                }
-                elems.push(ElemSegment {
-                    mode
-                    table_idx
-                    offset_expr: move offset_expr
-                    elem_type
-                    use_exprs
-                    func_idxs: move func_idxs
-                    init_exprs: move init_exprs
-                })
-            }
+            decode_elem_section(mut c, bytes, mut elems)?
         } else if sec_id == 12 {
             data_count = .Some(c.read_u32_leb(bytes)?)
         } else if sec_id == 10 {
             saw_code_section = true
-            let count = c.read_u32_leb(bytes)?
-            if count.to_u64() != func_type_idxs.len() {
-                fail DecodeError { message: "function and code section have inconsistent lengths" }
-            }
-            for idx in 0..count {
-                c.end = sec_end
-                let body_size = c.read_u32_leb(bytes)?.to_u64()
-                if body_size > sec_end - c.pos {
-                    fail DecodeError { message: "unexpected end of function body" }
-                }
-                let body_end = c.pos + body_size
-                c.end = body_end
-
-                let local_decl_count = c.read_u32_leb(bytes)?
-                let locals: Vec<ValType> = []
-                let total_locals: u64 = 0
-                for _ in 0..local_decl_count {
-                    let n = c.read_u32_leb(bytes)?
-                    let vt = decode_valtype(c.read_u8(bytes)?)?
-                    total_locals += n.to_u64()
-                    if total_locals > 1000000 {
-                        fail DecodeError { message: "too many locals" }
-                    }
-                    for _ in 0..n {
-                        locals.push(vt)
-                    }
-                }
-                let br_tables: Vec<Vec<u32>> = []
-                let v128_consts: Vec<V128Bits> = []
-                let simd_mem: Vec<SimdMemArg> = []
-                let select_types: Vec<Vec<ValType>> = []
-                let code = decode_instructions(
-                    mut c,
-                    bytes,
-                    mut br_tables,
-                    mut v128_consts,
-                    mut simd_mem,
-                    mut select_types,
-                )?
-                if c.pos != body_end {
-                    fail DecodeError { message: "function body size mismatch" }
-                }
-                funcs.push(FuncBody {
-                    type_idx: func_type_idxs[idx.to_u64()]
-                    locals: move locals
-                    code: move code
-                    br_tables: move br_tables
-                    v128_consts: move v128_consts
-                    simd_mem: move simd_mem
-                    select_types: move select_types
-                    pgo_id: idx
-                })
-            }
-            c.end = sec_end
+            decode_code_section(mut c, bytes, sec_end, func_type_idxs, mut funcs)?
         } else if sec_id == 11 {
-            let count = c.read_u32_leb(bytes)?
-            if data_count is .Some(dc) {
-                if count != dc {
-                    fail DecodeError { message: "data count and data section have inconsistent lengths" }
-                }
-            }
-            for _ in 0..count {
-                let flag = c.read_u32_leb(bytes)?
-                if flag == 0 {
-                    let offset_expr = decode_const_expr(mut c, bytes)?
-                    let len = c.read_u32_leb(bytes)?.to_u64()
-                    let seg_bytes = c.read_bytes(bytes, len)?
-                    data.push(DataSegment {
-                        mem_idx: 0
-                        offset_expr: move offset_expr
-                        bytes: move seg_bytes
-                        passive: false
-                    })
-                } else if flag == 1 {
-                    let len = c.read_u32_leb(bytes)?.to_u64()
-                    let seg_bytes = c.read_bytes(bytes, len)?
-                    data.push(DataSegment {
-                        mem_idx: 0
-                        offset_expr: []
-                        bytes: move seg_bytes
-                        passive: true
-                    })
-                } else if flag == 2 {
-                    let mem_idx = c.read_u32_leb(bytes)?
-                    let offset_expr = decode_const_expr(mut c, bytes)?
-                    let len = c.read_u32_leb(bytes)?.to_u64()
-                    let seg_bytes = c.read_bytes(bytes, len)?
-                    data.push(DataSegment {
-                        mem_idx
-                        offset_expr: move offset_expr
-                        bytes: move seg_bytes
-                        passive: false
-                    })
-                } else {
-                    fail DecodeError { message: "malformed data segment flag" }
-                }
-            }
+            decode_data_section(mut c, bytes, data_count, mut data)?
         }
 
         if c.pos != sec_end {

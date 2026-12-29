@@ -179,9 +179,40 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                 out.push(op)
             }
             Instr.BrTable { table_idx, default_depth } => {
+                let was_poly = poly_stack[top_i]
                 poly_stack[top_i] = true
                 let ti = table_idx.to_u64()
                 if ti < func.br_tables.len() {
+                    let cur_depth = (kind_stack.len() - 1).to_u32()
+                    // V8-3: Constant-index `br_table` folding & `local.tee` constant-tag jump-threading!
+                    if !was_poly && !out.is_empty() {
+                        let k_const: Option<i32> = match out[out.len() - 1] {
+                            Instr.I32Const { v } => .Some(v)
+                            Instr.LocalTee { .. } => {
+                                if out.len() >= 2 && out[out.len() - 2] is Instr.I32Const { v } { .Some(v) } else { .None }
+                            }
+                            _ => .None
+                        }
+                        if k_const is .Some(kv) {
+                            let is_tee = out[out.len() - 1] is Instr.LocalTee { .. }
+                            let ku = kv.to_u32().to_u64()
+                            let tgt = if ku < func.br_tables[ti].len() { func.br_tables[ti][ku] } else { default_depth }
+                            if is_tee {
+                                if out[out.len() - 1] is Instr.LocalTee { idx: lx } {
+                                    out[out.len() - 1] = Instr.LocalSet { idx: lx }
+                                }
+                            } else {
+                                let _ = pop_c(mut out)
+                            }
+                            if tgt == cur_depth && cur_depth >= 1 {
+                                out.push(Instr.Return)
+                            } else {
+                                out.push(Instr.Br { depth: tgt })
+                            }
+                            changed = true
+                            continue
+                        }
+                    }
                     let orig_len = func.br_tables[ti].len()
                     let new_len = orig_len
                     while new_len > 0 && func.br_tables[ti][new_len - 1] == default_depth {
@@ -197,7 +228,6 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                     }
                     if new_len == 0 {
                         out.push(Instr.Drop)
-                        let cur_depth = (kind_stack.len() - 1).to_u32()
                         if default_depth == cur_depth && cur_depth >= 1 {
                             out.push(Instr.Return)
                         } else {

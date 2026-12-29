@@ -1112,3 +1112,109 @@ test "mod v7 auto-pgo instrument zero-import and bpgo binary codec roundtrip" {
     assert pgo.icp_sites[0].top1_hits == 50
     assert pgo.icp_sites[0].total_hits == 60
 }
+
+test "mod v8 pgo_id survives dae and multi-round inlining for low-entry hot loop caller" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0: leaf1
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 1: caller w/ dead arg
+    // func 0: leaf helper (called inside loop, high count)
+    let f0 = make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Add, Instr.End])
+    f0.pgo_id = 0
+    // func 1: mid helper calling leaf (inlined in Round 1 AFTER leaf inlines in Round 0!)
+    let f1 = make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 },
+        Instr.I32Const { v: 5 }, Instr.I32Mul, Instr.End
+    ])
+    f1.pgo_id = 1
+    // func 2: hot outer frame caller (entry count = 35, dead param 1 -> touched by DAE!)
+    let f2 = make_func(1, [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 1 }, Instr.LocalTee { idx: 0 },
+        Instr.I32Const { v: 100 }, Instr.I32LtS, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ])
+    f2.pgo_id = 2
+    // func 3: dead 0-count caller (must NOT receive inlining under PGO!)
+    let f3 = make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.End])
+    f3.pgo_id = 3
+    m.funcs.push(move f0)
+    m.funcs.push(move f1)
+    m.funcs.push(move f2)
+    m.funcs.push(move f3)
+    m.exports.push(ExportEntry { name: "frame", kind: ExportKind.Func, index: 2 })
+    m.exports.push(ExportEntry { name: "dead", kind: ExportKind.Func, index: 3 })
+
+    let pgo = PgoProfile { func_counts: [1_000_000, 1_000_000, 35, 0], icp_sites: [], branch_counts: [] }
+    let _ = pass_dae(mut m)
+    assert m.funcs[2].pgo_id == 2
+    let ch = pass_inlining_with_pgo(mut m, OptLevel.O3, pgo)
+    assert ch
+    // Hot frame caller (count=35) must STILL have pgo_id=2 and ZERO remaining calls!
+    let frame_idx = m.exports[0].index.to_u64()
+    assert m.funcs[frame_idx].pgo_id == 2
+    let frame_calls: u32 = 0
+    for pc in 0..m.funcs[frame_idx].code.len() {
+        if m.funcs[frame_idx].code[pc] is Instr.Call { .. } { frame_calls += 1 }
+    }
+    assert frame_calls == 0
+    // Dead 0-count caller must NOT have had func 0 inlined!
+    let dead_idx = m.exports[1].index.to_u64()
+    let dead_calls: u32 = 0
+    for pc in 0..m.funcs[dead_idx].code.len() {
+        if m.funcs[dead_idx].code[pc] is Instr.Call { .. } { dead_calls += 1 }
+    }
+    assert dead_calls == 1
+}
+
+test "mod v8 oz small-module folds large single-use helper with zero duplication" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // func 0: 120-op single-use internal helper
+    let body: Vec<Instr> = [Instr.LocalGet { idx: 0 }]
+    for _ in 0..59 {
+        body.push(Instr.I32Const { v: 1 })
+        body.push(Instr.I32Add)
+    }
+    body.push(Instr.End)
+    m.funcs.push(make_func(0, [], move body))
+    // func 1: exported bench calling func 0 once
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.End]))
+    m.exports.push(ExportEntry { name: "bench", kind: ExportKind.Func, index: 1 })
+
+    let ch = pass_inlining(mut m, OptLevel.Oz)
+    assert ch
+    assert m.funcs.len() == 1
+}
+
+test "mod v8 inline skips zero-init for fresh non-loop callee locals" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // Two sequential single-use helpers whose non-param local 1 is read before write (not def_init)
+    m.funcs.push(make_func(0, [ValType.I32], [
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Add, Instr.End
+    ]))
+    m.funcs.push(make_func(0, [ValType.I32], [
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Sub, Instr.End
+    ]))
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 },
+        Instr.Call { func_idx: 1 }, Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "top", kind: ExportKind.Func, index: 2 })
+
+    let ch = pass_inlining(mut m, OptLevel.Oz)
+    assert ch
+    assert m.funcs.len() == 1
+    // Neither inlined helper at loop_depth==0 should emit `i32.const 0; local.set`!
+    let zero_sets: u32 = 0
+    let code = m.funcs[0].code
+    for pc in 1..code.len() {
+        if code[pc - 1] == (Instr.I32Const { v: 0 }) && (code[pc] is Instr.LocalSet { .. }) {
+            zero_sets += 1
+        }
+    }
+    assert zero_sets == 0
+    // Both helpers got distinct fresh locals so Wasm zero-init is 100% sound!
+    assert m.funcs[0].locals.len() == 2
+}

@@ -3,41 +3,22 @@ namespace bloodywasm_opt
 // ============================================================================
 // Weapon V6-4: Meta BOLT SplitFunctions -> Wasm Hot-Cold Function Splitting
 // Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
-//
-// In `-O2`/`-O3` (runs right before `inlining`):
-//   Extracts cold `If { Empty } <body >= 10 ops ending in Unreachable> End`
-//   blocks (no Else at depth 1, <= 6 read-only live-in locals, zero local
-//   writes, zero escaping branches, zero aux-table ops) into cold noreturn
-//   helper functions appended at the module's cold tail!
-//
-// Soundness proof (Wasm Spec 3.3.8):
-//   - Inside `If { Empty }`, the body always validates with an empty stack `[]`
-//     and ends in `Unreachable` (void result).
-//   - Replacing the body with `LocalGet(orig_0)..LocalGet(orig_{k-1}); Call $cold;
-//     Unreachable` keeps ZERO extra instructions on the hot fallthrough path
-//     (`cond == 0`) while stripping 10..120 cold ops & constants out of the hot
-//     caller for V8 TurboFan / Wasmtime Cranelift register allocation & inlining!
+// Flat Vec<u32>/Vec<u64> storage (zero custom struct/Vec<Vec> monomorphizations!).
 // ============================================================================
-
-@derive(Copy)
-priv struct ColdSplitCand {
-    func_di: u32
-    body_start: u32  // first op INSIDE If(Empty)
-    body_end: u32    // index of closing End of If(Empty) (exclusive)
-    score: u64       // body_len * (1 << min(loop_depth, 4))
-}
 
 priv fn pass_hot_cold_split_scan_func(
     m: Module,
     fi: u64,
-    mut cands: Vec<ColdSplitCand>,
+    mut c_fi: Vec<u32>,
+    mut c_bs: Vec<u32>,
+    mut c_be: Vec<u32>,
+    mut c_score: Vec<u64>,
 ) {
     let code = m.funcs[fi].code
     let clen = code.len()
     if clen < 24 { return () }
     let body_lim = clen - 1
 
-    // Track enclosing block stack: kind (0=block, 1=loop, 2=if_empty) & start pc
     let stk_kind: Vec<u8> = []
     let stk_pc: Vec<u64> = []
     let stk_has_else: Vec<bool> = []
@@ -45,28 +26,15 @@ priv fn pass_hot_cold_split_scan_func(
 
     for pc in 0..body_lim {
         match code[pc] {
-            Instr.Block { .. } => {
-                stk_kind.push(0)
-                stk_pc.push(pc)
-                stk_has_else.push(false)
-            }
-            Instr.Loop { .. } => {
-                stk_kind.push(1)
-                stk_pc.push(pc)
-                stk_has_else.push(false)
-                loop_depth += 1
-            }
+            Instr.Block { .. } => { stk_kind.push(0); stk_pc.push(pc); stk_has_else.push(false) }
+            Instr.Loop { .. } => { stk_kind.push(1); stk_pc.push(pc); stk_has_else.push(false); loop_depth += 1 }
             Instr.If { bt } => {
-                let k: u8 = if bt == BlockType.Empty { 2 } else { 0 }
-                stk_kind.push(k)
+                stk_kind.push(if bt == BlockType.Empty { 2 } else { 0 })
                 stk_pc.push(pc)
                 stk_has_else.push(false)
             }
             Instr.Else => {
-                if !stk_has_else.is_empty() {
-                    let top = stk_has_else.len() - 1
-                    stk_has_else[top] = true
-                }
+                if !stk_has_else.is_empty() { stk_has_else[stk_has_else.len() - 1] = true }
             }
             Instr.End => {
                 if stk_kind.is_empty() { continue }
@@ -79,58 +47,31 @@ priv fn pass_hot_cold_split_scan_func(
                 let bs = s + 1
                 let be = pc
                 let blen = be - bs
-                if blen < 10 || blen > 120 { continue }
-                if code[be - 1] != Instr.Unreachable { continue }
+                if blen < 10 || blen > 120 || code[be - 1] != Instr.Unreachable { continue }
 
-                // Verify body is strictly self-contained (no writes, no escaping branches, <= 6 locals)
                 let locs: Vec<u32> = []
                 let inner_d: u32 = 0
                 let ok = for kpc in bs..be {
                     let op = code[kpc]
                     match op {
-                        Instr.Block { bt } => {
-                            if bt is BlockType.TypeIdx { .. } { break false }
-                            inner_d += 1
-                        }
-                        Instr.Loop { bt } => {
-                            if bt is BlockType.TypeIdx { .. } { break false }
-                            inner_d += 1
-                        }
-                        Instr.If { bt } => {
-                            if bt is BlockType.TypeIdx { .. } { break false }
-                            inner_d += 1
-                        }
-                        Instr.End => {
-                            if inner_d > 0 { inner_d -= 1 }
-                        }
-                        Instr.Br { depth } => {
-                            if depth >= inner_d { break false }
-                        }
-                        Instr.BrIf { depth } => {
-                            if depth >= inner_d { break false }
-                        }
+                        Instr.Block { bt } => { if bt is BlockType.TypeIdx { .. } { break false }; inner_d += 1 }
+                        Instr.Loop { bt } => { if bt is BlockType.TypeIdx { .. } { break false }; inner_d += 1 }
+                        Instr.If { bt } => { if bt is BlockType.TypeIdx { .. } { break false }; inner_d += 1 }
+                        Instr.End => { if inner_d > 0 { inner_d -= 1 } }
+                        Instr.Br { depth } => { if depth >= inner_d { break false } }
+                        Instr.BrIf { depth } => { if depth >= inner_d { break false } }
                         Instr.LocalGet { idx } => {
-                            let found = for li in 0..locs.len() {
-                                if locs[li] == idx { break true }
-                            } else {
-                                false
-                            }
+                            let found = for li in 0..locs.len() { if locs[li] == idx { break true } } else { false }
                             if !found {
-                                if locs.len() >= 6 { break false }
-                                if m.local_type(fi, idx) is .None { break false }
+                                if locs.len() >= 6 || m.local_type(fi, idx) is .None { break false }
                                 locs.push(idx)
                             }
                         }
-                        Instr.LocalSet { .. } => break false
-                        Instr.LocalTee { .. } => break false
-                        Instr.Return => break false
-                        Instr.ReturnCall { .. } => break false
-                        Instr.ReturnCallIndirect { .. } => break false
-                        Instr.BrTable { .. } => break false
-                        Instr.SimdConst { .. } => break false
-                        Instr.SimdMem { .. } => break false
-                        Instr.SimdMemLane { .. } => break false
-                        Instr.SelectTyped { .. } => break false
+                        Instr.LocalSet { .. } | Instr.LocalTee { .. } | Instr.Return
+                        | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+                        | Instr.BrTable { .. } | Instr.SimdConst { .. }
+                        | Instr.SimdMem { .. } | Instr.SimdMemLane { .. }
+                        | Instr.SelectTyped { .. } => break false
                         _ => ()
                     }
                 } else {
@@ -139,13 +80,10 @@ priv fn pass_hot_cold_split_scan_func(
 
                 if ok && blen > locs.len() + 4 {
                     let sh: u32 = if loop_depth > 4 { 4 } else { loop_depth }
-                    let sc = blen * (1u64 << sh.to_u64())
-                    cands.push(ColdSplitCand {
-                        func_di: fi.to_u32()
-                        body_start: bs.to_u32()
-                        body_end: be.to_u32()
-                        score: sc
-                    })
+                    c_fi.push(fi.to_u32())
+                    c_bs.push(bs.to_u32())
+                    c_be.push(be.to_u32())
+                    c_score.push(blen * (1u64 << sh.to_u64()))
                 }
             }
             _ => ()
@@ -162,9 +100,12 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
     let num_imp = m.num_imported_funcs()
     let has_pgo = !pgo.func_counts.is_empty()
 
-    let cands: Vec<ColdSplitCand> = []
+    let c_fi: Vec<u32> = []
+    let c_bs: Vec<u32> = []
+    let c_be: Vec<u32> = []
+    let c_score: Vec<u64> = []
+
     for fi in 0..n_funcs {
-        // Under PGO, skip functions that had 0 runtime calls (already cold!)
         let pgo_fc: u64 = if has_pgo {
             match pgo_func_count(m.funcs[fi], pgo) {
                 .Some(c) => c
@@ -175,70 +116,61 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
         }
         if has_pgo && pgo_fc == 0 { continue }
         if m.funcs[fi].code.len() >= 32 {
-            let before_n = cands.len()
-            pass_hot_cold_split_scan_func(m, fi, mut cands)
+            let before_n = c_score.len()
+            pass_hot_cold_split_scan_func(m, fi, mut c_fi, mut c_bs, mut c_be, mut c_score)
             if has_pgo {
                 let fc = if pgo_fc > 65536u64 { 65536u64 } else { pgo_fc }
-                for ci in before_n..cands.len() {
-                    cands[ci].score = cands[ci].score * fc
+                for ci in before_n..c_score.len() {
+                    c_score[ci] = c_score[ci] * fc
                 }
             }
         }
     }
-    if cands.is_empty() { return false }
+    if c_score.is_empty() { return false }
 
-    // Pick up to 64 highest-impact non-overlapping cold splits (prioritizing hot loops!)
-    let scores: Vec<u64> = Vec.with_capacity<u64>(cands.len())
-    for i in 0..cands.len() { scores.push(cands[i].score) }
-    let ord = sort_indices_desc_u64(scores)
+    // Pick up to 64 highest-impact non-overlapping cold splits (flat global arrays, zero Vec<Vec>!)
+    let ord = sort_indices_desc_u64(c_score)
+    let sp_key: Vec<u64> = [] // (fi << 32) | bs
+    let sp_be: Vec<u32> = []
+    let sp_hidx: Vec<u32> = []
 
-    let per_func: Vec<Vec<(u32, u32, u32)>> = Vec.with_capacity<Vec<(u32, u32, u32)>>(n_funcs)
-    for _ in 0..n_funcs { per_func.push([]) }
-
-    let split_cnt: u32 = 0
     for oi in 0..ord.len() {
-        if split_cnt >= 64 { break }
-        let c = cands[ord[oi].to_u64()]
-        let fi = c.func_di.to_u64()
+        if sp_key.len() >= 64 { break }
+        let idx = ord[oi].to_u64()
+        let fi = c_fi[idx].to_u64()
+        let bs = c_bs[idx]
+        let be = c_be[idx]
 
-        // Ensure non-overlapping with any already-chosen split in this function
-        let overlaps = for ei in 0..per_func[fi].len() {
-            let (es, ee, _) = per_func[fi][ei]
-            if c.body_start < ee && es < c.body_end { break true }
+        let overlaps = for ei in 0..sp_key.len() {
+            if (sp_key[ei] >> 32) == fi {
+                let es = (sp_key[ei] & 0xFFFF_FFFFu64).to_u32()
+                if bs < sp_be[ei] && es < be { break true }
+            }
         } else {
             false
         }
         if overlaps { continue }
 
-        // Extract live-in locals & build cold noreturn helper function
         let orig_code = m.funcs[fi].code
         let locs: Vec<u32> = []
         let param_vts: Vec<ValType> = []
-        for pc in c.body_start.to_u64()..c.body_end.to_u64() {
-            if orig_code[pc] is Instr.LocalGet { idx } {
-                let exists = for li in 0..locs.len() {
-                    if locs[li] == idx { break true }
-                } else {
-                    false
-                }
+        for pc in bs.to_u64()..be.to_u64() {
+            if orig_code[pc] is Instr.LocalGet { idx: lidx } {
+                let exists = for li in 0..locs.len() { if locs[li] == lidx { break true } } else { false }
                 if !exists {
-                    locs.push(idx)
-                    if m.local_type(fi, idx) is .Some(vt) {
-                        param_vts.push(vt)
-                    }
+                    locs.push(lidx)
+                    if m.local_type(fi, lidx) is .Some(vt) { param_vts.push(vt) }
                 }
             }
         }
 
-        let h_len = (c.body_end - c.body_start).to_u64()
+        let h_len = (be - bs).to_u64()
         let h_code: Vec<Instr> = Vec.with_capacity<Instr>(h_len + 1)
-        for pc in c.body_start.to_u64()..c.body_end.to_u64() {
+        for pc in bs.to_u64()..be.to_u64() {
             let op = orig_code[pc]
-            if op is Instr.LocalGet { idx } {
+            if op is Instr.LocalGet { idx: lidx } {
                 let slot: u32 = 0
-                for li in 0..locs.len() {
-                    if locs[li] == idx { slot = li.to_u32(); break }
-                }
+                for li in 0..locs.len() { if locs[li] == lidx { slot = li.to_u32(); break } }
                 h_code.push(Instr.LocalGet { idx: slot })
             } else {
                 h_code.push(op)
@@ -246,8 +178,7 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
         }
         h_code.push(Instr.End)
 
-        let empty_res: Vec<ValType> = []
-        let tidx = find_or_add_func_type(mut m, move param_vts, move empty_res)
+        let tidx = find_or_add_func_type(mut m, move param_vts, [])
         let helper_idx = num_imp + m.funcs.len().to_u32()
         m.funcs.push(FuncBody {
             type_idx: tidx
@@ -259,47 +190,47 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
             select_types: []
         })
 
-        per_func[fi].push((c.body_start, c.body_end, helper_idx))
-        split_cnt += 1
+        sp_key.push((fi << 32) | bs.to_u64())
+        sp_be.push(be)
+        sp_hidx.push(helper_idx)
     }
 
-    if split_cnt == 0 { return false }
+    if sp_key.is_empty() { return false }
 
-    // Rewrite affected functions cleanly in ascending PC order
-    for fi in 0..n_funcs {
-        let splits = per_func[fi]
-        if splits.is_empty() { continue }
-        let sk: Vec<u64> = Vec.with_capacity<u64>(splits.len())
-        for i in 0..splits.len() { sk.push(splits[i].0.to_u64()) }
-        let s_ord = sort_indices_asc_u64(sk)
+    // Sort all accepted splits globally by (fi ASC, bs ASC) and rewrite in one linear pass!
+    let s_ord = sort_indices_asc_u64(sp_key)
+    let cur: u64 = 0
+    while cur < s_ord.len() {
+        let fi = sp_key[s_ord[cur].to_u64()] >> 32
+        let grp_end = cur + 1
+        while grp_end < s_ord.len() && (sp_key[s_ord[grp_end].to_u64()] >> 32) == fi {
+            grp_end += 1
+        }
 
         let old_code = m.funcs[fi].code
         let clen = old_code.len()
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let pc: u64 = 0
-        let si: u64 = 0
+        let si = cur
         while pc < clen {
-            if si < s_ord.len() {
-                let (bs, be, hidx) = splits[s_ord[si].to_u64()]
-                if pc == bs.to_u64() {
-                    // Emit live-in LocalGets in first-seen order + Call $cold + Unreachable
+            if si < grp_end {
+                let k_i = s_ord[si].to_u64()
+                let bs = sp_key[k_i] & 0xFFFF_FFFFu64
+                if pc == bs {
+                    let be = sp_be[k_i].to_u64()
                     let seen: Vec<u32> = []
-                    for kpc in bs.to_u64()..be.to_u64() {
-                        if old_code[kpc] is Instr.LocalGet { idx } {
-                            let exists = for li in 0..seen.len() {
-                                if seen[li] == idx { break true }
-                            } else {
-                                false
-                            }
+                    for kpc in bs..be {
+                        if old_code[kpc] is Instr.LocalGet { idx: lidx } {
+                            let exists = for li in 0..seen.len() { if seen[li] == lidx { break true } } else { false }
                             if !exists {
-                                seen.push(idx)
-                                new_code.push(Instr.LocalGet { idx })
+                                seen.push(lidx)
+                                new_code.push(Instr.LocalGet { idx: lidx })
                             }
                         }
                     }
-                    new_code.push(Instr.Call { func_idx: hidx })
+                    new_code.push(Instr.Call { func_idx: sp_hidx[k_i] })
                     new_code.push(Instr.Unreachable)
-                    pc = be.to_u64()
+                    pc = be
                     si += 1
                     continue
                 }
@@ -308,6 +239,7 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
             pc += 1
         }
         m.funcs[fi].code = move new_code
+        cur = grp_end
     }
 
     true

@@ -20,14 +20,39 @@ pub const SIMD_I32X4_SPLAT: u32 = 17
 pub const SIMD_I64X2_SPLAT: u32 = 18
 pub const SIMD_F32X4_SPLAT: u32 = 19
 pub const SIMD_F64X2_SPLAT: u32 = 20
+pub const SIMD_I32X4_EXTRACT_LANE: u32 = 27
+pub const SIMD_I32X4_REPLACE_LANE: u32 = 28
+pub const SIMD_F32X4_EXTRACT_LANE: u32 = 31
+pub const SIMD_F32X4_REPLACE_LANE: u32 = 32
 pub const SIMD_I8X16_EQ: u32 = 35
 pub const SIMD_F32X4_GT: u32 = 68
+pub const SIMD_V128_NOT: u32 = 77
 pub const SIMD_V128_AND: u32 = 78
 pub const SIMD_V128_OR: u32 = 80
+pub const SIMD_V128_XOR: u32 = 81
 pub const SIMD_V128_BITSELECT: u32 = 82
 pub const SIMD_V128_ANY_TRUE: u32 = 83
 pub const SIMD_I8X16_BITMASK: u32 = 100
+pub const SIMD_I32X4_NEG: u32 = 161
 pub const SIMD_I32X4_BITMASK: u32 = 164
+pub const SIMD_I32X4_SHL: u32 = 171
+pub const SIMD_I32X4_SHR_S: u32 = 172
+pub const SIMD_I32X4_SHR_U: u32 = 173
+pub const SIMD_I32X4_ADD: u32 = 174
+pub const SIMD_I32X4_SUB: u32 = 177
+pub const SIMD_I32X4_MUL: u32 = 181
+pub const SIMD_I32X4_MIN_S: u32 = 182
+pub const SIMD_I32X4_MIN_U: u32 = 183
+pub const SIMD_I32X4_MAX_S: u32 = 184
+pub const SIMD_I32X4_MAX_U: u32 = 185
+pub const SIMD_F32X4_ABS: u32 = 224
+pub const SIMD_F32X4_NEG: u32 = 225
+pub const SIMD_F32X4_SQRT: u32 = 227
+pub const SIMD_F32X4_ADD: u32 = 228
+pub const SIMD_F32X4_SUB: u32 = 229
+pub const SIMD_F32X4_MUL: u32 = 230
+pub const SIMD_F32X4_DIV: u32 = 231
+pub const SIMD_F32X4_MIN: u32 = 232
 pub const SIMD_F32X4_MAX: u32 = 233
 
 pub fn func_add_simd_mem(mut f: FuncBody, align: u32, offset: u32) -> u32 {
@@ -58,7 +83,7 @@ pub fn instr_memory_copy(dst_mem: u32, src_mem: u32) -> Instr {
     Instr.MemoryCopy { dst_mem, src_mem }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum ValType {
     I32
     I64
@@ -69,14 +94,14 @@ pub enum ValType {
     ExternRef
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum BlockType {
     Empty
     Value { vt: ValType }
     TypeIdx { idx: u32 }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct Limits {
     min: u32
     max: Option<u32>
@@ -84,13 +109,13 @@ pub struct Limits {
     memory64: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct TableType {
     elem_type: ValType
     limits: Limits
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct GlobalType {
     val_type: ValType
     mutable: bool
@@ -101,7 +126,7 @@ pub struct FuncType {
     results: Vec<ValType>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum ExportKind {
     Func
     Table
@@ -109,7 +134,7 @@ pub enum ExportKind {
     Global
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum ImportDesc {
     Func { type_idx: u32 }
     Table { tt: TableType }
@@ -135,7 +160,7 @@ pub struct GlobalDef {
     init: Vec<Instr>
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub enum ElemMode {
     Active
     Passive
@@ -165,13 +190,13 @@ pub struct CustomSection {
     after_section: u8
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct V128Bits {
     lo: u64
     hi: u64
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq)
 pub struct SimdMemArg {
     align: u32
     offset: u32

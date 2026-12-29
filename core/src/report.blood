@@ -4,7 +4,6 @@ namespace bloodywasm_opt
 // Telemetry, Inspection & Pass-by-Pass JSON Reports (Deterministic, Pure Blood)
 // ============================================================================
 
-@derive(std.Json)
 pub struct SectionStat {
     id: u8
     name: str
@@ -12,7 +11,6 @@ pub struct SectionStat {
     count: u32
 }
 
-@derive(std.Json)
 pub struct PassStat {
     name: str
     bytes_before: u64
@@ -21,21 +19,18 @@ pub struct PassStat {
     changed: bool
 }
 
-@derive(std.Json)
 pub struct InspectImport {
     module: str
     name: str
     kind: str
 }
 
-@derive(std.Json)
 pub struct InspectExport {
     name: str
     kind: str
     index: u32
 }
 
-@derive(std.Json)
 pub struct InspectReport {
     ok: bool
     error: str = ""
@@ -57,7 +52,6 @@ pub struct InspectReport {
     wat: str = ""
 }
 
-@derive(std.Json)
 pub struct OptReport {
     ok: bool
     error: str = ""
@@ -245,4 +239,187 @@ pub fn build_inspect_report(bytes: Vec<u8>, emit_wat: bool) -> InspectReport {
         exports: move exports
         wat
     }
+}
+
+// ============================================================================
+// Compact Zero-Dependency JSON Encoders (replaces heavy @derive(std.Json))
+// ============================================================================
+
+priv fn json_push_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(34u8)
+    let hex = "0123456789abcdef"
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34u8 {
+            b.push_str("\\\"")
+        } else if c == 92u8 {
+            b.push_str("\\\\")
+        } else if c == 8u8 {
+            b.push_str("\\b")
+        } else if c == 12u8 {
+            b.push_str("\\f")
+        } else if c == 10u8 {
+            b.push_str("\\n")
+        } else if c == 13u8 {
+            b.push_str("\\r")
+        } else if c == 9u8 {
+            b.push_str("\\t")
+        } else if c < 32u8 {
+            b.push_str("\\u00")
+            b.push_byte(hex.byte(((c >> 4) & 0xF).to_u64()))
+            b.push_byte(hex.byte((c & 0xF).to_u64()))
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.push_byte(34u8)
+}
+
+priv fn json_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" })
+}
+
+priv fn json_push_i64(mut b: std.bytes.Bytes, v: i64) {
+    if v < 0 {
+        b.push_byte(45u8)
+        b.push_u64((~v.to_u64()) + 1u64)
+    } else {
+        b.push_u64(v.to_u64())
+    }
+}
+
+priv fn json_push_sections(mut b: std.bytes.Bytes, secs: Vec<SectionStat>) {
+    b.push_byte(91u8)
+    for i in 0..secs.len() {
+        if i > 0 { b.push_byte(44u8) }
+        let s = secs[i]
+        b.push_str("{\"id\":")
+        b.push_u64(s.id.to_u64())
+        b.push_str(",\"name\":")
+        json_push_str(mut b, s.name)
+        b.push_str(",\"bytes\":")
+        b.push_u64(s.bytes)
+        b.push_str(",\"count\":")
+        b.push_u64(s.count.to_u64())
+        b.push_byte(125u8)
+    }
+    b.push_byte(93u8)
+}
+
+pub fn encode_inspect_report_json(rep: InspectReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_str("{\"ok\":")
+    json_push_bool(mut b, rep.ok)
+    b.push_str(",\"error\":")
+    json_push_str(mut b, rep.error)
+    b.push_str(",\"total_bytes\":")
+    b.push_u64(rep.total_bytes)
+    b.push_str(",\"type_count\":")
+    b.push_u64(rep.type_count.to_u64())
+    b.push_str(",\"import_count\":")
+    b.push_u64(rep.import_count.to_u64())
+    b.push_str(",\"func_count\":")
+    b.push_u64(rep.func_count.to_u64())
+    b.push_str(",\"table_count\":")
+    b.push_u64(rep.table_count.to_u64())
+    b.push_str(",\"memory_count\":")
+    b.push_u64(rep.memory_count.to_u64())
+    b.push_str(",\"global_count\":")
+    b.push_u64(rep.global_count.to_u64())
+    b.push_str(",\"export_count\":")
+    b.push_u64(rep.export_count.to_u64())
+    b.push_str(",\"elem_count\":")
+    b.push_u64(rep.elem_count.to_u64())
+    b.push_str(",\"data_count\":")
+    b.push_u64(rep.data_count.to_u64())
+    b.push_str(",\"custom_count\":")
+    b.push_u64(rep.custom_count.to_u64())
+    b.push_str(",\"total_instrs\":")
+    b.push_u64(rep.total_instrs)
+    b.push_str(",\"sections\":")
+    json_push_sections(mut b, rep.sections)
+    b.push_str(",\"imports\":[")
+    for i in 0..rep.imports.len() {
+        if i > 0 { b.push_byte(44u8) }
+        let imp = rep.imports[i]
+        b.push_str("{\"module\":")
+        json_push_str(mut b, imp.module)
+        b.push_str(",\"name\":")
+        json_push_str(mut b, imp.name)
+        b.push_str(",\"kind\":")
+        json_push_str(mut b, imp.kind)
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"exports\":[")
+    for i in 0..rep.exports.len() {
+        if i > 0 { b.push_byte(44u8) }
+        let e = rep.exports[i]
+        b.push_str("{\"name\":")
+        json_push_str(mut b, e.name)
+        b.push_str(",\"kind\":")
+        json_push_str(mut b, e.kind)
+        b.push_str(",\"index\":")
+        b.push_u64(e.index.to_u64())
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"wat\":")
+    json_push_str(mut b, rep.wat)
+    b.push_byte(125u8)
+    b.to_str() ?? ""
+}
+
+pub fn encode_opt_report_json(rep: OptReport) -> str {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    b.push_str("{\"ok\":")
+    json_push_bool(mut b, rep.ok)
+    b.push_str(",\"error\":")
+    json_push_str(mut b, rep.error)
+    b.push_str(",\"level\":")
+    json_push_str(mut b, rep.level)
+    b.push_str(",\"converge\":")
+    json_push_bool(mut b, rep.converge)
+    b.push_str(",\"iterations\":")
+    b.push_u64(rep.iterations.to_u64())
+    b.push_str(",\"original_bytes\":")
+    b.push_u64(rep.original_bytes)
+    b.push_str(",\"optimized_bytes\":")
+    b.push_u64(rep.optimized_bytes)
+    b.push_str(",\"saved_bytes\":")
+    json_push_i64(mut b, rep.saved_bytes)
+    b.push_str(",\"saved_percent_x100\":")
+    json_push_i64(mut b, rep.saved_percent_x100)
+    b.push_str(",\"funcs_before\":")
+    b.push_u64(rep.funcs_before.to_u64())
+    b.push_str(",\"funcs_after\":")
+    b.push_u64(rep.funcs_after.to_u64())
+    b.push_str(",\"instrs_before\":")
+    b.push_u64(rep.instrs_before)
+    b.push_str(",\"instrs_after\":")
+    b.push_u64(rep.instrs_after)
+    b.push_str(",\"sections_before\":")
+    json_push_sections(mut b, rep.sections_before)
+    b.push_str(",\"sections_after\":")
+    json_push_sections(mut b, rep.sections_after)
+    b.push_str(",\"passes\":[")
+    for i in 0..rep.passes.len() {
+        if i > 0 { b.push_byte(44u8) }
+        let p = rep.passes[i]
+        b.push_str("{\"name\":")
+        json_push_str(mut b, p.name)
+        b.push_str(",\"bytes_before\":")
+        b.push_u64(p.bytes_before)
+        b.push_str(",\"bytes_after\":")
+        b.push_u64(p.bytes_after)
+        b.push_str(",\"delta\":")
+        json_push_i64(mut b, p.delta)
+        b.push_str(",\"changed\":")
+        json_push_bool(mut b, p.changed)
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"wat_before\":")
+    json_push_str(mut b, rep.wat_before)
+    b.push_str(",\"wat_after\":")
+    json_push_str(mut b, rep.wat_after)
+    b.push_byte(125u8)
+    b.to_str() ?? ""
 }

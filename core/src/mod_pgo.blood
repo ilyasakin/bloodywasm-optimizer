@@ -230,8 +230,8 @@ pub fn pass_pgo_instrument(mut m: Module) -> bool {
     let num_imp = m.num_imported_funcs()
     let num_imp_g = m.num_imported_globals()
 
-    // Discover up to PGO_MAX_ICP_SITES table-0 call_indirect sites across original defined funcs
-    let icp_sites: Vec<(u32, u32)> = []
+    // Discover up to PGO_MAX_ICP_SITES table-0 call_indirect sites packed as (di << 32) | sord
+    let icp_sites: Vec<u64> = []
     for di in 0..n_def {
         let code = m.funcs[di].code
         let sord: u32 = 0
@@ -239,7 +239,7 @@ pub fn pass_pgo_instrument(mut m: Module) -> bool {
             if icp_sites.len() >= PGO_MAX_ICP_SITES { break }
             if code[pc] is Instr.CallIndirect { table_idx, .. } {
                 if table_idx == 0 {
-                    icp_sites.push((di.to_u32(), sord))
+                    icp_sites.push((di << 32) | sord.to_u64())
                     sord += 1
                 }
             }
@@ -331,8 +331,8 @@ pub fn pass_pgo_instrument(mut m: Module) -> bool {
     for k in 0..n_icp {
         let off = (icp_base_off + k * 32u64).to_u32()
         let gb = icp_gbase + (k * 5).to_u32()
-        push_i32_store_const(mut ptr_code, off, icp_sites[k].0.to_i32())
-        push_i32_store_const(mut ptr_code, off + 4, icp_sites[k].1.to_i32())
+        push_i32_store_const(mut ptr_code, off, (icp_sites[k] >> 32).to_u32().to_i32())
+        push_i32_store_const(mut ptr_code, off + 4, (icp_sites[k] & 0xFFFF_FFFFu64).to_u32().to_i32())
         for j in 0..5u32 {
             push_i32_store_global(mut ptr_code, off + 8 + j * 4, gb + j)
         }

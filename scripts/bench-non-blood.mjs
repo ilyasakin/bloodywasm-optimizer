@@ -557,7 +557,8 @@ function runIsolatedV8(wasmPath, iters) {
 function runWasmtime(wasmPath, iters) {
   const times = [];
   let checksum = null;
-  for (let r = 0; r < 3; r++) {
+  // 1 untimed warmup to avoid macOS cold-process spawn jitter, then median of 5 timed runs
+  for (let r = 0; r < 6; r++) {
     const t0 = performance.now();
     const res = spawnSync('wasmtime', ['run', '--invoke', 'bench', wasmPath, String(iters)], {
       encoding: 'utf8',
@@ -566,7 +567,7 @@ function runWasmtime(wasmPath, iters) {
     const dt = performance.now() - t0;
     if (res.status !== 0) return { ok: false, error: (res.stderr || res.stdout).trim() };
     checksum = res.stdout.trim().split('\n').pop().trim();
-    times.push(dt);
+    if (r > 0) times.push(dt);
   }
   return { ok: true, ms: median(times), checksum };
 }

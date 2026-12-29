@@ -454,6 +454,107 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
     apply_def_func_permutation(mut m, perm)
 }
 
+priv fn wire_cluster_range(
+    m: Module,
+    num_imp: u32,
+    n_funcs: u64,
+    range_start: u64,
+    range_end: u64,
+    is_cold: Vec<bool>,
+    sim_thresh: u32,
+    boundary_min: u32,
+    mut perm: Vec<u32>,
+) {
+    let m_len = range_end - range_start
+    if m_len <= 2 {
+        for i in range_start..range_end { perm.push(i.to_u32()) }
+        return ()
+    }
+
+    let warm_rel: Vec<u64> = []
+    let cold_rel: Vec<u64> = []
+    for i in 0..m_len {
+        if is_cold[range_start + i] { cold_rel.push(i) } else { warm_rel.push(i) }
+    }
+
+    let w_len = warm_rel.len()
+    if w_len > 0 {
+        let sig_h: Vec<u64> = Vec.with_capacity<u64>(w_len)
+        let sig_c: Vec<u32> = Vec.with_capacity<u32>(w_len * 4)
+        let sig_sb: Vec<u8> = Vec.with_capacity<u8>(w_len)
+        for i in 0..w_len {
+            let ws = compute_wire_sig(m.funcs[range_start + warm_rel[i]], num_imp, n_funcs)
+            sig_h.push(ws.simhash)
+            sig_c.push(ws.callee0)
+            sig_c.push(ws.callee1)
+            sig_c.push(ws.callee2)
+            sig_c.push(ws.callee3)
+            sig_sb.push(ws.size_bucket)
+        }
+        let visited: Vec<bool> = Vec.with_capacity<bool>(w_len)
+        for _ in 0..w_len { visited.push(false) }
+
+        let cur: u64 = 0
+        visited[0] = true
+        perm.push((range_start + warm_rel[0]).to_u32())
+        let next_unvisited: u64 = 1
+
+        for _ in 1..w_len {
+            while next_unvisited < w_len && visited[next_unvisited] {
+                next_unvisited += 1
+            }
+            if next_unvisited >= w_len { break }
+
+            let cur_sig = WireSig {
+                simhash: sig_h[cur]
+                callee0: sig_c[cur * 4]
+                callee1: sig_c[cur * 4 + 1]
+                callee2: sig_c[cur * 4 + 2]
+                callee3: sig_c[cur * 4 + 3]
+                size_bucket: sig_sb[cur]
+            }
+            let cur_def = (range_start + warm_rel[cur]).to_u32()
+            let nu_sig = WireSig {
+                simhash: sig_h[next_unvisited]
+                callee0: sig_c[next_unvisited * 4]
+                callee1: sig_c[next_unvisited * 4 + 1]
+                callee2: sig_c[next_unvisited * 4 + 2]
+                callee3: sig_c[next_unvisited * 4 + 3]
+                size_bucket: sig_sb[next_unvisited]
+            }
+            let nat_dist = wire_distance(cur_sig, nu_sig, cur_def, (range_start + warm_rel[next_unvisited]).to_u32())
+            let best_i = next_unvisited
+            let best_dist = nat_dist
+
+            if nat_dist >= boundary_min {
+                for cand in next_unvisited..w_len {
+                    if visited[cand] { continue }
+                    let csig = WireSig {
+                        simhash: sig_h[cand]
+                        callee0: sig_c[cand * 4]
+                        callee1: sig_c[cand * 4 + 1]
+                        callee2: sig_c[cand * 4 + 2]
+                        callee3: sig_c[cand * 4 + 3]
+                        size_bucket: sig_sb[cand]
+                    }
+                    let d = wire_distance(cur_sig, csig, cur_def, (range_start + warm_rel[cand]).to_u32())
+                    if d <= sim_thresh && d < best_dist {
+                        best_dist = d
+                        best_i = cand
+                        if d == 0 { break }
+                    }
+                }
+            }
+            visited[best_i] = true
+            perm.push((range_start + warm_rel[best_i]).to_u32())
+            cur = best_i
+        }
+    }
+    for ci in 0..cold_rel.len() {
+        perm.push((range_start + cold_rel[ci]).to_u32())
+    }
+}
+
 pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     // Speed levels (-O2 / -O3): Meta BOLT HFSort/C3 call-chain layout + cold-tail placement!
     if (opts.level == OptLevel.O2 || opts.level == OptLevel.O3) && !opts.optimize_for_wire {
@@ -466,80 +567,33 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     }
 
     let n_funcs = m.funcs.len()
+    if n_funcs <= 2 {
+        return false
+    }
     let num_imp = m.num_imported_funcs()
-    // ALWAYS protect the 0..127 1-byte LEB128 hot prefix when total functions > 128!
-    let cluster_start: u64 = if num_imp.to_u64() + n_funcs > 128 && num_imp < 128 {
-        (128u32 - num_imp).to_u64()
-    } else if opts.optimize_for_wire {
-        0
-    } else {
-        return false
-    }
-
-    if n_funcs <= cluster_start + 2 {
-        return false
-    }
-    let m_len = n_funcs - cluster_start
     let is_cold = wire_detect_cold_funcs(m)
-
-    // Partition [cluster_start..n_funcs) into warm functions (SimHash clustered) + cold tail (grouped together!)
-    let warm_rel: Vec<u64> = []
-    let cold_rel: Vec<u64> = []
-    for i in 0..m_len {
-        if is_cold[cluster_start + i] { cold_rel.push(i) } else { warm_rel.push(i) }
-    }
-
-    let w_len = warm_rel.len()
-    let chain: Vec<u32> = Vec.with_capacity<u32>(m_len)
-    if w_len > 0 {
-        let sigs: Vec<WireSig> = Vec.with_capacity<WireSig>(w_len)
-        for i in 0..w_len {
-            sigs.push(compute_wire_sig(m.funcs[cluster_start + warm_rel[i]], num_imp, n_funcs))
-        }
-        let visited: Vec<bool> = Vec.with_capacity<bool>(w_len)
-        for _ in 0..w_len { visited.push(false) }
-
-        let cur: u64 = 0
-        visited[0] = true
-        chain.push(warm_rel[0].to_u32())
-        let next_unvisited: u64 = 1
-        let sim_thresh: u32 = if opts.optimize_for_wire { 8 } else { 6 }
-        let boundary_min: u32 = if opts.optimize_for_wire { 18 } else { 16 }
-
-        for _ in 1..w_len {
-            while next_unvisited < w_len && visited[next_unvisited] {
-                next_unvisited += 1
-            }
-            if next_unvisited >= w_len { break }
-
-            let cur_sig = sigs[cur]
-            let cur_def = (cluster_start + warm_rel[cur]).to_u32()
-            let nat_dist = wire_distance(cur_sig, sigs[next_unvisited], cur_def, (cluster_start + warm_rel[next_unvisited]).to_u32())
-            let best_i = next_unvisited
-            let best_dist = nat_dist
-
-            if nat_dist >= boundary_min {
-                for cand in next_unvisited..w_len {
-                    if visited[cand] { continue }
-                    let d = wire_distance(cur_sig, sigs[cand], cur_def, (cluster_start + warm_rel[cand]).to_u32())
-                    if d <= sim_thresh && d < best_dist {
-                        best_dist = d
-                        best_i = cand
-                        if d == 0 { break }
-                    }
-                }
-            }
-            visited[best_i] = true
-            chain.push(warm_rel[best_i].to_u32())
-            cur = best_i
-        }
-    }
-    for ci in 0..cold_rel.len() {
-        chain.push(cold_rel[ci].to_u32())
-    }
-
+    let sim_thresh: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 12 } else { 6 }
+    let boundary_min: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 14 } else { 16 }
     let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-    for i in 0..cluster_start { perm.push(i.to_u32()) }
-    for i in 0..m_len { perm.push((cluster_start + chain[i].to_u64()).to_u32()) }
+
+    if opts.optimize_for_wire {
+        wire_cluster_range(m, num_imp, n_funcs, 0, n_funcs, is_cold, sim_thresh, boundary_min, mut perm)
+    } else {
+        // Two-band 0-raw-cost SimHash clustering:
+        //   Band 1: [0..band1_end) keeps ALL 1-byte LEB128 hot functions strictly inside < 128!
+        //   Band 2: [band1_end..n_funcs) clusters all >= 128 functions + parks cold traps at tail!
+        let band1_end: u64 = if num_imp < 128 {
+            let cap = (128u32 - num_imp).to_u64()
+            if cap < n_funcs { cap } else { n_funcs }
+        } else {
+            0
+        }
+        if band1_end > 0 {
+            wire_cluster_range(m, num_imp, n_funcs, 0, band1_end, is_cold, sim_thresh, boundary_min, mut perm)
+        }
+        if band1_end < n_funcs {
+            wire_cluster_range(m, num_imp, n_funcs, band1_end, n_funcs, is_cold, sim_thresh, boundary_min, mut perm)
+        }
+    }
     apply_def_func_permutation(mut m, perm)
 }

@@ -341,6 +341,7 @@ priv fn inline_eligibility_tier(
     is_pinned: bool,
     helper_round: bool,
     large_module: bool,
+    small_module: bool,
     level: OptLevel,
 ) -> u8 {
     if info.calls_self || call_count == 0 {
@@ -377,10 +378,17 @@ priv fn inline_eligibility_tier(
     if call_count == 1 && !is_pinned {
         match level {
             OptLevel.Oz => {
-                // Keep local indices tightly packed in 0..27 so Brotli-11 Huffman coding stays sharp!
+                // Small modules (e.g. freestanding C/Zig): fold large single-use helpers (zero duplication!)
+                // Large modules: keep local indices tightly packed in 0..27 so Brotli-11 Huffman stays sharp!
+                if small_module {
+                    return if info.instr_count <= 1050 && info.n_locals <= 32 { 1 } else { 0 }
+                }
                 return if info.instr_count <= 48 && info.n_locals <= 6 { 1 } else { 0 }
             }
             OptLevel.Os => {
+                if small_module {
+                    return if info.instr_count <= 1050 && info.n_locals <= 32 { 1 } else { 0 }
+                }
                 return if info.instr_count <= 64 && info.n_locals <= 8 { 1 } else { 0 }
             }
             OptLevel.O2 => {
@@ -596,6 +604,7 @@ priv fn inline_call_into_buf(
     callee: FuncBody,
     info: CalleeInfo,
     in_loop: bool,
+    fresh_cap: u64,
     subs: Vec<ParamSub>,
     mut sp: ScratchPool,
     mut caller_locals: Vec<ValType>,
@@ -642,19 +651,33 @@ priv fn inline_call_into_buf(
     }
 
     // Allocate/reuse caller scratch locals for referenced callee non-param locals.
-    // Soundness: zero-initialize whenever inside a loop OR reusing a scratch local from an earlier site!
+    // Soundness:
+    //   - Inside a loop (`in_loop`): reuse from ScratchPool and zero-init if `!def_init[li]`.
+    //   - Outside any loop (`!in_loop`): Wasm guarantees fresh non-param locals start at 0,
+    //     and RLE local headers cost 0 extra bytes for same-type locals! So when `!def_init[li]`
+    //     and local count stays in 1-byte LEB128 (`< 120`), allocate a fresh local directly
+    //     instead of reusing a dirty scratch local + emitting a 4-byte `0; local.set`!
     if n_locals > 0 {
         let used = callee_locals_referenced(callee, n_params)
         let def_init = callee_locals_definitely_init(callee, n_params)
         for li in 0..n_locals.to_u64() {
             if used[li] {
                 let vt = callee.locals[li]
-                let (new_idx, reused) = scratch_alloc(mut sp, mut used_in_site, vt, caller_n_params, mut caller_locals)
-                loc_map[n_params.to_u64() + li] = new_idx
-                if (in_loop || reused) && !def_init[li] {
-                    let z = zero_const_for_valtype(vt, mut caller_v128)
-                    out_code.push(z)
-                    out_code.push(Instr.LocalSet { idx: new_idx })
+                if !in_loop && !def_init[li] && caller_n_params.to_u64() + caller_locals.len() < fresh_cap {
+                    let fresh_idx = caller_n_params + caller_locals.len().to_u32()
+                    caller_locals.push(vt)
+                    sp.pool.push(fresh_idx)
+                    sp.types.push(vt)
+                    used_in_site.push(true)
+                    loc_map[n_params.to_u64() + li] = fresh_idx
+                } else {
+                    let (new_idx, reused) = scratch_alloc(mut sp, mut used_in_site, vt, caller_n_params, mut caller_locals)
+                    loc_map[n_params.to_u64() + li] = new_idx
+                    if (in_loop || reused) && !def_init[li] {
+                        let z = zero_const_for_valtype(vt, mut caller_v128)
+                        out_code.push(z)
+                        out_code.push(Instr.LocalSet { idx: new_idx })
+                    }
                 }
             }
         }
@@ -804,13 +827,14 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
         }
 
         let large_module = n_funcs > 700 && !has_pgo
+        let small_module = n_funcs <= 32
         let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
         let elig_tier: Vec<u8> = Vec.with_capacity<u8>(n_funcs)
         let any_eligible = false
         for di in 0..n_funcs {
             let info = analyze_callee(m, di, num_imp, is_trap_func)
             let f_idx = num_imp + di.to_u32()
-            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, large_module, level)
+            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, large_module, small_module, level)
             if tier != 0 { any_eligible = true }
             infos.push(info)
             elig_tier.push(tier)
@@ -824,15 +848,15 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
         let max_caller_code: u64 = match level {
             OptLevel.O2 => 14000
             OptLevel.O3 => if large_module { 16000 } else { 46000 }
-            OptLevel.Os => 1600
-            OptLevel.Oz => 1200
+            OptLevel.Os => if small_module { 4000 } else { 1600 }
+            OptLevel.Oz => if small_module { 4000 } else { 1200 }
             _ => 600
         }
         let max_caller_locals: u64 = match level {
             OptLevel.O2 => 56
             OptLevel.O3 => if large_module { 52 } else { 64 }
-            OptLevel.Os => 36
-            OptLevel.Oz => 28
+            OptLevel.Os => if small_module { 116 } else { 36 }
+            OptLevel.Oz => if small_module { 116 } else { 28 }
             _ => 32
         }
 
@@ -840,14 +864,13 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
             if elig_tier[caller_di] != 0 {
                 continue
             }
-            // PGO-guided I-cache protection: skip inlining into cold 0-count callers!
+            // PGO-guided I-cache protection: ONLY skip callers explicitly proven 0-count dead!
+            // Never downgrade non-zero callers (outer frame loops have low entry count but huge loop time).
             if has_pgo {
-                let fc = match pgo_func_count(m.funcs[caller_di], pgo) {
-                    .Some(c) => c
-                    .None => 0u64
-                }
-                if fc == 0 {
-                    continue
+                if pgo_func_count(m.funcs[caller_di], pgo) is .Some(fc) {
+                    if fc == 0 {
+                        continue
+                    }
                 }
             }
             let caller = m.funcs[caller_di]
@@ -981,11 +1004,13 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                     let subs = sites[site_i].subs.clone()
                     let info = infos[cdi]
                     let callee = clone_func_body(m.funcs[cdi])
+                    let fresh_cap: u64 = if level == OptLevel.Os || level == OptLevel.Oz { 120 } else { 0 }
                     inline_call_into_buf(
                         mut m,
                         callee,
                         info,
                         in_lp,
+                        fresh_cap,
                         subs,
                         mut sp,
                         mut new_locals,
@@ -1002,15 +1027,13 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                 }
             }
 
-            m.funcs[caller_di] = FuncBody {
-                type_idx: caller_type_idx
-                locals: move new_locals
-                code: move new_code
-                br_tables: move new_bt
-                v128_consts: move new_v128
-                simd_mem: move new_sm
-                select_types: move new_st
-            }
+            m.funcs[caller_di].type_idx = caller_type_idx
+            m.funcs[caller_di].locals = move new_locals
+            m.funcs[caller_di].code = move new_code
+            m.funcs[caller_di].br_tables = move new_bt
+            m.funcs[caller_di].v128_consts = move new_v128
+            m.funcs[caller_di].simd_mem = move new_sm
+            m.funcs[caller_di].select_types = move new_st
             round_changed = true
             any_changed = true
         }
