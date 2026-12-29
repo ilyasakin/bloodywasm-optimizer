@@ -363,10 +363,10 @@ priv fn emit_remapped_memop(
 }
 
 priv fn emit_caller_addr(addr: CallerAddrExpr, mut out_code: Vec<Instr>) {
-    out_code.push(Instr.LocalGet { idx: addr.base_local })
+    push_lget(mut out_code, addr.base_local)
     if addr.has_add {
-        out_code.push(Instr.I32Const { v: addr.add_const })
-        out_code.push(Instr.I32Add)
+        push_i32c(mut out_code, addr.add_const)
+        push_tag(mut out_code, 0)
     }
 }
 

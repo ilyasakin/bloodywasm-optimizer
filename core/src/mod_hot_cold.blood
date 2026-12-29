@@ -9,29 +9,38 @@ namespace bloodywasm_opt
 priv fn pass_hot_cold_split_scan_func(
     m: Module,
     fi: u64,
+    pgo: PgoProfile,
+    pgo_fc: u64,
     mut c_fi: Vec<u32>,
     mut c_bs: Vec<u32>,
     mut c_be: Vec<u32>,
+    mut c_is_trap: Vec<bool>,
     mut c_score: Vec<u64>,
 ) {
     let code = m.funcs[fi].code
     let clen = code.len()
     if clen < 24 { return () }
     let body_lim = clen - 1
+    let orig_pgo_id = m.funcs[fi].pgo_id
+    let can_pgo_nontrap = !pgo.branch_counts.is_empty() && orig_pgo_id != NO_INDEX && pgo_fc >= 100
 
     let stk_kind: Vec<u8> = []
     let stk_pc: Vec<u64> = []
+    let stk_ord: Vec<u32> = []
     let stk_has_else: Vec<bool> = []
     let loop_depth: u32 = 0
+    let if_ord: u32 = 0
 
     for pc in 0..body_lim {
         match code[pc] {
-            Instr.Block { .. } => { stk_kind.push(0); stk_pc.push(pc); stk_has_else.push(false) }
-            Instr.Loop { .. } => { stk_kind.push(1); stk_pc.push(pc); stk_has_else.push(false); loop_depth += 1 }
+            Instr.Block { .. } => { stk_kind.push(0); stk_pc.push(pc); stk_ord.push(0); stk_has_else.push(false) }
+            Instr.Loop { .. } => { stk_kind.push(1); stk_pc.push(pc); stk_ord.push(0); stk_has_else.push(false); loop_depth += 1 }
             Instr.If { bt } => {
                 stk_kind.push(if bt == BlockType.Empty { 2 } else { 0 })
                 stk_pc.push(pc)
+                stk_ord.push(if_ord)
                 stk_has_else.push(false)
+                if_ord += 1
             }
             Instr.Else => {
                 if !stk_has_else.is_empty() { stk_has_else[stk_has_else.len() - 1] = true }
@@ -40,6 +49,7 @@ priv fn pass_hot_cold_split_scan_func(
                 if stk_kind.is_empty() { continue }
                 let k = stk_kind.pop() catch { NotFound {} => 0 }
                 let s = stk_pc.pop() catch { NotFound {} => 0 }
+                let my_ord = stk_ord.pop() catch { NotFound {} => 0 }
                 let had_else = stk_has_else.pop() catch { NotFound {} => true }
                 if k == 1 && loop_depth > 0 { loop_depth -= 1 }
                 if k != 2 || had_else { continue }
@@ -47,7 +57,19 @@ priv fn pass_hot_cold_split_scan_func(
                 let bs = s + 1
                 let be = pc
                 let blen = be - bs
-                if blen < 10 || blen > 120 || code[be - 1] != Instr.Unreachable { continue }
+                if blen < 10 || blen > 120 { continue }
+
+                let is_trap = code[be - 1] == Instr.Unreachable
+                if !is_trap {
+                    // BOLT SplitFunctions v2: under BPGO v2, also outline 0-hit non-trapping
+                    // If(Empty) arms (>= 12 ops, not_taken >= 100, taken == 0) out of hot callers!
+                    if !can_pgo_nontrap || blen < 12 { continue }
+                    let pgo_cold = match pgo_lookup_branch(pgo, orig_pgo_id, my_ord) {
+                        .Some((taken, not_taken)) => taken == 0 && not_taken >= 100
+                        .None => false
+                    }
+                    if !pgo_cold { continue }
+                }
 
                 let locs: Vec<u32> = []
                 let inner_d: u32 = 0
@@ -83,6 +105,7 @@ priv fn pass_hot_cold_split_scan_func(
                     c_fi.push(fi.to_u32())
                     c_bs.push(bs.to_u32())
                     c_be.push(be.to_u32())
+                    c_is_trap.push(is_trap)
                     c_score.push(blen * (1u64 << sh.to_u64()))
                 }
             }
@@ -103,6 +126,7 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
     let c_fi: Vec<u32> = []
     let c_bs: Vec<u32> = []
     let c_be: Vec<u32> = []
+    let c_is_trap: Vec<bool> = []
     let c_score: Vec<u64> = []
 
     for fi in 0..n_funcs {
@@ -117,7 +141,7 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
         if has_pgo && pgo_fc == 0 { continue }
         if m.funcs[fi].code.len() >= 32 {
             let before_n = c_score.len()
-            pass_hot_cold_split_scan_func(m, fi, mut c_fi, mut c_bs, mut c_be, mut c_score)
+            pass_hot_cold_split_scan_func(m, fi, pgo, pgo_fc, mut c_fi, mut c_bs, mut c_be, mut c_is_trap, mut c_score)
             if has_pgo {
                 let fc = if pgo_fc > 65536u64 { 65536u64 } else { pgo_fc }
                 for ci in before_n..c_score.len() {
@@ -133,6 +157,7 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
     let sp_key: Vec<u64> = [] // (fi << 32) | bs
     let sp_be: Vec<u32> = []
     let sp_hidx: Vec<u32> = []
+    let sp_trap: Vec<bool> = []
 
     for oi in 0..ord.len() {
         if sp_key.len() >= 64 { break }
@@ -193,6 +218,7 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
         sp_key.push((fi << 32) | bs.to_u64())
         sp_be.push(be)
         sp_hidx.push(helper_idx)
+        sp_trap.push(c_is_trap[idx])
     }
 
     if sp_key.is_empty() { return false }
@@ -229,7 +255,9 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
                         }
                     }
                     new_code.push(Instr.Call { func_idx: sp_hidx[k_i] })
-                    new_code.push(Instr.Unreachable)
+                    if sp_trap[k_i] {
+                        new_code.push(Instr.Unreachable)
+                    }
                     pc = be
                     si += 1
                     continue

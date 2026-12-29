@@ -266,13 +266,18 @@ priv fn callee_locals_definitely_init(f: FuncBody, n_params: u32) -> Vec<bool> {
     for i in 0..body_len {
         let op = f.code[i]
         match op {
-            Instr.Block { .. } => break
-            Instr.Loop { .. } => break
+            // Block and Loop headers always enter unconditionally on first invocation!
+            Instr.Block { .. } => ()
+            Instr.Loop { .. } => ()
             Instr.If { .. } => break
+            Instr.Else => break
+            Instr.End => break
             Instr.Br { .. } => break
             Instr.BrIf { .. } => break
             Instr.BrTable { .. } => break
             Instr.Return => break
+            Instr.ReturnCall { .. } => break
+            Instr.ReturnCallIndirect { .. } => break
             Instr.Unreachable => break
             Instr.LocalGet { idx } => {
                 if idx >= n_params {
@@ -378,16 +383,16 @@ priv fn inline_eligibility_tier(
     if call_count == 1 && !is_pinned {
         match level {
             OptLevel.Oz => {
-                // Small modules (e.g. freestanding C/Zig): fold large single-use helpers (zero duplication!)
+                // Small modules (e.g. freestanding Rust/C/Zig): fold large single-use helpers (zero duplication!)
                 // Large modules: keep local indices tightly packed in 0..27 so Brotli-11 Huffman stays sharp!
                 if small_module {
-                    return if info.instr_count <= 1050 && info.n_locals <= 32 { 1 } else { 0 }
+                    return if info.instr_count <= 1050 && info.n_locals <= 48 { 1 } else { 0 }
                 }
                 return if info.instr_count <= 48 && info.n_locals <= 6 { 1 } else { 0 }
             }
             OptLevel.Os => {
                 if small_module {
-                    return if info.instr_count <= 1050 && info.n_locals <= 32 { 1 } else { 0 }
+                    return if info.instr_count <= 1050 && info.n_locals <= 48 { 1 } else { 0 }
                 }
                 return if info.instr_count <= 64 && info.n_locals <= 8 { 1 } else { 0 }
             }
@@ -826,7 +831,9 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
             }
         }
 
-        let large_module = n_funcs > 700 && !has_pgo
+        // ALWAYS protect huge I-cache/TurboFan-bound modules (> 700 funcs like bloodkit/bloodpdf),
+        // even under PGO (prevents +30..51 KB bloat in Sound -O3 --pgo-use while still skipping 0-count callers!).
+        let large_module = n_funcs > 700
         let small_module = n_funcs <= 32
         let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
         let elig_tier: Vec<u8> = Vec.with_capacity<u8>(n_funcs)
@@ -946,7 +953,23 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                                 }
                                 let site_local_cap: u64 = if tier == 4 { 92 } else { max_caller_locals }
                                 if site_ok {
-                                    if est_code_len + info.instr_count <= max_caller_code {
+                                    // Strict net-encoded-byte guard in -Os/-Oz when inlining inside a loop:
+                                    // never trade a ~12 B single-use func header savings for +40..80 B of `0; local.set`!
+                                    let size_ok = true
+                                    if (level == OptLevel.Os || level == OptLevel.Oz) && loop_depth > 0 && info.n_locals > 0 {
+                                        let cf = m.funcs[cdi]
+                                        let used_l = callee_locals_referenced(cf, info.n_params)
+                                        let def_l = callee_locals_definitely_init(cf, info.n_params)
+                                        let z_inits: u64 = 0
+                                        for li in 0..info.n_locals.to_u64() {
+                                            if used_l[li] && !def_l[li] { z_inits += 1 }
+                                        }
+                                        let wrap_b: u64 = if info.needs_wrapper { 3 } else { 0 }
+                                        if z_inits * 4 + wrap_b > 12 {
+                                            size_ok = false
+                                        }
+                                    }
+                                    if size_ok && est_code_len + info.instr_count <= max_caller_code {
                                         if plan_param_subs(
                                             caller_code,
                                             pc,

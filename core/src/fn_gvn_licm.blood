@@ -104,12 +104,12 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                             let valid_order = if s1 { lo <= hi } else { lo.to_u32() <= hi.to_u32() }
                             if valid_order {
                                 let span = wrap_i32_sub(hi, lo)
-                                out.push(Instr.LocalGet { idx: x1 })
+                                push_lget(mut out, x1)
                                 if lo != 0 {
-                                    out.push(Instr.I32Const { v: lo })
-                                    out.push(Instr.I32Sub)
+                                    push_i32c(mut out, lo)
+                                    push_tag(mut out, 1u32)
                                 }
-                                out.push(Instr.I32Const { v: span })
+                                push_i32c(mut out, span)
                                 out.push(if is_and { Instr.I32LeU } else { Instr.I32GtU })
                                 changed = true
                                 i += 7
@@ -129,12 +129,12 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                             let valid_order = if s1 { lo <= hi } else { lo.to_u64() <= hi.to_u64() }
                             if valid_order {
                                 let span = wrap_i64_sub(hi, lo)
-                                out.push(Instr.LocalGet { idx: x1 })
+                                push_lget(mut out, x1)
                                 if lo != 0 {
-                                    out.push(Instr.I64Const { v: lo })
-                                    out.push(Instr.I64Sub)
+                                    push_i64c(mut out, lo)
+                                    push_tag(mut out, 13u32)
                                 }
-                                out.push(Instr.I64Const { v: span })
+                                push_i64c(mut out, span)
                                 out.push(if is_and { Instr.I64LeU } else { Instr.I64GtU })
                                 changed = true
                                 i += 7
@@ -613,7 +613,7 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
                     out.push(cands[c].lhs)
                     out.push(cands[c].rhs)
                     out.push(cands[c].op)
-                    out.push(Instr.LocalSet { idx: cands[c].new_local })
+                    push_lset(mut out, cands[c].new_local)
                 }
             }
             out.push(code[p])
@@ -638,7 +638,7 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
                 }
             }
             if rep_loc != NO_INDEX {
-                out.push(Instr.LocalGet { idx: rep_loc })
+                push_lget(mut out, rep_loc)
                 p += 3
                 continue
             }
@@ -939,9 +939,9 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
     while idx < n {
         if idx == ls {
             for k in 0..picked.len() {
-                out.push(Instr.LocalGet { idx: picked[k].base_l })
+                push_lget(mut out, picked[k].base_l)
                 out.push(picked[k].load_op)
-                out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                push_lset(mut out, picked[k].reg_l)
             }
             out.push(code[idx])
             bb_start = out.len()
@@ -977,7 +977,7 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
                         if st_bl == picked[k].base_l && soff == picked[k].offset
                             && sw == picked[k].width && svt == picked[k].vt
                         {
-                            out.push(Instr.LocalTee { idx: picked[k].reg_l })
+                            push_ltee(mut out, picked[k].reg_l)
                             direct_mask = direct_mask | (1u32 << k.to_u32())
                         }
                     }
@@ -992,9 +992,9 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
                             let e2 = s2 + picked[k].width.to_u64()
                             if e1 <= s2 || e2 <= s1 { continue }
                         }
-                        out.push(Instr.LocalGet { idx: picked[k].base_l })
+                        push_lget(mut out, picked[k].base_l)
                         out.push(picked[k].load_op)
-                        out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                        push_lset(mut out, picked[k].reg_l)
                     }
                     idx += 1
                     continue
@@ -1002,9 +1002,9 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
                 // Non-full-width store / bulk memory write -> emit & reload all promoted fields
                 out.push(op)
                 for k in 0..picked.len() {
-                    out.push(Instr.LocalGet { idx: picked[k].base_l })
+                    push_lget(mut out, picked[k].base_l)
                     out.push(picked[k].load_op)
-                    out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                    push_lset(mut out, picked[k].reg_l)
                 }
                 idx += 1
                 continue
@@ -1013,9 +1013,9 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
             if (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. }) {
                 out.push(op)
                 for k in 0..picked.len() {
-                    out.push(Instr.LocalGet { idx: picked[k].base_l })
+                    push_lget(mut out, picked[k].base_l)
                     out.push(picked[k].load_op)
-                    out.push(Instr.LocalSet { idx: picked[k].reg_l })
+                    push_lset(mut out, picked[k].reg_l)
                 }
                 idx += 1
                 continue

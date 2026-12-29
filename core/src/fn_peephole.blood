@@ -178,7 +178,7 @@ priv fn push_drop_fast(mut out: Vec<Instr>) {
     } else if !out.is_empty() && out[out.len() - 1] is Instr.LocalTee { idx } {
         out[out.len() - 1] = Instr.LocalSet { idx }
     } else {
-        out.push(Instr.Drop)
+        push_tag(mut out, 15u32)
     }
 }
 
@@ -531,7 +531,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     if avail >= 3 && out[out.len() - 2] == Instr.I32Mul && out[out.len() - 3] is Instr.I32Const { v: c1 } {
@@ -565,7 +565,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 1 || c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                 }
@@ -573,7 +573,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     if u32_pow2_shift(uc) is .Some(_) {
@@ -591,7 +591,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     // Redundant bitmask after unsigned sub-width load, boolean op, or logical shift!
@@ -639,7 +639,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: -1 })
+                        push_i32c(mut out, -1)
                         return true
                     }
                     if avail >= 3 && out[out.len() - 2] == Instr.I32Or && out[out.len() - 3] is Instr.I32Const { v: c1 } {
@@ -681,10 +681,10 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                         let _ = pop_p(mut out)
                         if s1 + s >= 32 {
                             push_drop_fast(mut out)
-                            out.push(Instr.I32Const { v: 0 })
+                            push_i32c(mut out, 0)
                             return true
                         }
-                        out.push(Instr.I32Const { v: (s1 + s).to_i32() })
+                        push_i32c(mut out, (s1 + s).to_i32())
                         changed = true
                         continue
                     }
@@ -711,10 +711,10 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                         let _ = pop_p(mut out)
                         if s1 + s >= 32 {
                             push_drop_fast(mut out)
-                            out.push(Instr.I32Const { v: 0 })
+                            push_i32c(mut out, 0)
                             return true
                         }
-                        out.push(Instr.I32Const { v: (s1 + s).to_i32() })
+                        push_i32c(mut out, (s1 + s).to_i32())
                         changed = true
                         continue
                     }
@@ -766,7 +766,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 1 })
+                        push_i32c(mut out, 1)
                         return true
                     }
                 }
@@ -774,7 +774,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     if c == 1 {
@@ -788,7 +788,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 1 })
+                        push_i32c(mut out, 1)
                         return true
                     }
                     if c == 1 {
@@ -802,7 +802,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     if c == 0 {
@@ -911,7 +911,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I64Const { v: 0 })
+                        push_i64c(mut out, 0)
                         return true
                     }
                     if avail >= 3 && out[out.len() - 2] == Instr.I64Mul && out[out.len() - 3] is Instr.I64Const { v: c1 } {
@@ -944,7 +944,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 1 || c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I64Const { v: 0 })
+                        push_i64c(mut out, 0)
                         return true
                     }
                 }
@@ -952,7 +952,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I64Const { v: 0 })
+                        push_i64c(mut out, 0)
                         return true
                     }
                     if u64_pow2_shift(uc) is .Some(_) {
@@ -970,7 +970,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I64Const { v: 0 })
+                        push_i64c(mut out, 0)
                         return true
                     }
                     if avail >= 2 {
@@ -1019,7 +1019,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I64Const { v: -1 })
+                        push_i64c(mut out, -1)
                         return true
                     }
                     if avail >= 3 && out[out.len() - 2] == Instr.I64Or && out[out.len() - 3] is Instr.I64Const { v: c1 } {
@@ -1098,7 +1098,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 1 })
+                        push_i32c(mut out, 1)
                         return true
                     }
                 }
@@ -1106,7 +1106,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     if c == 1 {
@@ -1120,7 +1120,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == 0 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 1 })
+                        push_i32c(mut out, 1)
                         return true
                     }
                     if c == 1 {
@@ -1134,7 +1134,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                     if c == -1 {
                         let _ = pop_p(mut out)
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                     if c == 0 {
@@ -1441,7 +1441,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                 if s_a == (Instr.I32Const { v: 1 }) && s_b == (Instr.I32Const { v: 0 }) {
                     let _ = pop_p(mut out); let _ = pop_p(mut out)
                     out[out.len() - 1] = s_c
-                    out.push(Instr.I32Const { v: 0 })
+                    push_i32c(mut out, 0)
                     cur = Instr.I32Ne; changed = true; continue
                 }
                 if is_pure_leaf(s_a) && s_a == s_b {
@@ -1461,11 +1461,11 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                 if cur == Instr.I32Shl || cur == Instr.I32ShrU {
                     let _ = pop_p(mut out); let _ = pop_p(mut out); let _ = pop_p(mut out)
                     if s1 + s2 < 32 {
-                        out.push(Instr.I32Const { v: (s1 + s2).to_i32() })
+                        push_i32c(mut out, (s1 + s2).to_i32())
                         changed = true; continue
                     } else {
                         push_drop_fast(mut out)
-                        out.push(Instr.I32Const { v: 0 })
+                        push_i32c(mut out, 0)
                         return true
                     }
                 }
@@ -1482,11 +1482,11 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
                 if cur == Instr.I64Shl || cur == Instr.I64ShrU {
                     let _ = pop_p(mut out); let _ = pop_p(mut out); let _ = pop_p(mut out)
                     if s1 + s2 < 64 {
-                        out.push(Instr.I64Const { v: (s1 + s2).to_i64() })
+                        push_i64c(mut out, (s1 + s2).to_i64())
                         changed = true; continue
                     } else {
                         push_drop_fast(mut out)
-                        out.push(Instr.I64Const { v: 0 })
+                        push_i64c(mut out, 0)
                         return true
                     }
                 }
@@ -1708,11 +1708,11 @@ priv fn lower_div_rem_const_func(mut func: FuncBody) -> bool {
                 let (mul_by, do_add, sh) = magic_u32(du)
                 if !do_add {
                     out.push(Instr.I64ExtendI32U)
-                    out.push(Instr.I64Const { v: mul_by.to_u64().to_i64() })
+                    push_i64c(mut out, mul_by.to_u64().to_i64())
                     out.push(Instr.I64Mul)
-                    out.push(Instr.I64Const { v: (32 + sh).to_i64() })
+                    push_i64c(mut out, (32 + sh).to_i64())
                     out.push(Instr.I64ShrU)
-                    out.push(Instr.I32WrapI64)
+                    push_tag(mut out, 11u32)
                     changed = true
                     i += 2
                     continue

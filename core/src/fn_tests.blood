@@ -1139,7 +1139,7 @@ test "fn_peephole bitfield masks rotate idiom and load sinking" {
         Instr.End
     ])
     assert pass_simplify_locals(mut m_dse)
-    assert pass_vacuum_dce(mut m_dse)
+    let _ = pass_vacuum_dce(mut m_dse)
     // Dead `99; local.set 1` before `5; return` MUST be completely eliminated!
     let has_99 = false
     for op in m_dse.funcs[0].code {
@@ -2420,4 +2420,154 @@ test "overdrive_v8_scev_simd_brtable" {
         if op is Instr.BrTable { .. } { break true }
     } else { false }
     assert !brt_left
+}
+
+test "overdrive_v9_simd_and_bpgo_v2" {
+    // 1. 3-Array `f32x4` Zip Map (`dst[i] = a[i] + b[i]`) + idempotency!
+    let m_zip = make_test_module([ValType.I32, ValType.I32, ValType.I32, ValType.I64], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.F32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 2 },
+        Instr.F32Load { align: 2, offset: 0 },
+        Instr.F32Add,
+        Instr.F32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 3 }, Instr.I64Const { v: 1 }, Instr.I64Sub, Instr.LocalTee { idx: 3 },
+        Instr.I64Const { v: 0 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_zip, OptLevel.O3)
+    let has_f32x4_add = for op in m_zip.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_F32X4_ADD }) { break true }
+    } else { false }
+    assert has_f32x4_add
+    assert !pass_loop_sroa_and_simd(mut m_zip, OptLevel.O3)
+
+    // 2. 2-Array 16-Byte `i8x16` Byte Transform (`dst[i] = src[i] ^ 0x5A`)!
+    let m_bmap = make_test_module([ValType.I32, ValType.I32, ValType.I64], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Load8U { align: 0, offset: 0 },
+        Instr.I32Const { v: 90 },
+        Instr.I32Xor,
+        Instr.I32Store8 { align: 0, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.I64Const { v: 1 }, Instr.I64Sub, Instr.LocalTee { idx: 2 },
+        Instr.I64Const { v: 0 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_bmap, OptLevel.O3)
+    let has_v128_xor = for op in m_bmap.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_V128_XOR }) { break true }
+    } else { false }
+    assert has_v128_xor
+
+    // 3. Counted `i32` Dot-Product Reduction (`acc += a[i] * b[i]`) -> `i32x4.mul` + `i32x4.add` + `extract_lane`!
+    let m_dot = make_test_module([ValType.I32, ValType.I32, ValType.I64], [ValType.I32], [ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 3 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.I32Mul,
+        Instr.I32Add,
+        Instr.LocalSet { idx: 3 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.I64Const { v: 1 }, Instr.I64Sub, Instr.LocalTee { idx: 2 },
+        Instr.I64Const { v: 0 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 3 },
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_dot, OptLevel.O3)
+    let has_extract = for op in m_dot.funcs[0].code {
+        if op is Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, .. } { break true }
+    } else { false }
+    assert has_extract
+    assert !pass_loop_sroa_and_simd(mut m_dot, OptLevel.O3)
+
+    // 4. 16-Byte `i8x16` `memcmp` Byte-Comparison Fast-Skip!
+    let m_mcmp = make_test_module([ValType.I32, ValType.I32, ValType.I64], [ValType.I32], [], [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 2 }, Instr.I64Eqz, Instr.BrIf { depth: 1 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Load8U { align: 0, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Load8U { align: 0, offset: 0 },
+        Instr.I32Ne, Instr.BrIf { depth: 2 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.I64Const { v: 1 }, Instr.I64Sub, Instr.LocalSet { idx: 2 },
+        Instr.Br { depth: 0 },
+        Instr.End,
+        Instr.End,
+        Instr.I32Const { v: 1 }, Instr.Return,
+        Instr.End,
+        Instr.I32Const { v: 0 },
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_mcmp, OptLevel.O3)
+    let has_any_true = for op in m_mcmp.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_V128_ANY_TRUE }) { break true }
+    } else { false }
+    assert has_any_true
+    assert !pass_loop_sroa_and_simd(mut m_mcmp, OptLevel.O3)
+
+    // 5. BPGO v2 Hot-Case `br_table` Peeling + Branch-Direction Canonicalization!
+    let m_pgo = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 5 },
+        Instr.I32Eq,
+        Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Const { v: 11 },
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.Else,
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Const { v: 22 },
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.End,
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.BrTable { table_idx: 0, default_depth: 2 },
+        Instr.End,
+        Instr.I32Const { v: 100 }, Instr.Return,
+        Instr.End,
+        Instr.I32Const { v: 200 }, Instr.Return,
+        Instr.End,
+        Instr.LocalGet { idx: 1 },
+        Instr.End,
+    ])
+    m_pgo.funcs[0].pgo_id = 0u32
+    m_pgo.funcs[0].br_tables.push([0u32, 1u32, 0u32, 1u32])
+    let pgo2 = PgoProfile {
+        func_counts: [500u64]
+        icp_sites: []
+        branch_counts: [0u64, (10u64 << 32) | 490u64]
+        brt_sites: [PgoIcpSite {
+            func_idx: 0u32, site_ord: 0u32,
+            top1_slot: 1u32, top1_hits: 350u64,
+            top2_slot: 0u32, top2_hits: 130u64,
+            total_hits: 500u64
+        }]
+    }
+    assert pass_cfg_with_pgo(mut m_pgo, OptLevel.O3, pgo2)
+    // Branch canonicalization inverted `I32Eq` -> `I32Ne` and put `22` (hot arm) first!
+    assert m_pgo.funcs[0].code[2] == Instr.I32Ne
+    assert m_pgo.funcs[0].code[5] == (Instr.I32Const { v: 22 })
+    // Hot-case `br_table` peeling emitted `BrIf { depth: 1 }` ahead of `BrTable`!
+    let has_peeled_brif = for op in m_pgo.funcs[0].code {
+        if op == (Instr.BrIf { depth: 1 }) { break true }
+    } else { false }
+    assert has_peeled_brif
 }

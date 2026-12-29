@@ -401,7 +401,7 @@ priv fn devirt_tables_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bo
 // ============================================================================
 
 priv fn emit_icp_args(mut out: Vec<Instr>, p_locs: Vec<u32>) {
-    for pi in 0..p_locs.len() { out.push(Instr.LocalGet { idx: p_locs[pi] }) }
+    for pi in 0..p_locs.len() { push_lget(mut out, p_locs[pi]) }
 }
 
 priv fn emit_icp_branch(
@@ -412,13 +412,13 @@ priv fn emit_icp_branch(
     p_locs: Vec<u32>,
     if_bt: BlockType,
 ) {
-    out.push(Instr.LocalGet { idx: tmp_idx })
-    out.push(Instr.I32Const { v: slot.to_i32() })
-    out.push(Instr.I32Eq)
+    push_lget(mut out, tmp_idx)
+    push_i32c(mut out, slot.to_i32())
+    push_tag(mut out, 5)
     out.push(Instr.If { bt: if_bt })
     emit_icp_args(mut out, p_locs)
     out.push(Instr.Call { func_idx: tgt })
-    out.push(Instr.Else)
+    push_ctrl(mut out, 3)
 }
 
 priv fn rodata_read_byte(m: Module, addr: u64) -> u8 {
@@ -678,12 +678,10 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
+        // replace_flag: 0=keep, 1=replace with replace_op, 2=Call;Drop;replace_op, 3=delete
         let replace_op: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let replace_flag: Vec<u8> = Vec.with_capacity<u8>(clen)
-        // replace_flag: 0 = keep, 1 = replace with replace_op, 2 = emit Call; Drop; replace_op (consuming next op)
         for _ in 0..clen {
-            delete_mask.push(false)
             replace_op.push(Instr.Nop)
             replace_flag.push(0)
         }
@@ -691,7 +689,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
         let fn_changed = false
         let min_safe_pc: u64 = 0
         for pc in 0..clen {
-            if delete_mask[pc] { continue }
+            if replace_flag[pc] == 3 { continue }
             if code[pc] is Instr.Call { func_idx } {
                 if func_idx < num_imp { continue }
                 let cdi = (func_idx - num_imp).to_u64()
@@ -711,7 +709,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                                 break false
                             }
                             let clean = for k in sp.start..sp.end {
-                                if delete_mask[k] { break false }
+                                if replace_flag[k] == 3 { break false }
                             } else {
                                 true
                             }
@@ -722,7 +720,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                         if all_pure_ok {
                             for p in 0..info.n_params.to_u64() {
                                 let sp = spans[p]
-                                for k in sp.start..sp.end { delete_mask[k] = true }
+                                for k in sp.start..sp.end { replace_flag[k] = 3 }
                             }
                             replace_flag[pc] = 1
                             replace_op[pc] = info.ret_op
@@ -733,7 +731,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                 } else if pc + 1 < clen && code[pc + 1] == Instr.I32Eqz {
                     if info.ret_op is Instr.I32Const { v } {
                         let folded_v: i32 = if v == 0 { 1 } else { 0 }
-                        delete_mask[pc + 1] = true
+                        replace_flag[pc + 1] = 3
                         replace_flag[pc] = 2
                         replace_op[pc] = Instr.I32Const { v: folded_v }
                         min_safe_pc = pc + 2
@@ -746,10 +744,11 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
         if fn_changed {
             let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + 4)
             for pc in 0..clen {
-                if delete_mask[pc] { continue }
-                if replace_flag[pc] == 1 {
+                let fl = replace_flag[pc]
+                if fl == 3 { continue }
+                if fl == 1 {
                     new_code.push(replace_op[pc])
-                } else if replace_flag[pc] == 2 {
+                } else if fl == 2 {
                     new_code.push(code[pc])
                     new_code.push(Instr.Drop)
                     new_code.push(replace_op[pc])
@@ -772,14 +771,6 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
 // i32/i64 argument whose parameter controls a branch/switch/mul/div/shift!
 // Downstream precompute + CFG + inlining immediately collapse dead branches!
 // ============================================================================
-
-@derive(Copy)
-priv struct SpecCand {
-    callee_di: u32
-    param_idx: u32
-    const_op: Instr
-    loop_hits: u32
-}
 
 priv fn param_drives_branch_or_scale(f: FuncBody, p: u32) -> bool {
     let clen = f.code.len()
@@ -833,24 +824,38 @@ priv fn param_drives_branch_or_scale(f: FuncBody, p: u32) -> bool {
     has_read && drives
 }
 
-priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
+priv fn specialize_hot_loop_const_calls_pgo(mut m: Module, pgo: PgoProfile) -> bool {
     let n_funcs = m.funcs.len()
-    // Skip huge I-cache-bound multi-command binaries (> 700 funcs like bloodkit/bloodpdf)
-    if n_funcs <= 1 || n_funcs > 700 { return false }
+    let has_pgo = !pgo.func_counts.is_empty()
+    // Without PGO, skip huge I-cache-bound modules (> 700 funcs); with PGO, clone strictly from hot callers!
+    if n_funcs <= 1 || (n_funcs > 700 && !has_pgo) { return false }
     let num_imp = m.num_imported_funcs()
+    let max_clones: u64 = if n_funcs > 700 { 8 } else { 12 }
 
-    // Identify candidate (callee_di, param_idx, const_op) called inside loops
-    let cands: Vec<SpecCand> = []
+    // Compact candidate arrays: sc_key = (cdi << 32) | param_idx (5 fewer Vecs!)
+    let sc_key: Vec<u64> = []
+    let sc_op: Vec<Instr> = []
+    let sc_score: Vec<u64> = []
     let loop_stk: Vec<bool> = []
 
     for fi in 0..n_funcs {
+        let caller_fc: u64 = if has_pgo {
+            match pgo_func_count(m.funcs[fi], pgo) {
+                .Some(c) => c
+                .None => 0u64
+            }
+        } else {
+            1u64
+        }
+        if has_pgo && caller_fc < 100 { continue }
+        let capped_fc: u64 = if caller_fc > 65536u64 { 65536u64 } else { caller_fc }
+
         let code = m.funcs[fi].code
         loop_stk.clear()
         let ld: u32 = 0
         for pc in 0..code.len() {
             match code[pc] {
-                Instr.Block { .. } => loop_stk.push(false)
-                Instr.If { .. } => loop_stk.push(false)
+                Instr.Block { .. } | Instr.If { .. } => loop_stk.push(false)
                 Instr.Loop { .. } => { loop_stk.push(true); ld += 1 }
                 Instr.End => {
                     if !loop_stk.is_empty() {
@@ -859,7 +864,7 @@ priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
                     }
                 }
                 Instr.Call { func_idx } => {
-                    if ld == 0 || func_idx < num_imp { continue }
+                    if func_idx < num_imp || (ld == 0 && (!has_pgo || caller_fc < 1000)) { continue }
                     let cdi = (func_idx - num_imp).to_u64()
                     if cdi >= n_funcs || cdi == fi { continue }
                     let cf = m.funcs[cdi]
@@ -867,29 +872,26 @@ priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
                     if c_len < 20 || c_len > 160 { continue }
                     let n_par = m.func_param_count(cdi)
                     if n_par == 0 || n_par > 8 { continue }
+                    let w: u64 = (if ld > 0 { 16u64 } else { 1u64 }) * capped_fc
                     let spans = find_call_arg_spans_partial(code, pc, n_par, m)
                     for p in 0..n_par.to_u64() {
                         let sp = spans[p]
                         if sp.start == NO_SPAN || sp.end != sp.start + 1 { continue }
                         let cop = code[sp.start]
-                        let is_int_const = (cop is Instr.I32Const { .. }) || (cop is Instr.I64Const { .. })
-                        if !is_int_const { continue }
-                        // Check if already recorded
-                        let found = for ci in 0..cands.len() {
-                            if cands[ci].callee_di == cdi.to_u32() && cands[ci].param_idx == p.to_u32() && cands[ci].const_op == cop {
-                                cands[ci].loop_hits = cands[ci].loop_hits + 1
+                        if !(cop is Instr.I32Const { .. }) && !(cop is Instr.I64Const { .. }) { continue }
+                        let ckey = (cdi << 32) | p
+                        let found = for ci in 0..sc_key.len() {
+                            if sc_key[ci] == ckey && sc_op[ci] == cop {
+                                sc_score[ci] = sc_score[ci] + w
                                 break true
                             }
                         } else {
                             false
                         }
-                        if !found && cands.len() < 64 && param_drives_branch_or_scale(cf, p.to_u32()) {
-                            cands.push(SpecCand {
-                                callee_di: cdi.to_u32()
-                                param_idx: p.to_u32()
-                                const_op: cop
-                                loop_hits: 1
-                            })
+                        if !found && sc_key.len() < 64 && param_drives_branch_or_scale(cf, p.to_u32()) {
+                            sc_key.push(ckey)
+                            sc_op.push(cop)
+                            sc_score.push(w)
                         }
                     }
                 }
@@ -898,91 +900,79 @@ priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
         }
     }
 
-    if cands.is_empty() { return false }
+    if sc_key.is_empty() { return false }
 
-    // Select up to 12 highest-frequency specializations (1 per callee_di to avoid code blowup!)
-    let scores: Vec<u64> = Vec.with_capacity<u64>(cands.len())
-    for i in 0..cands.len() { scores.push(cands[i].loop_hits.to_u64()) }
-    let ord = sort_indices_desc_u64(scores)
+    // Select up to `max_clones` highest-impact specializations (1 per callee_di!)
+    let ord = sort_indices_desc_u64(sc_score)
+    let callee_spec_ci: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let callee_new_idx: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    for _ in 0..n_funcs {
+        callee_spec_ci.push(NO_INDEX)
+        callee_new_idx.push(NO_INDEX)
+    }
 
-    let chosen: Vec<SpecCand> = []
-    let chosen_new_idx: Vec<u32> = []
-    let callee_used: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
-    for _ in 0..n_funcs { callee_used.push(false) }
-
+    let n_chosen: u64 = 0
     for oi in 0..ord.len() {
-        if chosen.len() >= 12 { break }
-        let c = cands[ord[oi].to_u64()]
-        if callee_used[c.callee_di.to_u64()] { continue }
-        callee_used[c.callee_di.to_u64()] = true
+        if n_chosen >= max_clones { break }
+        let idx = ord[oi].to_u64()
+        let cdi = sc_key[idx] >> 32
+        let p_idx = (sc_key[idx] & 0xFFFF_FFFFu64).to_u32()
+        let cop = sc_op[idx]
+        if callee_spec_ci[cdi] != NO_INDEX { continue }
 
-        // Build specialized clone dropping param `c.param_idx` and substituting `c.const_op`
-        let orig = clone_func_body(m.funcs[c.callee_di.to_u64()])
+        let orig = clone_func_body(m.funcs[cdi])
+        orig.pgo_id = NO_INDEX
         let orig_params = m.types[orig.type_idx.to_u64()].params.clone()
         let orig_results = m.types[orig.type_idx.to_u64()].results.clone()
         let new_params: Vec<ValType> = Vec.with_capacity<ValType>(orig_params.len() - 1)
         for pi in 0..orig_params.len() {
-            if pi != c.param_idx.to_u64() { new_params.push(orig_params[pi]) }
+            if pi != p_idx.to_u64() { new_params.push(orig_params[pi]) }
         }
-        let new_tidx = find_or_add_func_type(mut m, move new_params, move orig_results)
-        orig.type_idx = new_tidx
+        orig.type_idx = find_or_add_func_type(mut m, move new_params, move orig_results)
 
         for pc in 0..orig.code.len() {
             match orig.code[pc] {
-                Instr.LocalGet { idx } => {
-                    if idx == c.param_idx { orig.code[pc] = c.const_op }
-                    else if idx > c.param_idx { orig.code[pc] = Instr.LocalGet { idx: idx - 1 } }
+                Instr.LocalGet { idx: li } => {
+                    if li == p_idx { orig.code[pc] = cop }
+                    else if li > p_idx { orig.code[pc] = Instr.LocalGet { idx: li - 1 } }
                 }
-                Instr.LocalSet { idx } => {
-                    if idx > c.param_idx { orig.code[pc] = Instr.LocalSet { idx: idx - 1 } }
-                }
-                Instr.LocalTee { idx } => {
-                    if idx > c.param_idx { orig.code[pc] = Instr.LocalTee { idx: idx - 1 } }
-                }
+                Instr.LocalSet { idx: li } => { if li > p_idx { orig.code[pc] = Instr.LocalSet { idx: li - 1 } } }
+                Instr.LocalTee { idx: li } => { if li > p_idx { orig.code[pc] = Instr.LocalTee { idx: li - 1 } } }
                 _ => ()
             }
         }
 
-        let spec_fidx = num_imp + m.funcs.len().to_u32()
+        callee_spec_ci[cdi] = idx.to_u32()
+        callee_new_idx[cdi] = num_imp + m.funcs.len().to_u32()
         m.funcs.push(move orig)
-        chosen.push(c)
-        chosen_new_idx.push(spec_fidx)
+        n_chosen += 1
     }
 
-    if chosen.is_empty() { return false }
+    if n_chosen == 0 { return false }
 
-    // Rewrite matching call sites across all original functions
     let any_rewritten = false
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
+        // new_target: NO_INDEX=keep, 0xFFFF_FFFE=delete, else Call{new_target}
         let new_target: Vec<u32> = Vec.with_capacity<u32>(clen)
-        for _ in 0..clen {
-            delete_mask.push(false)
-            new_target.push(NO_INDEX)
-        }
+        for _ in 0..clen { new_target.push(NO_INDEX) }
         let fn_ch = false
         let min_safe: u64 = 0
         for pc in 0..clen {
             if code[pc] is Instr.Call { func_idx } {
                 if func_idx < num_imp { continue }
                 let cdi = (func_idx - num_imp).to_u64()
-                if cdi >= n_funcs || !callee_used[cdi] { continue }
-                // Find the chosen specialization for this callee_di
-                let ci_match: u64 = chosen.len()
-                for ci in 0..chosen.len() {
-                    if chosen[ci].callee_di == cdi.to_u32() { ci_match = ci; break }
-                }
-                if ci_match >= chosen.len() { continue }
-                let c = chosen[ci_match]
+                if cdi >= n_funcs || callee_spec_ci[cdi] == NO_INDEX { continue }
+                let ci = callee_spec_ci[cdi].to_u64()
+                let p_idx = sc_key[ci] & 0xFFFF_FFFFu64
                 let n_par = m.func_param_count(cdi)
                 let spans = find_call_arg_spans_partial(code, pc, n_par, m)
-                let sp = spans[c.param_idx.to_u64()]
-                if sp.start != NO_SPAN && sp.end == sp.start + 1 && sp.start >= min_safe && !delete_mask[sp.start] {
-                    if code[sp.start] == c.const_op {
-                        delete_mask[sp.start] = true
-                        new_target[pc] = chosen_new_idx[ci_match]
+                let sp = spans[p_idx]
+                if sp.start != NO_SPAN && sp.end == sp.start + 1 && sp.start >= min_safe && new_target[sp.start] == NO_INDEX {
+                    if code[sp.start] == sc_op[ci] {
+                        new_target[sp.start] = 0xFFFF_FFFEu32
+                        new_target[pc] = callee_new_idx[cdi]
                         min_safe = pc + 1
                         fn_ch = true
                     }
@@ -992,12 +982,9 @@ priv fn specialize_hot_loop_const_calls(mut m: Module) -> bool {
         if fn_ch {
             let nc: Vec<Instr> = Vec.with_capacity<Instr>(clen)
             for pc in 0..clen {
-                if delete_mask[pc] { continue }
-                if new_target[pc] != NO_INDEX {
-                    nc.push(Instr.Call { func_idx: new_target[pc] })
-                } else {
-                    nc.push(code[pc])
-                }
+                let nt = new_target[pc]
+                if nt == 0xFFFF_FFFEu32 { continue }
+                if nt != NO_INDEX { nc.push(Instr.Call { func_idx: nt }) } else { nc.push(code[pc]) }
             }
             m.funcs[fi].code = move nc
             any_rewritten = true
@@ -1016,7 +1003,7 @@ pub fn pass_devirt_rodata_ipsccp_pgo(mut m: Module, level: OptLevel, pgo: PgoPro
     if fold_rodata_loads(mut m) { changed = true }
     if run_ipsccp_const_returns(mut m) { changed = true }
     if level == OptLevel.O3 {
-        if specialize_hot_loop_const_calls(mut m) { changed = true }
+        if specialize_hot_loop_const_calls_pgo(mut m, pgo) { changed = true }
     }
     changed
 }

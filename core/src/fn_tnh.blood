@@ -325,7 +325,7 @@ priv fn tnh_peel_drops(mut func: FuncBody, at: ArityTables) -> bool {
             }
             if peeled { changed = true }
             for _ in 0..drops_needed {
-                out.push(Instr.Drop)
+                push_tag(mut out, 15u32)
             }
             continue
         }
@@ -546,13 +546,13 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
         let a = act[i]
         let op = code[i]
         if a == 1 {
-            out.push(Instr.Drop)
+            push_tag(mut out, 15u32)
             i += 1
             continue
         }
         if a == 2 {
             if op is Instr.BrIf { depth } {
-                out.push(Instr.Drop)
+                push_tag(mut out, 15u32)
                 out.push(Instr.Br { depth })
                 i += 1
                 continue
@@ -561,7 +561,7 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
         if a == 3 {
             let ep = bmap.match_end[i]
             if ep != NO_INDEX {
-                out.push(Instr.Drop)
+                push_tag(mut out, 15u32)
                 i = ep.to_u64() + 1
                 continue
             }
@@ -569,7 +569,7 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
         if a == 4 {
             let elp = bmap.match_else[i]
             if elp != NO_INDEX && op is Instr.If { bt } {
-                out.push(Instr.Drop)
+                push_tag(mut out, 15u32)
                 out.push(Instr.Block { bt })
                 i = elp.to_u64() + 1
                 continue
@@ -578,7 +578,7 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
         if a == 5 {
             let elp = bmap.match_else[i]
             if elp != NO_INDEX && op is Instr.If { bt } {
-                out.push(Instr.Drop)
+                push_tag(mut out, 15u32)
                 out.push(Instr.Block { bt })
                 skip_else_from[elp.to_u64()] = true
                 i += 1
@@ -586,8 +586,8 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
             }
         }
         if a == 6 {
-            out.push(Instr.Drop)
-            out.push(Instr.Block { bt: BlockType.Empty })
+            push_tag(mut out, 15u32)
+            push_ctrl(mut out, 0u32)
             i += 1
             continue
         }

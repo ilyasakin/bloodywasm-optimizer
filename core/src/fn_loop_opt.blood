@@ -12,6 +12,49 @@ priv fn pop_i_lo(mut v: Vec<Instr>) -> Instr {
     v.pop() catch { NotFound {} => Instr.Nop }
 }
 
+// Compact shared `Instr` emitters: avoids duplicating 24-byte enum construction on
+// the shadow stack across ~500 push sites (~45 B -> ~7 B per call under `--opt z`!)
+pub fn push_lget(mut out: Vec<Instr>, idx: u32) { out.push(Instr.LocalGet { idx }) }
+pub fn push_lset(mut out: Vec<Instr>, idx: u32) { out.push(Instr.LocalSet { idx }) }
+pub fn push_ltee(mut out: Vec<Instr>, idx: u32) { out.push(Instr.LocalTee { idx }) }
+pub fn push_i32c(mut out: Vec<Instr>, v: i32) { out.push(Instr.I32Const { v }) }
+pub fn push_i64c(mut out: Vec<Instr>, v: i64) { out.push(Instr.I64Const { v }) }
+pub fn push_brif(mut out: Vec<Instr>, depth: u32) { out.push(Instr.BrIf { depth }) }
+pub fn push_simd(mut out: Vec<Instr>, sub: u32) { out.push(Instr.SimdOp { sub }) }
+pub fn push_ctrl(mut out: Vec<Instr>, kind: u32) {
+    // 0 = Block(Empty), 1 = Loop(Empty), 2 = If(Empty), 3 = Else, 4 = End
+    if kind == 0u32 { out.push(Instr.Block { bt: BlockType.Empty }) }
+    else if kind == 1u32 { out.push(Instr.Loop { bt: BlockType.Empty }) }
+    else if kind == 2u32 { out.push(Instr.If { bt: BlockType.Empty }) }
+    else if kind == 3u32 { out.push(Instr.Else) }
+    else { out.push(Instr.End) }
+}
+pub fn push_tag(mut out: Vec<Instr>, tag: u32) {
+    let op = match tag {
+        0u32 => Instr.I32Add
+        1u32 => Instr.I32Sub
+        2u32 => Instr.I32And
+        3u32 => Instr.I32Or
+        4u32 => Instr.I32Eqz
+        5u32 => Instr.I32Eq
+        6u32 => Instr.I32Ne
+        7u32 => Instr.I32LtU
+        8u32 => Instr.I32LeU
+        9u32 => Instr.I32GeU
+        10u32 => Instr.I32Shl
+        11u32 => Instr.I32WrapI64
+        12u32 => Instr.I64Add
+        13u32 => Instr.I64Sub
+        14u32 => Instr.I64Eqz
+        15u32 => Instr.Drop
+        16u32 => Instr.I64LtU
+        17u32 => Instr.I64LeU
+        18u32 => Instr.I64GeU
+        _ => Instr.Nop
+    }
+    out.push(op)
+}
+
 // Helper: extract uniform repeated byte value from an `i32` or `i64` constant (e.g. `0`, `-1`, `0x8080...`)
 priv fn uniform_fill_byte_i32(v: i32) -> Option<i32> {
     let u = v.to_u32()
@@ -48,46 +91,46 @@ priv fn uniform_fill_byte_i64(v: i64) -> Option<i32> {
 //    (guarded by `memory.size < 65536` when `mem` isn't statically < 4 GiB, or runs directly!)
 // ----------------------------------------------------------------------------
 priv fn emit_const_fill_body(mut out: Vec<Instr>, base_l: u32, base_off: i32, fill_byte: i32, end_v: i32, idx_l: u32) {
-    out.push(Instr.LocalGet { idx: base_l })
+    push_lget(mut out, base_l)
     if base_off != 0 {
-        out.push(Instr.I32Const { v: base_off })
-        out.push(Instr.I32Add)
+        push_i32c(mut out, base_off)
+        push_tag(mut out, 0u32)
     }
-    out.push(Instr.I32Const { v: fill_byte })
-    out.push(Instr.I32Const { v: end_v })
+    push_i32c(mut out, fill_byte)
+    push_i32c(mut out, end_v)
     out.push(instr_memory_fill(0))
-    out.push(Instr.I32Const { v: end_v })
-    out.push(Instr.LocalSet { idx: idx_l })
+    push_i32c(mut out, end_v)
+    push_lset(mut out, idx_l)
 }
 
 priv fn emit_scaled_cnt(mut out: Vec<Instr>, cnt_l: u32, shift: i32) {
-    out.push(Instr.LocalGet { idx: cnt_l })
-    out.push(Instr.I32WrapI64)
+    push_lget(mut out, cnt_l)
+    push_tag(mut out, 11u32)
     if shift > 0 {
-        out.push(Instr.I32Const { v: shift })
-        out.push(Instr.I32Shl)
+        push_i32c(mut out, shift)
+        push_tag(mut out, 10u32)
     }
 }
 
 priv fn emit_simd_memchr_core(mut func: FuncBody, mut out: Vec<Instr>, p_l: u32, tgt: i32) {
-    out.push(Instr.Loop { bt: BlockType.Empty })
-    out.push(Instr.LocalGet { idx: p_l })
-    out.push(Instr.I32Const { v: 65535 })
-    out.push(Instr.I32And)
-    out.push(Instr.I32Const { v: 65520 })
+    push_ctrl(mut out, 1u32)
+    push_lget(mut out, p_l)
+    push_i32c(mut out, 65535)
+    push_tag(mut out, 2u32)
+    push_i32c(mut out, 65520)
     out.push(Instr.I32GtU)
-    out.push(Instr.BrIf { depth: 1 })
-    out.push(Instr.LocalGet { idx: p_l })
+    push_brif(mut out, 1)
+    push_lget(mut out, p_l)
     out.push(instr_v128_load(mut func, 0, 0))
-    out.push(Instr.I32Const { v: tgt })
-    out.push(Instr.SimdOp { sub: SIMD_I8X16_SPLAT })
-    out.push(Instr.SimdOp { sub: SIMD_I8X16_EQ })
-    out.push(Instr.SimdOp { sub: SIMD_I8X16_BITMASK })
-    out.push(Instr.BrIf { depth: 1 })
-    out.push(Instr.LocalGet { idx: p_l })
-    out.push(Instr.I32Const { v: 16 })
-    out.push(Instr.I32Add)
-    out.push(Instr.LocalSet { idx: p_l })
+    push_i32c(mut out, tgt)
+    push_simd(mut out, SIMD_I8X16_SPLAT)
+    push_simd(mut out, SIMD_I8X16_EQ)
+    push_simd(mut out, SIMD_I8X16_BITMASK)
+    push_brif(mut out, 1)
+    push_lget(mut out, p_l)
+    push_i32c(mut out, 16)
+    push_tag(mut out, 0u32)
+    push_lset(mut out, p_l)
 }
 
 priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
@@ -170,13 +213,13 @@ priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> b
                             emit_const_fill_body(mut out, base_l, base_off, fill_byte, end_v, idx_l)
                         } else {
                             out.push(Instr.MemorySize { mem_idx: 0 })
-                            out.push(Instr.I32Const { v: 65536 })
-                            out.push(Instr.I32LtU)
-                            out.push(Instr.If { bt: BlockType.Empty })
+                            push_i32c(mut out, 65536)
+                            push_tag(mut out, 7u32)
+                            push_ctrl(mut out, 2u32)
                             emit_const_fill_body(mut out, base_l, base_off, fill_byte, end_v, idx_l)
-                            out.push(Instr.Else)
+                            push_ctrl(mut out, 3u32)
                             for p in i..(le + 1) { out.push(code[p]) }
-                            out.push(Instr.End)
+                            push_ctrl(mut out, 4u32)
                         }
                         changed = true
                         i = le + 1
@@ -251,42 +294,42 @@ priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -
             }
             if fill_byte >= 0 {
                 // Guard: `(n <= max_n) & (memory.size < 65536)` (and skip memory.fill when `n == 0` -> `br exit_d`!)
-                out.push(Instr.LocalGet { idx: n_l })
-                out.push(Instr.I64Eqz)
-                out.push(Instr.BrIf { depth: exit_d - 1 })
-                out.push(Instr.LocalGet { idx: n_l })
-                out.push(Instr.I64Const { v: max_n })
-                out.push(Instr.I64LeU)
+                push_lget(mut out, n_l)
+                push_tag(mut out, 14u32)
+                push_brif(mut out, exit_d - 1)
+                push_lget(mut out, n_l)
+                push_i64c(mut out, max_n)
+                push_tag(mut out, 17u32)
                 if !mem_always_lt_4g {
                     out.push(Instr.MemorySize { mem_idx: 0 })
-                    out.push(Instr.I32Const { v: 65536 })
-                    out.push(Instr.I32LtU)
-                    out.push(Instr.I32And)
+                    push_i32c(mut out, 65536)
+                    push_tag(mut out, 7u32)
+                    push_tag(mut out, 2u32)
                 }
-                out.push(Instr.If { bt: BlockType.Empty })
-                out.push(Instr.LocalGet { idx: p_l })
-                out.push(Instr.I32Const { v: fill_byte })
+                push_ctrl(mut out, 2u32)
+                push_lget(mut out, p_l)
+                push_i32c(mut out, fill_byte)
                 emit_scaled_cnt(mut out, n_l, shift)
                 out.push(instr_memory_fill(0))
-                out.push(Instr.LocalGet { idx: p_l })
+                push_lget(mut out, p_l)
                 emit_scaled_cnt(mut out, n_l, shift)
-                out.push(Instr.I32Add)
-                out.push(Instr.LocalSet { idx: p_l })
-                out.push(Instr.I64Const { v: 0 })
-                out.push(Instr.LocalSet { idx: n_l })
+                push_tag(mut out, 0u32)
+                push_lset(mut out, p_l)
+                push_i64c(mut out, 0)
+                push_lset(mut out, n_l)
                 out.push(Instr.Br { depth: exit_d })
-                out.push(Instr.Else)
+                push_ctrl(mut out, 3u32)
                 // Fallback loop inside `Else`: increment `exit_d` by `+1`!
                 let p = i
                 while p <= i + 16 {
                     if p == i + 3 {
-                        out.push(Instr.BrIf { depth: exit_d + 1 })
+                        push_brif(mut out, exit_d + 1)
                     } else {
                         out.push(code[p])
                     }
                     p += 1
                 }
-                out.push(Instr.End)
+                push_ctrl(mut out, 4u32)
                 changed = true
                 i += 17
                 continue
@@ -392,57 +435,57 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
             if shift >= 0 {
                 // Guard: `cnt != 0 && cnt <= max_cnt && (step==1 || (cnt & (w-1)) == 0) && memory.size < 65536
                 //        && (dst == src || (u32)(dst - src) >=_u bytes)`
-                out.push(Instr.LocalGet { idx: cnt_l })
-                out.push(Instr.I64Const { v: 0 })
+                push_lget(mut out, cnt_l)
+                push_i64c(mut out, 0)
                 out.push(Instr.I64Ne)
-                out.push(Instr.LocalGet { idx: cnt_l })
-                out.push(Instr.I64Const { v: max_cnt })
-                out.push(Instr.I64LeU)
-                out.push(Instr.I32And)
+                push_lget(mut out, cnt_l)
+                push_i64c(mut out, max_cnt)
+                push_tag(mut out, 17u32)
+                push_tag(mut out, 2u32)
                 if step > 1 {
-                    out.push(Instr.LocalGet { idx: cnt_l })
-                    out.push(Instr.I64Const { v: step - 1 })
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, step - 1)
                     out.push(Instr.I64And)
-                    out.push(Instr.I64Eqz)
-                    out.push(Instr.I32And)
+                    push_tag(mut out, 14u32)
+                    push_tag(mut out, 2u32)
                 }
                 if !mem_always_lt_4g {
                     out.push(Instr.MemorySize { mem_idx: 0 })
-                    out.push(Instr.I32Const { v: 65536 })
-                    out.push(Instr.I32LtU)
-                    out.push(Instr.I32And)
+                    push_i32c(mut out, 65536)
+                    push_tag(mut out, 7u32)
+                    push_tag(mut out, 2u32)
                 }
                 // Overlap guard: `(dst == src) || ((u32)(dst - src) >=_u bytes)`
-                out.push(Instr.LocalGet { idx: dst_l })
-                out.push(Instr.LocalGet { idx: src_l })
-                out.push(Instr.I32Eq)
-                out.push(Instr.LocalGet { idx: dst_l })
-                out.push(Instr.LocalGet { idx: src_l })
-                out.push(Instr.I32Sub)
+                push_lget(mut out, dst_l)
+                push_lget(mut out, src_l)
+                push_tag(mut out, 5u32)
+                push_lget(mut out, dst_l)
+                push_lget(mut out, src_l)
+                push_tag(mut out, 1u32)
                 emit_scaled_cnt(mut out, cnt_l, shift)
-                out.push(Instr.I32GeU)
-                out.push(Instr.I32Or)
-                out.push(Instr.I32And)
-                out.push(Instr.If { bt: BlockType.Empty })
-                out.push(Instr.LocalGet { idx: dst_l })
-                out.push(Instr.LocalGet { idx: src_l })
+                push_tag(mut out, 9u32)
+                push_tag(mut out, 3u32)
+                push_tag(mut out, 2u32)
+                push_ctrl(mut out, 2u32)
+                push_lget(mut out, dst_l)
+                push_lget(mut out, src_l)
                 emit_scaled_cnt(mut out, cnt_l, shift)
                 out.push(instr_memory_copy(0, 0))
-                out.push(Instr.LocalGet { idx: src_l })
+                push_lget(mut out, src_l)
                 emit_scaled_cnt(mut out, cnt_l, shift)
-                out.push(Instr.I32Add)
-                out.push(Instr.LocalSet { idx: src_l })
-                out.push(Instr.LocalGet { idx: dst_l })
+                push_tag(mut out, 0u32)
+                push_lset(mut out, src_l)
+                push_lget(mut out, dst_l)
                 emit_scaled_cnt(mut out, cnt_l, shift)
-                out.push(Instr.I32Add)
-                out.push(Instr.LocalSet { idx: dst_l })
-                out.push(Instr.I64Const { v: 0 })
-                out.push(Instr.LocalSet { idx: cnt_l })
-                out.push(Instr.Else)
+                push_tag(mut out, 0u32)
+                push_lset(mut out, dst_l)
+                push_i64c(mut out, 0)
+                push_lset(mut out, cnt_l)
+                push_ctrl(mut out, 3u32)
                 // Fallback loop (only `br_if 0` targeting itself -> depths unchanged!)
                 let p = i
                 while p <= i + 20 { out.push(code[p]); p += 1 }
-                out.push(Instr.End)
+                push_ctrl(mut out, 4u32)
                 changed = true
                 i += 21
                 continue
@@ -519,21 +562,21 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
             && code[i + 17] == (Instr.BrIf { depth: 1 })
             && code[i + 18] is Instr.Br { .. }
         {
-            out.push(Instr.Block { bt: BlockType.Empty })
-            out.push(Instr.LocalGet { idx: n_l })
-            out.push(Instr.I64Const { v: 16 })
-            out.push(Instr.I64LtU)
-            out.push(Instr.BrIf { depth: 0 })
+            push_ctrl(mut out, 0u32)
+            push_lget(mut out, n_l)
+            push_i64c(mut out, 16)
+            push_tag(mut out, 16u32)
+            push_brif(mut out, 0)
             emit_simd_memchr_core(mut func, mut out, p_l, tgt)
-            out.push(Instr.LocalGet { idx: n_l })
-            out.push(Instr.I64Const { v: 16 })
-            out.push(Instr.I64Sub)
-            out.push(Instr.LocalTee { idx: n_l })
-            out.push(Instr.I64Const { v: 16 })
-            out.push(Instr.I64GeU)
-            out.push(Instr.BrIf { depth: 0 })
-            out.push(Instr.End)
-            out.push(Instr.End)
+            push_lget(mut out, n_l)
+            push_i64c(mut out, 16)
+            push_tag(mut out, 13u32)
+            push_ltee(mut out, n_l)
+            push_i64c(mut out, 16)
+            push_tag(mut out, 18u32)
+            push_brif(mut out, 0)
+            push_ctrl(mut out, 4u32)
+            push_ctrl(mut out, 4u32)
             // Keep original scalar loop untouched right after!
             let p = i
             while p <= i + 20 { out.push(code[p]); p += 1 }
@@ -594,30 +637,30 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
                     let end_l = if idx_l == c_l1 { c_l2 } else { c_l1 }
                     // Prepend 16-byte SIMD128 fast-skip loop (strictly guarded by `i < end && (end - i) >= 16`
                     // AND `(p & 65535) <= 65520` -> 100% sound & trap-exact!)
-                    out.push(Instr.Block { bt: BlockType.Empty })
-                    out.push(Instr.LocalGet { idx: idx_l })
-                    out.push(Instr.LocalGet { idx: end_l })
-                    out.push(Instr.I64GeU)
-                    out.push(Instr.BrIf { depth: 0 })
-                    out.push(Instr.LocalGet { idx: end_l })
-                    out.push(Instr.LocalGet { idx: idx_l })
-                    out.push(Instr.I64Sub)
-                    out.push(Instr.I64Const { v: 16 })
-                    out.push(Instr.I64LtU)
-                    out.push(Instr.BrIf { depth: 0 })
+                    push_ctrl(mut out, 0u32)
+                    push_lget(mut out, idx_l)
+                    push_lget(mut out, end_l)
+                    push_tag(mut out, 18u32)
+                    push_brif(mut out, 0)
+                    push_lget(mut out, end_l)
+                    push_lget(mut out, idx_l)
+                    push_tag(mut out, 13u32)
+                    push_i64c(mut out, 16)
+                    push_tag(mut out, 16u32)
+                    push_brif(mut out, 0)
                     emit_simd_memchr_core(mut func, mut out, p_l, tgt)
-                    out.push(Instr.LocalGet { idx: idx_l })
-                    out.push(Instr.I64Const { v: 16 })
-                    out.push(Instr.I64Add)
-                    out.push(Instr.LocalSet { idx: idx_l })
-                    out.push(Instr.LocalGet { idx: end_l })
-                    out.push(Instr.LocalGet { idx: idx_l })
-                    out.push(Instr.I64Sub)
-                    out.push(Instr.I64Const { v: 16 })
-                    out.push(Instr.I64GeU)
-                    out.push(Instr.BrIf { depth: 0 })
-                    out.push(Instr.End)
-                    out.push(Instr.End)
+                    push_lget(mut out, idx_l)
+                    push_i64c(mut out, 16)
+                    push_tag(mut out, 12u32)
+                    push_lset(mut out, idx_l)
+                    push_lget(mut out, end_l)
+                    push_lget(mut out, idx_l)
+                    push_tag(mut out, 13u32)
+                    push_i64c(mut out, 16)
+                    push_tag(mut out, 18u32)
+                    push_brif(mut out, 0)
+                    push_ctrl(mut out, 4u32)
+                    push_ctrl(mut out, 4u32)
                     let p = i
                     while p <= le { out.push(code[p]); p += 1 }
                     changed = true
@@ -664,27 +707,27 @@ priv fn emit_disjoint_guard(
     // Disjoint iff `(A + ptr_sz <=_u fb_start || A >=_u fb_end) && (A <=_u 0xFFFF_FFFF - ptr_sz)`
     // Compact equivalent: `(A <=_u max_a) & ((A + ptr_sz <=_u fb_start) | (A >=_u fb_end))`
     let max_a: i32 = (0xFFFF_FFFFu32 - ptr_sz.to_u32()).to_i32()
-    out.push(Instr.LocalGet { idx: ptr_l })
+    push_lget(mut out, ptr_l)
     if ptr_off != 0 {
-        out.push(Instr.I32Const { v: ptr_off.to_i32() })
-        out.push(Instr.I32Add)
+        push_i32c(mut out, ptr_off.to_i32())
+        push_tag(mut out, 0u32)
     }
-    out.push(Instr.I32Const { v: max_a })
-    out.push(Instr.I32LeU)
-    out.push(Instr.LocalGet { idx: ptr_l })
-    out.push(Instr.I32Const { v: (ptr_off + ptr_sz.to_u32()).to_i32() })
-    out.push(Instr.I32Add)
-    out.push(Instr.LocalGet { idx: fb_start_l })
-    out.push(Instr.I32LeU)
-    out.push(Instr.LocalGet { idx: ptr_l })
+    push_i32c(mut out, max_a)
+    push_tag(mut out, 8u32)
+    push_lget(mut out, ptr_l)
+    push_i32c(mut out, (ptr_off + ptr_sz.to_u32()).to_i32())
+    push_tag(mut out, 0u32)
+    push_lget(mut out, fb_start_l)
+    push_tag(mut out, 8u32)
+    push_lget(mut out, ptr_l)
     if ptr_off != 0 {
-        out.push(Instr.I32Const { v: ptr_off.to_i32() })
-        out.push(Instr.I32Add)
+        push_i32c(mut out, ptr_off.to_i32())
+        push_tag(mut out, 0u32)
     }
-    out.push(Instr.LocalGet { idx: fb_end_l })
-    out.push(Instr.I32GeU)
-    out.push(Instr.I32Or)
-    out.push(Instr.I32And)
+    push_lget(mut out, fb_end_l)
+    push_tag(mut out, 9u32)
+    push_tag(mut out, 3u32)
+    push_tag(mut out, 2u32)
 }
 
 priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bool {
@@ -878,75 +921,75 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     //   `(cnt != 0) & (cnt <= 4096) & ([hdr+16] != 0)`
                     //   -> then check `fb_start = [hdr+0] + off`, `fb_end = fb_start + cnt*stride + 4`,
                     //      `fb_end >=_u fb_start`, `(fb_start & 1) == 0`, disjoint(hdr..+24), disjoint(tex+toff..+4)!
-                    out.push(Instr.LocalGet { idx: cnt_l })
-                    out.push(Instr.I64Const { v: 1 })
-                    out.push(Instr.I64Sub)
-                    out.push(Instr.I64Const { v: 4095 })
-                    out.push(Instr.I64LeU)
-                    out.push(Instr.LocalGet { idx: hdr_l })
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 1)
+                    push_tag(mut out, 13u32)
+                    push_i64c(mut out, 4095)
+                    push_tag(mut out, 17u32)
+                    push_lget(mut out, hdr_l)
                     out.push(Instr.I64Load { align: 3, offset: 16 })
-                    out.push(Instr.I64Eqz)
-                    out.push(Instr.I32Eqz)
-                    out.push(Instr.I32And)
-                    out.push(Instr.If { bt: BlockType.Empty })
+                    push_tag(mut out, 14u32)
+                    push_tag(mut out, 4u32)
+                    push_tag(mut out, 2u32)
+                    push_ctrl(mut out, 2u32)
                     // Compute `fb_l = [hdr+0]`, `fbs_l = fb_l + off_l`, `fbe_l = fbs_l + cnt*stride + 4`
-                    out.push(Instr.LocalGet { idx: hdr_l })
+                    push_lget(mut out, hdr_l)
                     out.push(Instr.I32Load { align: 2, offset: 0 })
-                    out.push(Instr.LocalTee { idx: fb_l })
-                    out.push(Instr.LocalGet { idx: off_l })
-                    out.push(Instr.I32Add)
-                    out.push(Instr.LocalTee { idx: fbs_l })
-                    out.push(Instr.LocalGet { idx: cnt_l })
-                    out.push(Instr.I32WrapI64)
-                    out.push(Instr.I32Const { v: stride })
+                    push_ltee(mut out, fb_l)
+                    push_lget(mut out, off_l)
+                    push_tag(mut out, 0u32)
+                    push_ltee(mut out, fbs_l)
+                    push_lget(mut out, cnt_l)
+                    push_tag(mut out, 11u32)
+                    push_i32c(mut out, stride)
                     out.push(Instr.I32Mul)
-                    out.push(Instr.I32Const { v: 4 })
-                    out.push(Instr.I32Add)
-                    out.push(Instr.I32Add)
-                    out.push(Instr.LocalTee { idx: fbe_l })
-                    out.push(Instr.LocalGet { idx: fbs_l })
-                    out.push(Instr.I32GeU)
-                    out.push(Instr.LocalGet { idx: fbs_l })
-                    out.push(Instr.I32Const { v: 1 })
-                    out.push(Instr.I32And)
-                    out.push(Instr.I32Eqz)
-                    out.push(Instr.I32And)
+                    push_i32c(mut out, 4)
+                    push_tag(mut out, 0u32)
+                    push_tag(mut out, 0u32)
+                    push_ltee(mut out, fbe_l)
+                    push_lget(mut out, fbs_l)
+                    push_tag(mut out, 9u32)
+                    push_lget(mut out, fbs_l)
+                    push_i32c(mut out, 1)
+                    push_tag(mut out, 2u32)
+                    push_tag(mut out, 4u32)
+                    push_tag(mut out, 2u32)
                     emit_disjoint_guard(mut out, hdr_l, 0, 24, fbs_l, fbe_l)
-                    out.push(Instr.I32And)
+                    push_tag(mut out, 2u32)
                     if tex_hdr_l != NO_INDEX {
                         emit_disjoint_guard(mut out, tex_hdr_l, tex_off, 4, fbs_l, fbe_l)
-                        out.push(Instr.I32And)
+                        push_tag(mut out, 2u32)
                     }
-                    out.push(Instr.If { bt: BlockType.Empty })
+                    push_ctrl(mut out, 2u32)
                     // Hoist `tex_ptr` once before fast loop!
                     if tex_hdr_l != NO_INDEX {
-                        out.push(Instr.LocalGet { idx: tex_hdr_l })
+                        push_lget(mut out, tex_hdr_l)
                         out.push(Instr.I32Load { align: 2, offset: tex_off })
-                        out.push(Instr.LocalSet { idx: tex_l_reg })
+                        push_lset(mut out, tex_l_reg)
                     }
                     // Build hoisted fast loop (no bail check, hoisted `fb_l` & `tex_l_reg`, `store16 + store8`!)
                     let fast_l: Vec<Instr> = Vec.with_capacity<Instr>(le - i)
-                    fast_l.push(Instr.Loop { bt: BlockType.Empty })
+                    push_ctrl(mut fast_l, 1u32)
                     let q = bail_end
                     while q <= le {
                         if tex_hdr_l != NO_INDEX && q == tex_pc {
-                            fast_l.push(Instr.LocalGet { idx: tex_l_reg })
+                            push_lget(mut fast_l, tex_l_reg)
                             q += 2
                             continue
                         }
                         if q == st_pc {
                             // Fused `store16(fb+off, col)` + `store8(fb+off+2, col>>16)` (preserves `tmp_l = fb+off`!)
-                            fast_l.push(Instr.LocalGet { idx: fb_l })
-                            fast_l.push(Instr.LocalGet { idx: off_l })
-                            fast_l.push(Instr.I32Add)
-                            fast_l.push(Instr.LocalTee { idx: tmp_l })
-                            fast_l.push(Instr.LocalGet { idx: col_l })
+                            push_lget(mut fast_l, fb_l)
+                            push_lget(mut fast_l, off_l)
+                            push_tag(mut fast_l, 0u32)
+                            push_ltee(mut fast_l, tmp_l)
+                            push_lget(mut fast_l, col_l)
                             fast_l.push(Instr.I32Store16 { align: 0, offset: 0 })
-                            fast_l.push(Instr.LocalGet { idx: tmp_l })
-                            fast_l.push(Instr.I32Const { v: 2 })
-                            fast_l.push(Instr.I32Add)
-                            fast_l.push(Instr.LocalGet { idx: col_l })
-                            fast_l.push(Instr.I32Const { v: 16 })
+                            push_lget(mut fast_l, tmp_l)
+                            push_i32c(mut fast_l, 2)
+                            push_tag(mut fast_l, 0u32)
+                            push_lget(mut fast_l, col_l)
+                            push_i32c(mut fast_l, 16)
                             fast_l.push(Instr.I32ShrU)
                             fast_l.push(Instr.I32Store8 { align: 0, offset: 0 })
                             q += 26
@@ -960,12 +1003,12 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     }
                     // Inside 2 nested `If`s -> outer branches increment by `+2`!
                     emit_slice_inc_br_by_nd(fast_l, 0, fast_l.len(), 0, 2, mut out, func.br_tables, mut new_br_tables)
-                    out.push(Instr.Else)
+                    push_ctrl(mut out, 3u32)
                     emit_slice_inc_br_by_nd(code, i, le + 1, 0, 2, mut out, func.br_tables, mut new_br_tables)
-                    out.push(Instr.End)
-                    out.push(Instr.Else)
+                    push_ctrl(mut out, 4u32)
+                    push_ctrl(mut out, 3u32)
                     emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
-                    out.push(Instr.End)
+                    push_ctrl(mut out, 4u32)
                     changed = true
                     matched = true
                     i = le + 1
@@ -1027,7 +1070,7 @@ pub fn emit_slice_inc_br_by_nd(
             }
             Instr.BrIf { depth } => {
                 let d = if depth >= nd { depth + delta } else { depth }
-                out.push(Instr.BrIf { depth: d })
+                push_brif(mut out, d)
             }
             Instr.BrTable { table_idx, default_depth } => {
                 let new_def = if default_depth >= nd { default_depth + delta } else { default_depth }
@@ -1128,22 +1171,22 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
 
                     if ok && has_cold_call {
                         // Build fast loop body: `block $done { block $bail { loop $fast { get hdr; i64.load O; i64.eqz; br_if 1; <prefix>; <suffix> } br 1 } <slow> }`
-                        out.push(Instr.Block { bt: BlockType.Empty }) // $done
-                        out.push(Instr.Block { bt: BlockType.Empty }) // $bail
-                        out.push(Instr.Loop { bt: BlockType.Empty })
-                        out.push(Instr.LocalGet { idx: hdr_l })
+                        push_ctrl(mut out, 0u32) // $done
+                        push_ctrl(mut out, 0u32) // $bail
+                        push_ctrl(mut out, 1u32)
+                        push_lget(mut out, hdr_l)
                         out.push(Instr.I64Load { align: ld_al, offset: ld_off })
-                        out.push(Instr.I64Eqz)
-                        out.push(Instr.BrIf { depth: 1 })
+                        push_tag(mut out, 14u32)
+                        push_brif(mut out, 1)
                         // Emit `<prefix>` (`i+1..cond_pc`) and `<suffix>` (`if_end+1..le`) with `init_nd = 1`, `delta = 2`!
                         emit_slice_inc_br_by_nd(code, i + 1, cond_pc, 1, 2, mut out, func.br_tables, mut new_br_tables)
                         emit_slice_inc_br_by_nd(code, if_end + 1, le, 1, 2, mut out, func.br_tables, mut new_br_tables)
-                        out.push(Instr.End) // end fast loop
+                        push_ctrl(mut out, 4u32) // end fast loop
                         out.push(Instr.Br { depth: 1 }) // jump to `$done`!
-                        out.push(Instr.End) // end `$bail`
+                        push_ctrl(mut out, 4u32) // end `$bail`
                         // Exact original slow loop (outer branches incremented by `+1` for `$done`!)
                         emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
-                        out.push(Instr.End) // end `$done`
+                        push_ctrl(mut out, 4u32) // end `$done`
                         changed = true
                         matched = true
                         i = le + 1
@@ -1200,7 +1243,7 @@ priv fn emit_inverted_cond(code: Vec<Instr>, cond_s: u64, brif_pc: u64, mut out:
         return
     }
     for p in cond_s..brif_pc { out.push(code[p]) }
-    out.push(Instr.I32Eqz)
+    push_tag(mut out, 4u32)
 }
 
 priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
@@ -1270,13 +1313,13 @@ priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
                     }
                     if ok {
                         emit_inverted_cond(code, cond_s, brif_pc, mut out)
-                        out.push(Instr.If { bt: BlockType.Empty })
-                        out.push(Instr.Loop { bt: BlockType.Empty })
+                        push_ctrl(mut out, 2u32)
+                        push_ctrl(mut out, 1u32)
                         for p in (brif_pc + 1)..(le - 1) { out.push(code[p]) }
                         emit_inverted_cond(code, cond_s, brif_pc, mut out)
-                        out.push(Instr.BrIf { depth: 0 })
-                        out.push(Instr.End)
-                        out.push(Instr.End)
+                        push_brif(mut out, 0)
+                        push_ctrl(mut out, 4u32)
+                        push_ctrl(mut out, 4u32)
                         changed = true
                         matched = true
                         i = be + 1
@@ -1309,13 +1352,25 @@ priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
 //      (`((addr + off) & 65535) <= 65520`) -> 1× `v128.store` (zero guard, smaller!).
 // ============================================================================
 
-priv fn scalar_to_simd_binop(op: Instr, is_f32: bool) -> u32 {
-    if is_f32 {
+priv fn scalar_to_simd_binop(op: Instr, kind: u32) -> u32 {
+    // kind: 0 = i32x4, 1 = f32x4, 2 = i8x16
+    if kind == 1u32 {
         match op {
             Instr.F32Add => SIMD_F32X4_ADD
             Instr.F32Sub => SIMD_F32X4_SUB
             Instr.F32Mul => SIMD_F32X4_MUL
             Instr.F32Div => SIMD_F32X4_DIV
+            Instr.F32Min => SIMD_F32X4_MIN
+            Instr.F32Max => SIMD_F32X4_MAX
+            _ => 0u32
+        }
+    } else if kind == 2u32 {
+        match op {
+            Instr.I32Or => SIMD_V128_OR
+            Instr.I32And => SIMD_V128_AND
+            Instr.I32Xor => SIMD_V128_XOR
+            Instr.I32Add => SIMD_I8X16_ADD
+            Instr.I32Sub => SIMD_I8X16_SUB
             _ => 0u32
         }
     } else {
@@ -1329,6 +1384,89 @@ priv fn scalar_to_simd_binop(op: Instr, is_f32: bool) -> u32 {
             _ => 0u32
         }
     }
+}
+
+priv fn emit_mem0_inbounds_guard(mut out: Vec<Instr>, ptr_l: u32, cnt_l: u32, shift_b: i32) {
+    // `(ptr + (cnt << shift_b) >=_u ptr) & (ptr + (cnt << shift_b) <=_u (memory.size << 16))`
+    push_lget(mut out, ptr_l)
+    emit_scaled_cnt(mut out, cnt_l, shift_b)
+    push_tag(mut out, 0u32)
+    push_lget(mut out, ptr_l)
+    push_tag(mut out, 9u32)
+    push_lget(mut out, ptr_l)
+    emit_scaled_cnt(mut out, cnt_l, shift_b)
+    push_tag(mut out, 0u32)
+    out.push(Instr.MemorySize { mem_idx: 0 })
+    push_i32c(mut out, 16)
+    push_tag(mut out, 10u32)
+    push_tag(mut out, 8u32)
+    push_tag(mut out, 2u32)
+}
+
+priv fn emit_disjoint_range_guard(mut out: Vec<Instr>, a_l: u32, b_l: u32, cnt_l: u32, shift_b: i32) {
+    // `(a == b) | (a + bytes <=_u b) | (b + bytes <=_u a)` (assumes neither wraps mod 2^32!)
+    push_lget(mut out, a_l)
+    push_lget(mut out, b_l)
+    push_tag(mut out, 5u32)
+    push_lget(mut out, a_l)
+    emit_scaled_cnt(mut out, cnt_l, shift_b)
+    push_tag(mut out, 0u32)
+    push_lget(mut out, b_l)
+    push_tag(mut out, 8u32)
+    push_tag(mut out, 3u32)
+    push_lget(mut out, b_l)
+    emit_scaled_cnt(mut out, cnt_l, shift_b)
+    push_tag(mut out, 0u32)
+    push_lget(mut out, a_l)
+    push_tag(mut out, 8u32)
+    push_tag(mut out, 3u32)
+}
+
+priv fn match_ptr_inc(code: Vec<Instr>, pc: u64, stride: i32) -> u32 {
+    if code[pc] is Instr.LocalGet { idx: p }
+        && code[pc + 1] == (Instr.I32Const { v: stride })
+        && code[pc + 2] == Instr.I32Add
+        && code[pc + 3] == (Instr.LocalSet { idx: p })
+    { p } else { NO_INDEX }
+}
+
+priv fn match_cnt_dec_br0(code: Vec<Instr>, pc: u64, le: u64, step: i64) -> u32 {
+    if pc + 6 == le - 1
+        && code[pc] is Instr.LocalGet { idx: cl }
+        && ((code[pc + 1] == (Instr.I64Const { v: -step }) && code[pc + 2] == Instr.I64Add)
+            || (code[pc + 1] == (Instr.I64Const { v: step }) && code[pc + 2] == Instr.I64Sub))
+        && code[pc + 3] == (Instr.LocalTee { idx: cl })
+        && ((code[pc + 4] == Instr.I64Eqz && code[pc + 5] == Instr.I32Eqz)
+            || (code[pc + 4] == (Instr.I64Const { v: 0i64 }) && code[pc + 5] == Instr.I64Ne))
+        && code[le - 1] == (Instr.BrIf { depth: 0 })
+    { cl } else { NO_INDEX }
+}
+
+priv fn emit_ptr_add(mut out: Vec<Instr>, ptr_l: u32, delta: i32) {
+    push_lget(mut out, ptr_l)
+    push_i32c(mut out, delta)
+    push_tag(mut out, 0u32)
+    push_lset(mut out, ptr_l)
+}
+
+priv fn emit_simd_cnt_tail(mut out: Vec<Instr>, code: Vec<Instr>, ls: u64, le: u64, cnt_l: u32, lanes: i64) {
+    push_lget(mut out, cnt_l)
+    push_i64c(mut out, lanes)
+    push_tag(mut out, 13u32)
+    push_ltee(mut out, cnt_l)
+    push_i64c(mut out, lanes)
+    push_tag(mut out, 18u32)
+    push_brif(mut out, 0)
+    push_ctrl(mut out, 4u32)
+    push_lget(mut out, cnt_l)
+    push_i64c(mut out, 0i64)
+    out.push(Instr.I64Ne)
+    push_ctrl(mut out, 2u32)
+    for p in ls..(le + 1) { out.push(code[p]) }
+    push_ctrl(mut out, 4u32)
+    push_ctrl(mut out, 3u32)
+    for p in ls..(le + 1) { out.push(code[p]) }
+    push_ctrl(mut out, 4u32)
 }
 
 priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
@@ -1346,14 +1484,12 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
             && !(i >= 1 && code[i - 1] == Instr.Else)
             && bmap.match_end[i] != NO_INDEX
         {
-            // Idempotency guard: skip scalar remainder/fallback right after a `v128.store` SIMD loop!
             let scan_s = if i > 32 { i - 32 } else { 0 }
             let already_vec = for sk in scan_s..i {
                 if code[sk] is Instr.SimdMem { sub: SIMD_V128_STORE, .. } { break true }
             } else { false }
             let le = bmap.match_end[i].to_u64()
             let blen = le - i
-            // Match either 1-unrolled (16..18 ops) or 2-unrolled (25..27 ops, e.g. `bloodquake #205`!)
             if !already_vec && blen >= 16 && blen <= 28
                 && code[i + 1] is Instr.LocalGet { idx: p_l }
                 && code[i + 2] == (Instr.LocalGet { idx: p_l })
@@ -1365,10 +1501,9 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
                 let c_op = code[i + 4]
                 let c_ok = (is_i32 && (c_op is Instr.I32Const { .. }))
                     || (is_f32 && (c_op is Instr.F32Const { .. }))
-                let vsub = if c_ok { scalar_to_simd_binop(code[i + 5], is_f32) } else { 0u32 }
+                let vsub = if c_ok { scalar_to_simd_binop(code[i + 5], if is_f32 { 1u32 } else { 0u32 }) } else { 0u32 }
 
                 if vsub != 0u32 {
-                    // Check if 2-unrolled (second pixel at `p + 4` via `tee $q`) or 1-unrolled!
                     let step_elems: i64 = 1
                     let q_l: u32 = NO_INDEX
                     let inc_pc: u64 = i + 7
@@ -1388,100 +1523,69 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
                         inc_pc = i + 16
                     }
 
-                    // Expect `p += step_elems*4; cnt -= step_elems (or + -step_elems); tee cnt; (eqz; eqz | 0; ne); br_if 0; end`
                     let stride_b = (step_elems * 4).to_i32()
-                    if inc_pc + 10 <= le
-                        && code[inc_pc] == (Instr.LocalGet { idx: p_l })
-                        && code[inc_pc + 1] == (Instr.I32Const { v: stride_b })
-                        && code[inc_pc + 2] == Instr.I32Add
-                        && code[inc_pc + 3] == (Instr.LocalSet { idx: p_l })
-                        && code[inc_pc + 4] is Instr.LocalGet { idx: cnt_l }
-                        && cnt_l != p_l && cnt_l != q_l
-                        && ((code[inc_pc + 5] == (Instr.I64Const { v: -step_elems }) && code[inc_pc + 6] == Instr.I64Add)
-                            || (code[inc_pc + 5] == (Instr.I64Const { v: step_elems }) && code[inc_pc + 6] == Instr.I64Sub))
-                        && code[inc_pc + 7] == (Instr.LocalTee { idx: cnt_l })
-                        && ((inc_pc + 10 == le - 1 && code[inc_pc + 8] == Instr.I64Eqz && code[inc_pc + 9] == Instr.I32Eqz)
-                            || (inc_pc + 10 == le - 1 && code[inc_pc + 8] == (Instr.I64Const { v: 0 }) && code[inc_pc + 9] == Instr.I64Ne))
-                        && code[le - 1] == (Instr.BrIf { depth: 0 })
-                    {
-                        // Guard: `cnt >= 4 && cnt <= 0x0FFF_FFFF && (step==1 || (cnt & 1)==0)
-                        //        && (mem_lt_4g || memory.size < 65536)
-                        //        && (p + cnt*4 >=_u p) && (p + cnt*4 <=_u (memory.size << 16))`
-                        out.push(Instr.LocalGet { idx: cnt_l })
-                        out.push(Instr.I64Const { v: 4i64 })
-                        out.push(Instr.I64GeU)
-                        out.push(Instr.LocalGet { idx: cnt_l })
-                        out.push(Instr.I64Const { v: 0x0FFF_FFFFi64 })
-                        out.push(Instr.I64LeU)
-                        out.push(Instr.I32And)
+                    let cnt_l = if inc_pc + 10 == le - 1 && match_ptr_inc(code, inc_pc, stride_b) == p_l {
+                        match_cnt_dec_br0(code, inc_pc + 4, le, step_elems)
+                    } else { NO_INDEX }
+                    if cnt_l != NO_INDEX && cnt_l != p_l && cnt_l != q_l {
+                        push_lget(mut out, cnt_l)
+                        push_i64c(mut out, 4i64)
+                        push_tag(mut out, 18u32)
+                        push_lget(mut out, cnt_l)
+                        push_i64c(mut out, 0x0FFF_FFFFi64)
+                        push_tag(mut out, 17u32)
+                        push_tag(mut out, 2u32)
                         if step_elems == 2 {
-                            out.push(Instr.LocalGet { idx: cnt_l })
-                            out.push(Instr.I64Const { v: 1i64 })
+                            push_lget(mut out, cnt_l)
+                            push_i64c(mut out, 1i64)
                             out.push(Instr.I64And)
-                            out.push(Instr.I64Eqz)
-                            out.push(Instr.I32And)
+                            push_tag(mut out, 14u32)
+                            push_tag(mut out, 2u32)
                         }
                         if !mem_always_lt_4g {
                             out.push(Instr.MemorySize { mem_idx: 0 })
-                            out.push(Instr.I32Const { v: 65536 })
-                            out.push(Instr.I32LtU)
-                            out.push(Instr.I32And)
+                            push_i32c(mut out, 65536)
+                            push_tag(mut out, 7u32)
+                            push_tag(mut out, 2u32)
                         }
-                        // Wrap-free + exact linear-memory in-bounds proof!
-                        out.push(Instr.LocalGet { idx: p_l })
-                        emit_scaled_cnt(mut out, cnt_l, 2)
-                        out.push(Instr.I32Add)
-                        out.push(Instr.LocalGet { idx: p_l })
-                        out.push(Instr.I32GeU)
-                        out.push(Instr.I32And)
-                        out.push(Instr.LocalGet { idx: p_l })
-                        emit_scaled_cnt(mut out, cnt_l, 2)
-                        out.push(Instr.I32Add)
-                        out.push(Instr.MemorySize { mem_idx: 0 })
-                        out.push(Instr.I32Const { v: 16 })
-                        out.push(Instr.I32Shl)
-                        out.push(Instr.I32LeU)
-                        out.push(Instr.I32And)
+                        emit_mem0_inbounds_guard(mut out, p_l, cnt_l, 2)
+                        push_tag(mut out, 2u32)
 
-                        out.push(Instr.If { bt: BlockType.Empty })
-                        // 4-lane SIMD128 fast loop (16 bytes / iter, 0 traps possible!)
-                        out.push(Instr.Loop { bt: BlockType.Empty })
-                        out.push(Instr.LocalGet { idx: p_l })
-                        out.push(Instr.LocalGet { idx: p_l })
+                        push_ctrl(mut out, 2u32)
+                        push_ctrl(mut out, 1u32)
+                        push_lget(mut out, p_l)
+                        push_lget(mut out, p_l)
                         out.push(instr_v128_load(mut func, 0, 0))
                         out.push(c_op)
                         out.push(Instr.SimdOp { sub: if is_f32 { SIMD_F32X4_SPLAT } else { SIMD_I32X4_SPLAT } })
-                        out.push(Instr.SimdOp { sub: vsub })
+                        push_simd(mut out, vsub)
                         out.push(instr_v128_store(mut func, 0, 0))
-                        out.push(Instr.LocalGet { idx: p_l })
-                        out.push(Instr.I32Const { v: 16 })
-                        out.push(Instr.I32Add)
-                        out.push(Instr.LocalSet { idx: p_l })
-                        out.push(Instr.LocalGet { idx: cnt_l })
-                        out.push(Instr.I64Const { v: 4i64 })
-                        out.push(Instr.I64Sub)
-                        out.push(Instr.LocalTee { idx: cnt_l })
-                        out.push(Instr.I64Const { v: 4i64 })
-                        out.push(Instr.I64GeU)
-                        out.push(Instr.BrIf { depth: 0 })
-                        out.push(Instr.End)
-                        // Preserve exact live-out `$q = p - 4` if 2-unrolled loop had `tee $q`!
+                        emit_ptr_add(mut out, p_l, 16)
                         if q_l != NO_INDEX {
-                            out.push(Instr.LocalGet { idx: p_l })
-                            out.push(Instr.I32Const { v: 4 })
-                            out.push(Instr.I32Sub)
-                            out.push(Instr.LocalSet { idx: q_l })
+                            push_lget(mut out, cnt_l)
+                            push_i64c(mut out, 4i64)
+                            push_tag(mut out, 13u32)
+                            push_ltee(mut out, cnt_l)
+                            push_i64c(mut out, 4i64)
+                            push_tag(mut out, 18u32)
+                            push_brif(mut out, 0)
+                            push_ctrl(mut out, 4u32)
+                            push_lget(mut out, p_l)
+                            push_i32c(mut out, 4)
+                            push_tag(mut out, 1u32)
+                            push_lset(mut out, q_l)
+                            push_lget(mut out, cnt_l)
+                            push_i64c(mut out, 0i64)
+                            out.push(Instr.I64Ne)
+                            push_ctrl(mut out, 2u32)
+                            for p in i..(le + 1) { out.push(code[p]) }
+                            push_ctrl(mut out, 4u32)
+                            push_ctrl(mut out, 3u32)
+                            for p in i..(le + 1) { out.push(code[p]) }
+                            push_ctrl(mut out, 4u32)
+                        } else {
+                            emit_simd_cnt_tail(mut out, code, i, le, cnt_l, 4i64)
                         }
-                        // Exact scalar remainder if `cnt % 4 != 0`!
-                        out.push(Instr.LocalGet { idx: cnt_l })
-                        out.push(Instr.I64Const { v: 0i64 })
-                        out.push(Instr.I64Ne)
-                        out.push(Instr.If { bt: BlockType.Empty })
-                        for p in i..(le + 1) { out.push(code[p]) }
-                        out.push(Instr.End)
-                        out.push(Instr.Else)
-                        for p in i..(le + 1) { out.push(code[p]) }
-                        out.push(Instr.End)
 
                         changed = true
                         matched = true
@@ -1499,6 +1603,410 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
     if changed {
         func.code = move out
     }
+    changed
+}
+
+// ============================================================================
+// Weapon V9-5a: 100% Sound 2-Array & 3-Array SIMD128 Map Auto-Vectorizer
+// Supports `i32x4`, `f32x4`, AND 16-lane `i8x16` byte-transform loops:
+//   - 2-array: `dst[i] = src[i] <op> C` (`dst != src`)
+//   - 3-array: `dst[i] = a[i] <op> b[i]`
+// Guarded ONCE pre-loop by bounds (`<= memory.size << 16`) + exact non-overlap!
+// ============================================================================
+priv fn vectorize_multi_array_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 20 { return false }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 64)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        if code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && bmap.match_end[i] != NO_INDEX
+        {
+            let scan_s = if i > 32 { i - 32 } else { 0 }
+            let already_vec = for sk in scan_s..i {
+                if code[sk] is Instr.SimdMem { sub: SIMD_V128_STORE, .. } { break true }
+            } else { false }
+            let le = bmap.match_end[i].to_u64()
+            let blen = le - i
+            // 2-array: blen==22 (`dst[0]=src[0] op C` + 2 ptr incs + cnt dec + br_if 0)
+            // 3-array: blen==27 (`dst[0]=a[0] op b[0]` + 3 ptr incs + cnt dec + br_if 0)
+            if !already_vec && (blen == 22 || blen == 27)
+                && code[i + 1] is Instr.LocalGet { idx: dst_l }
+                && code[i + 2] is Instr.LocalGet { idx: a_l }
+            {
+                let is_3arr = blen == 27
+                let b_l: u32 = NO_INDEX
+                let c_op = Instr.Nop
+                let bin_op = Instr.Nop
+                let st_op = Instr.Nop
+                let ld_op = code[i + 3]
+                let inc_pc: u64 = 0
+                if !is_3arr && dst_l != a_l {
+                    c_op = code[i + 4]
+                    bin_op = code[i + 5]
+                    st_op = code[i + 6]
+                    inc_pc = i + 7
+                } else if is_3arr && code[i + 4] is Instr.LocalGet { idx: bl } && code[i + 5] == ld_op {
+                    b_l = bl
+                    bin_op = code[i + 6]
+                    st_op = code[i + 7]
+                    inc_pc = i + 8
+                }
+                let kind: u32 = 99u32
+                if (ld_op is Instr.I32Load { offset: 0, .. }) && (st_op is Instr.I32Store { offset: 0, .. }) { kind = 0u32 }
+                else if (ld_op is Instr.F32Load { offset: 0, .. }) && (st_op is Instr.F32Store { offset: 0, .. }) { kind = 1u32 }
+                else if (ld_op is Instr.I32Load8U { offset: 0, .. }) && (st_op is Instr.I32Store8 { offset: 0, .. }) { kind = 2u32 }
+                let c_ok = is_3arr
+                    || (kind == 0u32 && (c_op is Instr.I32Const { .. }))
+                    || (kind == 1u32 && (c_op is Instr.F32Const { .. }))
+                    || (kind == 2u32 && (c_op is Instr.I32Const { .. }))
+                let vsub = if kind <= 2u32 && c_ok { scalar_to_simd_binop(bin_op, kind) } else { 0u32 }
+
+                if vsub != 0u32 && inc_pc > 0 {
+                    let elem_b: i32 = if kind == 2u32 { 1 } else { 4 }
+                    let shift_b: i32 = if kind == 2u32 { 0 } else { 2 }
+                    let lanes: i64 = if kind == 2u32 { 16i64 } else { 4i64 }
+                    let max_cnt: i64 = if kind == 2u32 { 0x3FFF_FFFFi64 } else { 0x0FFF_FFFFi64 }
+
+                    // Verify all pointer increments (in ANY order!)
+                    let p0 = match_ptr_inc(code, inc_pc, elem_b)
+                    let p1 = match_ptr_inc(code, inc_pc + 4, elem_b)
+                    let p2 = if is_3arr { match_ptr_inc(code, inc_pc + 8, elem_b) } else { NO_INDEX }
+                    let ptrs_ok = if !is_3arr {
+                        (p0 == dst_l && p1 == a_l) || (p0 == a_l && p1 == dst_l)
+                    } else {
+                        dst_l != a_l && dst_l != b_l && a_l != b_l
+                            && p0 != NO_INDEX && p1 != NO_INDEX && p2 != NO_INDEX
+                            && p0 != p1 && p0 != p2 && p1 != p2
+                            && (p0 == dst_l || p1 == dst_l || p2 == dst_l)
+                            && (p0 == a_l || p1 == a_l || p2 == a_l)
+                            && (p0 == b_l || p1 == b_l || p2 == b_l)
+                    }
+                    let cnt_pc = if is_3arr { inc_pc + 12 } else { inc_pc + 8 }
+                    let cnt_l = if ptrs_ok { match_cnt_dec_br0(code, cnt_pc, le, 1i64) } else { NO_INDEX }
+
+                    if cnt_l != NO_INDEX && cnt_l != dst_l && cnt_l != a_l && cnt_l != b_l {
+                        push_lget(mut out, cnt_l)
+                        push_i64c(mut out, lanes)
+                        push_tag(mut out, 18u32)
+                        push_lget(mut out, cnt_l)
+                        push_i64c(mut out, max_cnt)
+                        push_tag(mut out, 17u32)
+                        push_tag(mut out, 2u32)
+                        if !mem_always_lt_4g {
+                            out.push(Instr.MemorySize { mem_idx: 0 })
+                            push_i32c(mut out, 65536)
+                            push_tag(mut out, 7u32)
+                            push_tag(mut out, 2u32)
+                        }
+                        emit_mem0_inbounds_guard(mut out, dst_l, cnt_l, shift_b)
+                        push_tag(mut out, 2u32)
+                        emit_mem0_inbounds_guard(mut out, a_l, cnt_l, shift_b)
+                        push_tag(mut out, 2u32)
+                        emit_disjoint_range_guard(mut out, dst_l, a_l, cnt_l, shift_b)
+                        push_tag(mut out, 2u32)
+                        if is_3arr {
+                            emit_mem0_inbounds_guard(mut out, b_l, cnt_l, shift_b)
+                            push_tag(mut out, 2u32)
+                            emit_disjoint_range_guard(mut out, dst_l, b_l, cnt_l, shift_b)
+                            push_tag(mut out, 2u32)
+                        }
+
+                        push_ctrl(mut out, 2u32)
+                        push_ctrl(mut out, 1u32)
+                        push_lget(mut out, dst_l)
+                        push_lget(mut out, a_l)
+                        out.push(instr_v128_load(mut func, 0, 0))
+                        if is_3arr {
+                            push_lget(mut out, b_l)
+                            out.push(instr_v128_load(mut func, 0, 0))
+                        } else {
+                            out.push(c_op)
+                            let splat = if kind == 1u32 { SIMD_F32X4_SPLAT } else if kind == 2u32 { SIMD_I8X16_SPLAT } else { SIMD_I32X4_SPLAT }
+                            push_simd(mut out, splat)
+                        }
+                        push_simd(mut out, vsub)
+                        out.push(instr_v128_store(mut func, 0, 0))
+                        emit_ptr_add(mut out, dst_l, 16)
+                        emit_ptr_add(mut out, a_l, 16)
+                        if is_3arr { emit_ptr_add(mut out, b_l, 16) }
+                        emit_simd_cnt_tail(mut out, code, i, le, cnt_l, lanes)
+
+                        changed = true
+                        matched = true
+                        i = le + 1
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+
+    if changed { func.code = move out }
+    changed
+}
+
+// ============================================================================
+// Weapon V9-5b: 100% Sound Counted `i32` Horizontal Reductions & Dot-Product
+// Associative `i32` ops (`add`, `and`, `or`, `xor`) + `acc += a[i] * b[i]`:
+// 4-lane `v128` accumulator + horizontal `i32x4.extract_lane` 0..3 + scalar tail!
+// ============================================================================
+priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, mem_always_lt_4g: bool) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 16 { return false }
+    let bmap = compute_block_map(code)
+    let vacc_l: u32 = NO_INDEX
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 64)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        if code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && bmap.match_end[i] != NO_INDEX
+        {
+            let scan_s = if i > 40 { i - 40 } else { 0 }
+            let already_vec = for sk in scan_s..i {
+                if code[sk] is Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, .. } { break true }
+            } else { false }
+            let le = bmap.match_end[i].to_u64()
+            let blen = le - i
+            // 1-array reduction (blen==17): `get acc; get a; i32.load 0; <add|and|or|xor>; set acc; a+=4; cnt-=1; br_if 0`
+            // 2-array dot-product (blen==24): `get acc; get a; i32.load 0; get b; i32.load 0; i32.mul; i32.add; set acc; a+=4; b+=4; cnt-=1; br_if 0`
+            if !already_vec && (blen == 17 || blen == 24) && code[i + 1] is Instr.LocalGet { idx: acc_l } {
+                let is_dot = blen == 24
+                let a_l: u32 = NO_INDEX
+                let b_l: u32 = NO_INDEX
+                let red_op = Instr.Nop
+                let vsub: u32 = 0u32
+                let cnt_l: u32 = NO_INDEX
+
+                if !is_dot
+                    && code[i + 2] is Instr.LocalGet { idx: al } && al != acc_l
+                    && code[i + 3] is Instr.I32Load { offset: 0, .. }
+                    && code[i + 5] == (Instr.LocalSet { idx: acc_l })
+                    && match_ptr_inc(code, i + 6, 4) == al
+                {
+                    let rop = code[i + 4]
+                    let vs = match rop {
+                        Instr.I32Add => SIMD_I32X4_ADD
+                        Instr.I32And => SIMD_V128_AND
+                        Instr.I32Or => SIMD_V128_OR
+                        Instr.I32Xor => SIMD_V128_XOR
+                        _ => 0u32
+                    }
+                    if vs != 0u32 {
+                        let cl = match_cnt_dec_br0(code, i + 10, le, 1i64)
+                        if cl != NO_INDEX && cl != acc_l && cl != al {
+                            a_l = al; red_op = rop; vsub = vs; cnt_l = cl
+                        }
+                    }
+                } else if is_dot
+                    && code[i + 2] is Instr.LocalGet { idx: al } && al != acc_l
+                    && code[i + 3] is Instr.I32Load { offset: 0, .. }
+                    && code[i + 4] is Instr.LocalGet { idx: bl } && bl != acc_l && bl != al
+                    && code[i + 5] is Instr.I32Load { offset: 0, .. }
+                    && code[i + 6] == Instr.I32Mul
+                    && code[i + 7] == Instr.I32Add
+                    && code[i + 8] == (Instr.LocalSet { idx: acc_l })
+                {
+                    let p0 = match_ptr_inc(code, i + 9, 4)
+                    let p1 = match_ptr_inc(code, i + 13, 4)
+                    if (p0 == al && p1 == bl) || (p0 == bl && p1 == al) {
+                        let cl = match_cnt_dec_br0(code, i + 17, le, 1i64)
+                        if cl != NO_INDEX && cl != acc_l && cl != al && cl != bl {
+                            a_l = al; b_l = bl; red_op = Instr.I32Add; vsub = SIMD_I32X4_ADD; cnt_l = cl
+                        }
+                    }
+                }
+
+                if vsub != 0u32 {
+                    if vacc_l == NO_INDEX {
+                        vacc_l = num_params + func.locals.len().to_u32()
+                        func.locals.push(ValType.V128)
+                    }
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 4i64)
+                    push_tag(mut out, 18u32)
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 0x0FFF_FFFFi64)
+                    push_tag(mut out, 17u32)
+                    push_tag(mut out, 2u32)
+                    if !mem_always_lt_4g {
+                        out.push(Instr.MemorySize { mem_idx: 0 })
+                        push_i32c(mut out, 65536)
+                        push_tag(mut out, 7u32)
+                        push_tag(mut out, 2u32)
+                    }
+                    emit_mem0_inbounds_guard(mut out, a_l, cnt_l, 2)
+                    push_tag(mut out, 2u32)
+                    if is_dot {
+                        emit_mem0_inbounds_guard(mut out, b_l, cnt_l, 2)
+                        push_tag(mut out, 2u32)
+                    }
+
+                    push_ctrl(mut out, 2u32)
+                    out.push(Instr.I32Const { v: if red_op == Instr.I32And { -1 } else { 0 } })
+                    push_simd(mut out, SIMD_I32X4_SPLAT)
+                    push_lset(mut out, vacc_l)
+                    push_ctrl(mut out, 1u32)
+                    push_lget(mut out, vacc_l)
+                    push_lget(mut out, a_l)
+                    out.push(instr_v128_load(mut func, 0, 0))
+                    if is_dot {
+                        push_lget(mut out, b_l)
+                        out.push(instr_v128_load(mut func, 0, 0))
+                        push_simd(mut out, SIMD_I32X4_MUL)
+                    }
+                    push_simd(mut out, vsub)
+                    push_lset(mut out, vacc_l)
+                    emit_ptr_add(mut out, a_l, 16)
+                    if is_dot { emit_ptr_add(mut out, b_l, 16) }
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 4i64)
+                    push_tag(mut out, 13u32)
+                    push_ltee(mut out, cnt_l)
+                    push_i64c(mut out, 4i64)
+                    push_tag(mut out, 18u32)
+                    push_brif(mut out, 0)
+                    push_ctrl(mut out, 4u32)
+                    // Horizontal associative 4-lane reduction into `$acc`!
+                    push_lget(mut out, acc_l)
+                    for lane in 0..4u8 {
+                        push_lget(mut out, vacc_l)
+                        out.push(Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, lane })
+                        out.push(red_op)
+                    }
+                    push_lset(mut out, acc_l)
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 0i64)
+                    out.push(Instr.I64Ne)
+                    push_ctrl(mut out, 2u32)
+                    for p in i..(le + 1) { out.push(code[p]) }
+                    push_ctrl(mut out, 4u32)
+                    push_ctrl(mut out, 3u32)
+                    for p in i..(le + 1) { out.push(code[p]) }
+                    push_ctrl(mut out, 4u32)
+
+                    changed = true
+                    matched = true
+                    i = le + 1
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+
+    if changed { func.code = move out }
+    changed
+}
+
+// ============================================================================
+// Weapon V9-5c: 100% Sound 16-Byte `i8x16` `memcmp` Byte-Comparison Fast-Skip!
+// Prepends a zero-local page-safe `v128.load(a); v128.load(b); i8x16.ne; v128.any_true` loop!
+// ============================================================================
+priv fn vectorize_memcmp_loops(mut func: FuncBody) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 24 { return false }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 48)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        if i + 23 < n
+            && code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && bmap.match_end[i] == (i + 23).to_u32()
+        {
+            let scan_s = if i > 44 { i - 44 } else { 0 }
+            let already_vec = for sk in scan_s..i {
+                if code[sk] == (Instr.SimdOp { sub: SIMD_V128_ANY_TRUE }) { break true }
+            } else { false }
+            if !already_vec
+                && code[i + 1] is Instr.LocalGet { idx: cnt_l }
+                && code[i + 2] == Instr.I64Eqz
+                && code[i + 3] is Instr.BrIf { depth: d_eq } && d_eq >= 1
+                && code[i + 4] is Instr.LocalGet { idx: a_l } && a_l != cnt_l
+                && code[i + 5] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && code[i + 6] is Instr.LocalGet { idx: b_l } && b_l != cnt_l && b_l != a_l
+                && code[i + 7] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && code[i + 8] == Instr.I32Ne
+                && code[i + 9] is Instr.BrIf { depth: d_ne } && d_ne >= 1
+                && code[i + 22] == (Instr.Br { depth: 0 })
+            {
+                let p0 = match_ptr_inc(code, i + 10, 1)
+                let p1 = match_ptr_inc(code, i + 14, 1)
+                let cnt_dec = code[i + 18] == (Instr.LocalGet { idx: cnt_l })
+                    && ((code[i + 19] == (Instr.I64Const { v: -1i64 }) && code[i + 20] == Instr.I64Add)
+                        || (code[i + 19] == (Instr.I64Const { v: 1i64 }) && code[i + 20] == Instr.I64Sub))
+                    && code[i + 21] == (Instr.LocalSet { idx: cnt_l })
+                if cnt_dec && ((p0 == a_l && p1 == b_l) || (p0 == b_l && p1 == a_l)) {
+                    push_ctrl(mut out, 0u32)
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 16i64)
+                    push_tag(mut out, 16u32)
+                    push_brif(mut out, 0)
+                    push_ctrl(mut out, 1u32)
+                    push_lget(mut out, a_l)
+                    push_i32c(mut out, 65535)
+                    push_tag(mut out, 2u32)
+                    push_i32c(mut out, 65520)
+                    out.push(Instr.I32GtU)
+                    push_brif(mut out, 1)
+                    push_lget(mut out, b_l)
+                    push_i32c(mut out, 65535)
+                    push_tag(mut out, 2u32)
+                    push_i32c(mut out, 65520)
+                    out.push(Instr.I32GtU)
+                    push_brif(mut out, 1)
+                    push_lget(mut out, a_l)
+                    out.push(instr_v128_load(mut func, 0, 0))
+                    push_lget(mut out, b_l)
+                    out.push(instr_v128_load(mut func, 0, 0))
+                    push_simd(mut out, SIMD_I8X16_NE)
+                    push_simd(mut out, SIMD_V128_ANY_TRUE)
+                    push_brif(mut out, 1)
+                    emit_ptr_add(mut out, a_l, 16)
+                    emit_ptr_add(mut out, b_l, 16)
+                    push_lget(mut out, cnt_l)
+                    push_i64c(mut out, 16i64)
+                    push_tag(mut out, 13u32)
+                    push_ltee(mut out, cnt_l)
+                    push_i64c(mut out, 16i64)
+                    push_tag(mut out, 18u32)
+                    push_brif(mut out, 0)
+                    push_ctrl(mut out, 4u32)
+                    push_ctrl(mut out, 4u32)
+                    for p in i..(i + 24) { out.push(code[p]) }
+                    changed = true
+                    matched = true
+                    i += 24
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+
+    if changed { func.code = move out }
     changed
 }
 
@@ -1544,7 +2052,7 @@ priv fn vectorize_slp_4x_const_stores(mut func: FuncBody) -> bool {
             if ok4 {
                 let ea = base_a.to_u32().to_u64() + o0.to_u64()
                 if ea <= 0xFFFF_FFF0u64 && (ea & 65535u64) <= 65520u64 {
-                    out.push(Instr.I32Const { v: base_a })
+                    push_i32c(mut out, base_a)
                     out.push(c_op)
                     out.push(Instr.SimdOp { sub: if is_f32 { SIMD_F32X4_SPLAT } else { SIMD_I32X4_SPLAT } })
                     out.push(instr_v128_store(mut func, 0, o0))
@@ -1595,6 +2103,15 @@ pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
             any_changed = true
         }
         if speed_mode && has_mem0 && vectorize_inplace_map_loops(mut f, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if speed_mode && has_mem0 && vectorize_multi_array_map_loops(mut f, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if speed_mode && has_mem0 && vectorize_i32_reduction_loops(mut f, np, mem_always_lt_4g) {
+            any_changed = true
+        }
+        if speed_mode && has_mem0 && vectorize_memcmp_loops(mut f) {
             any_changed = true
         }
         if speed_mode && has_mem0 && vectorize_slp_4x_const_stores(mut f) {

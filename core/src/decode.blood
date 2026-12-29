@@ -485,16 +485,15 @@ priv fn decode_mem_op(byte: u8, align: u32, offset: u32) -> Instr {
     }
 }
 
-priv fn decode_instructions(
+priv fn decode_instructions_into(
     mut c: Cursor,
     data: Vec<u8>,
+    mut ops: Vec<Instr>,
     mut br_tables: Vec<Vec<u32>>,
     mut v128_consts: Vec<V128Bits>,
     mut simd_mem: Vec<SimdMemArg>,
     mut select_types: Vec<Vec<ValType>>,
-) -> Vec<Instr> fails { DecodeError } {
-    let est = c.remaining() / 2 + 4
-    let ops = Vec.with_capacity<Instr>(est)
+) fails { DecodeError } {
     let depth: u32 = 0
     let saw_final_end = false
 
@@ -562,14 +561,7 @@ priv fn decode_instructions(
             0x1A => Instr.Drop
             0x1B => Instr.Select
             0x1C => {
-                let n = c.read_u32_leb(data)?
-                if n.to_u64() > c.remaining() {
-                    fail DecodeError { message: "unexpected end" }
-                }
-                let vts = Vec.with_capacity<ValType>(n.to_u64())
-                for _ in 0..n {
-                    vts.push(decode_valtype(c.read_u8(data)?)?)
-                }
+                let vts = decode_valtype_vec(mut c, data)?
                 let idx = select_types.len().to_u32()
                 select_types.push(move vts)
                 Instr.SelectTyped { idx }
@@ -642,15 +634,53 @@ priv fn decode_instructions(
     if !saw_final_end || depth != 0 {
         fail DecodeError { message: "unexpected end of expression or function" }
     }
+}
+
+priv fn decode_instructions(
+    mut c: Cursor,
+    data: Vec<u8>,
+    mut br_tables: Vec<Vec<u32>>,
+    mut v128_consts: Vec<V128Bits>,
+    mut simd_mem: Vec<SimdMemArg>,
+    mut select_types: Vec<Vec<ValType>>,
+) -> Vec<Instr> fails { DecodeError } {
+    let ops = Vec.with_capacity<Instr>(c.remaining() / 2 + 4)
+    decode_instructions_into(mut c, data, mut ops, mut br_tables, mut v128_consts, mut simd_mem, mut select_types)?
     ops
 }
 
+priv fn decode_const_expr_into(mut c: Cursor, data: Vec<u8>, mut ops: Vec<Instr>) fails { DecodeError } {
+    while c.remaining() > 0 {
+        let byte = c.read_u8(data)?
+        if byte == 0x0B {
+            ops.push(Instr.End)
+            return ()
+        }
+        let op = match byte {
+            0x23 => Instr.GlobalGet { idx: c.read_u32_leb(data)? }
+            0x41 => Instr.I32Const { v: c.read_i32_leb(data)? }
+            0x42 => Instr.I64Const { v: c.read_i64_leb(data)? }
+            0x43 => Instr.F32Const { bits: c.read_f32_bits(data)? }
+            0x44 => Instr.F64Const { bits: c.read_f64_bits(data)? }
+            0xD0 => Instr.RefNull { rt: decode_reftype(c.read_u8(data)?)? }
+            0xD2 => Instr.RefFunc { func_idx: c.read_u32_leb(data)? }
+            0x6A => Instr.I32Add
+            0x6B => Instr.I32Sub
+            0x6C => Instr.I32Mul
+            0x7C => Instr.I64Add
+            0x7D => Instr.I64Sub
+            0x7E => Instr.I64Mul
+            _ => fail DecodeError { message: "illegal opcode" }
+        }
+        ops.push(op)
+    }
+    fail DecodeError { message: "unexpected end of expression or function" }
+}
+
 priv fn decode_const_expr(mut c: Cursor, data: Vec<u8>) -> Vec<Instr> fails { DecodeError } {
-    let dummy_bt: Vec<Vec<u32>> = []
-    let dummy_v128: Vec<V128Bits> = []
-    let dummy_sm: Vec<SimdMemArg> = []
-    let dummy_st: Vec<Vec<ValType>> = []
-    decode_instructions(mut c, data, mut dummy_bt, mut dummy_v128, mut dummy_sm, mut dummy_st)?
+    let ops = Vec.with_capacity<Instr>(4)
+    decode_const_expr_into(mut c, data, mut ops)?
+    ops
 }
 
 priv fn decode_valtype_vec(mut c: Cursor, bytes: Vec<u8>) -> Vec<ValType> fails { DecodeError } {
@@ -813,7 +843,7 @@ priv fn decode_data_section(
     }
 }
 
-pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
+priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } {
     let total_end = bytes.len()
     if total_end < 8 {
         fail DecodeError { message: "unexpected end of wasm header" }
@@ -826,19 +856,8 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
     }
     let c = Cursor { pos: 8, end: total_end }
 
-    let types: Vec<FuncType> = []
-    let imports: Vec<ImportEntry> = []
     let func_type_idxs: Vec<u32> = []
-    let funcs: Vec<FuncBody> = []
-    let tables: Vec<TableType> = []
-    let memories: Vec<Limits> = []
-    let globals: Vec<GlobalDef> = []
-    let exports: Vec<ExportEntry> = []
-    let start: Option<u32> = .None
-    let elems: Vec<ElemSegment> = []
-    let data: Vec<DataSegment> = []
     let data_count: Option<u32> = .None
-    let custom_sections: Vec<CustomSection> = []
 
     let last_rank: u8 = 0
     let last_std_sec_id: u8 = 0
@@ -858,7 +877,7 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
             let name = c.read_str(bytes)?
             let rem = c.remaining()
             let payload = c.read_bytes(bytes, rem)?
-            custom_sections.push(CustomSection {
+            m.custom_sections.push(CustomSection {
                 name
                 data: move payload
                 after_section: last_std_sec_id
@@ -882,7 +901,7 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
                 }
                 let params = decode_valtype_vec(mut c, bytes)?
                 let results = decode_valtype_vec(mut c, bytes)?
-                types.push(FuncType { params: move params, results: move results })
+                m.types.push(FuncType { params: move params, results: move results })
             }
         } else if sec_id == 2 {
             let count = c.read_u32_leb(bytes)?
@@ -897,7 +916,7 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
                     0x03 => ImportDesc.Global { gt: decode_global_type(mut c, bytes)? }
                     _ => fail DecodeError { message: "malformed import kind" }
                 }
-                imports.push(ImportEntry { module: mod_name, name: field_name, desc })
+                m.imports.push(ImportEntry { module: mod_name, name: field_name, desc })
             }
         } else if sec_id == 3 {
             let count = c.read_u32_leb(bytes)?
@@ -910,19 +929,19 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
         } else if sec_id == 4 {
             let count = c.read_u32_leb(bytes)?
             for _ in 0..count {
-                tables.push(decode_table_type(mut c, bytes)?)
+                m.tables.push(decode_table_type(mut c, bytes)?)
             }
         } else if sec_id == 5 {
             let count = c.read_u32_leb(bytes)?
             for _ in 0..count {
-                memories.push(decode_limits(mut c, bytes, true)?)
+                m.memories.push(decode_limits(mut c, bytes, true)?)
             }
         } else if sec_id == 6 {
             let count = c.read_u32_leb(bytes)?
             for _ in 0..count {
                 let gt = decode_global_type(mut c, bytes)?
                 let init = decode_const_expr(mut c, bytes)?
-                globals.push(GlobalDef { val_type: gt.val_type, mutable: gt.mutable, init: move init })
+                m.globals.push(GlobalDef { val_type: gt.val_type, mutable: gt.mutable, init: move init })
             }
         } else if sec_id == 7 {
             let count = c.read_u32_leb(bytes)?
@@ -937,19 +956,19 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
                     _ => fail DecodeError { message: "malformed export kind" }
                 }
                 let index = c.read_u32_leb(bytes)?
-                exports.push(ExportEntry { name, kind, index })
+                m.exports.push(ExportEntry { name, kind, index })
             }
         } else if sec_id == 8 {
-            start = .Some(c.read_u32_leb(bytes)?)
+            m.start = .Some(c.read_u32_leb(bytes)?)
         } else if sec_id == 9 {
-            decode_elem_section(mut c, bytes, mut elems)?
+            decode_elem_section(mut c, bytes, mut m.elems)?
         } else if sec_id == 12 {
             data_count = .Some(c.read_u32_leb(bytes)?)
         } else if sec_id == 10 {
             saw_code_section = true
-            decode_code_section(mut c, bytes, sec_end, func_type_idxs, mut funcs)?
+            decode_code_section(mut c, bytes, sec_end, func_type_idxs, mut m.funcs)?
         } else if sec_id == 11 {
-            decode_data_section(mut c, bytes, data_count, mut data)?
+            decode_data_section(mut c, bytes, data_count, mut m.data)?
         }
 
         if c.pos != sec_end {
@@ -961,23 +980,28 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
         fail DecodeError { message: "function and code section have inconsistent lengths" }
     }
     if data_count is .Some(dc) {
-        if dc.to_u64() != data.len() {
+        if dc.to_u64() != m.data.len() {
             fail DecodeError { message: "data count and data section have inconsistent lengths" }
         }
     }
+    m.has_data_count = data_count.is_some()
+}
 
-    Module {
-        types: move types
-        imports: move imports
-        funcs: move funcs
-        tables: move tables
-        memories: move memories
-        globals: move globals
-        exports: move exports
-        start
-        elems: move elems
-        data: move data
-        has_data_count: data_count.is_some()
-        custom_sections: move custom_sections
+pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
+    let m = Module {
+        types: []
+        imports: []
+        funcs: []
+        tables: []
+        memories: []
+        globals: []
+        exports: []
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
     }
+    decode_module_into(bytes, mut m)?
+    m
 }

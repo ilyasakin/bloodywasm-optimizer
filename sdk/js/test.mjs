@@ -689,22 +689,42 @@ async function main() {
 
     const pgoPtr = Number(inst.exports.__bwo_pgo_ptr()) >>> 0;
     const pgoLen = Number(inst.exports.__bwo_pgo_len()) >>> 0;
-    assert.ok(pgoLen >= 16, `Expected non-empty PGO profile (>= 16 B), got ${pgoLen}`);
+    assert.ok(pgoLen >= 24, `Expected non-empty BPGO v2 profile (>= 24 B), got ${pgoLen}`);
     const rawProfile = new Uint8Array(inst.exports.memory.buffer, pgoPtr, pgoLen).slice();
     assert.equal(
       new TextDecoder().decode(rawProfile.subarray(0, 4)),
       'BPGO',
       'Expected BPGO profile magic header'
     );
+    const dv = new DataView(rawProfile.buffer, rawProfile.byteOffset, rawProfile.byteLength);
+    assert.equal(dv.getUint32(4, true), 2, 'Expected BPGO v2 version header');
+    assert.equal(dv.getUint32(8, true), 3, 'Expected 3 defined functions in BPGO v2 header');
+    assert.ok(dv.getUint32(12, true) >= 1, 'Expected >= 1 ICP site in BPGO v2 header');
     const helperProfile = readPgoProfile(inst);
     assert.equal(sha256(helperProfile), sha256(rawProfile), 'readPgoProfile() must match raw slice');
 
-    // 3. Re-optimize with collected pgoProfile (SDK) and verify bit-exact behavior
+    // 3. Re-optimize with collected BPGO v2 profile (SDK) and verify bit-exact behavior
     const pgoOpt = opt.optimize(pgoSample, { level: 'O3', pgoProfile: rawProfile });
     assert.ok(WebAssembly.validate(pgoOpt.bytes), 'PGO-optimized Wasm must validate');
     const pgoOptInst = await WebAssembly.instantiate(pgoOpt.bytes, {});
     assert.equal(pgoOptInst.instance.exports.run(50), expectedHot, 'PGO -O3 hot path mismatch');
     assert.equal(pgoOptInst.instance.exports.run(-5), expectedCold, 'PGO -O3 cold path mismatch');
+
+    // 3b. Verify backward compatibility with legacy BPGO v1 (16-byte header + func counts)
+    const v1Buf = new ArrayBuffer(16 + 3 * 8);
+    const v1Dv = new DataView(v1Buf);
+    v1Dv.setUint32(0, 0x4f475042, true); // "BPGO"
+    v1Dv.setUint32(4, 1, true); // version = 1
+    v1Dv.setUint32(8, 3, true); // num_funcs = 3
+    v1Dv.setUint32(12, 0, true); // num_icp = 0
+    v1Dv.setBigUint64(16, 1n, true); // func 0 (run)
+    v1Dv.setBigUint64(24, 50n, true); // func 1 (hot_op)
+    v1Dv.setBigUint64(32, 0n, true); // func 2 (cold_op)
+    const v1Opt = opt.optimize(pgoSample, { level: 'O3', pgoProfile: new Uint8Array(v1Buf) });
+    assert.ok(WebAssembly.validate(v1Opt.bytes), 'Legacy BPGO v1 output must validate');
+    const v1Inst = await WebAssembly.instantiate(v1Opt.bytes, {});
+    assert.equal(v1Inst.instance.exports.run(50), expectedHot, 'BPGO v1 hot path mismatch');
+    assert.equal(v1Inst.instance.exports.run(-5), expectedCold, 'BPGO v1 cold path mismatch');
 
     // Subsequent call without pgoProfile must have cleared profile cleanly
     const plainOpt = opt.optimize(pgoSample, { level: 'O3' });

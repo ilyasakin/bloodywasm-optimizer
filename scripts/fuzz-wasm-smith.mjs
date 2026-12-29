@@ -111,7 +111,13 @@ function profileToFlags(profile) {
 }
 
 function sha256(bytes) {
-  return createHash('sha256').update(bytes).digest('hex');
+  const h = createHash('sha256');
+  const CHUNK = 64 * 1024 * 1024;
+  if (bytes.byteLength <= CHUNK) return h.update(bytes).digest('hex');
+  for (let off = 0; off < bytes.byteLength; off += CHUNK) {
+    h.update(bytes.subarray(off, Math.min(bytes.byteLength, off + CHUNK)));
+  }
+  return h.digest('hex');
 }
 
 // Deterministic xorshift64* PRNG for reproducible fuzz seeds

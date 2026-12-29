@@ -227,7 +227,7 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                         changed = true
                     }
                     if new_len == 0 {
-                        out.push(Instr.Drop)
+                        push_tag(mut out, 15u32)
                         if default_depth == cur_depth && cur_depth >= 1 {
                             out.push(Instr.Return)
                         } else {
@@ -474,7 +474,7 @@ priv fn cfg_merge_br_ifs(mut func: FuncBody, at: ArityTables) -> bool {
                     out.push(code[p])
                     p += 1
                 }
-                out.push(Instr.I32Or)
+                push_tag(mut out, 3u32)
                 changed = true
                 i = found_k
                 continue
@@ -638,7 +638,7 @@ priv fn cfg_remove_unused_blocks(mut func: FuncBody) -> bool {
                     let target = k - 1 - depth.to_u64()
                     kept_prefix[k] - kept_prefix[target + 1]
                 }
-                out.push(Instr.BrIf { depth: new_d })
+                push_brif(mut out, new_d)
             }
             Instr.BrTable { table_idx, default_depth } => {
                 let k = kept_prefix.len() - 1
@@ -703,7 +703,7 @@ priv fn emit_prefix_dec_depth(
             }
             Instr.BrIf { depth } => {
                 let d = if depth > nd { depth - 1 } else { depth }
-                out.push(Instr.BrIf { depth: d })
+                push_brif(mut out, d)
             }
             Instr.BrTable { table_idx, default_depth } => {
                 let new_def = if default_depth > nd { default_depth - 1 } else { default_depth }
@@ -891,9 +891,9 @@ priv fn cfg_block_brif_to_if(mut func: FuncBody, at: ArityTables) -> bool {
                         let _ = pop_c(mut out)
                         out[out.len() - 1] = Instr.I32Eqz
                     } else {
-                        out.push(Instr.I32Eqz)
+                        push_tag(mut out, 4u32)
                     }
-                    out.push(Instr.If { bt: BlockType.Empty })
+                    push_ctrl(mut out, 2u32)
                     changed = true
                     // Continue scanning directly inside `<body>` (starting right after `br_pc`)!
                     i = br_pc + 1
@@ -1062,9 +1062,9 @@ priv fn cfg_block_if_br_to_else(mut func: FuncBody, at: ArityTables) -> bool {
                         // Emit `<prefix'>` with outer depths decremented by 1
                         emit_prefix_dec_depth(code, i + 1, found_if, mut out, func.br_tables, mut new_br_tables)
                         // Emit `If { Empty } <A'> Else`
-                        out.push(Instr.If { bt: BlockType.Empty })
+                        push_ctrl(mut out, 2u32)
                         emit_prefix_dec_depth(code, found_if + 1, if_end, mut out, func.br_tables, mut new_br_tables)
-                        out.push(Instr.Else)
+                        push_ctrl(mut out, 3u32)
                         changed = true
                         // Continue scanning `<B>` right after `if_end`; `block_end`'s `End` closes the `If..Else..End`!
                         i = if_end + 1
@@ -1225,12 +1225,12 @@ priv fn cfg_if_to_select(
                 if is_two_arm {
                     for p in b_s..b_e { out.push(code[p]) }
                 } else {
-                    out.push(Instr.LocalGet { idx: set_x })
+                    push_lget(mut out, set_x)
                 }
                 for c2 in 0..cond_buf.len() { out.push(cond_buf[c2]) }
                 out.push(Instr.Select)
                 if is_one_sided {
-                    out.push(Instr.LocalSet { idx: set_x })
+                    push_lset(mut out, set_x)
                 }
                 changed = true
                 i = end_pc + 1
@@ -1541,7 +1541,7 @@ priv fn cfg_promote_block_results(mut func: FuncBody, param_types: Vec<ValType>)
             out.push(code[i])
         }
         if insert_set_after_end[i] != NO_INDEX {
-            out.push(Instr.LocalSet { idx: insert_set_after_end[i] })
+            push_lset(mut out, insert_set_after_end[i])
         }
     }
     func.code = move out
@@ -1723,41 +1723,28 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
         }
     }
 
-    // Collect candidate terminating slices `[start..=end_pc]`
-    let cand_rep_start: Vec<u32> = []   // first PC to replace (if_pc if is_if_trap, else start_pc)
-    let cand_rep_end: Vec<u32> = []     // exclusive end PC of replacement (end_pc+2 if is_if_trap, else end_pc+1)
-    let cand_start: Vec<u32> = []       // slice start PC
-    let cand_len: Vec<u32> = []         // slice len (includes final Return/Unreachable)
-    let cand_is_if: Vec<bool> = []      // true => replace with `BrIf`, false => replace with `Br`
-    let cand_bytes: Vec<u64> = []
-    let cand_hash: Vec<u64> = []
+    // Collect candidate terminating slices in 1 flat stride-4 `Vec<u64>`:
+    //   [0] = (rep_start << 32) | rep_end
+    //   [1] = (start << 32) | (len << 1) | is_if_trap
+    //   [2] = tb (bytes)
+    //   [3] = hash
+    let cands: Vec<u64> = []
 
     for end_pc in 0..n {
         let op = code[end_pc]
-        if op != Instr.Unreachable && op != Instr.Return {
-            continue
-        }
-        if depth_at[end_pc] >= 110 {
-            continue
-        }
-        // Scan backwards over non-control ops (up to 120 ops) to find earliest valid start:
-        // either `is_h0[j]` (exact block height 0) OR (for SIMD-polluted blocks where `is_h0`
-        // went unknown) a self-contained terminating suffix!
+        if op != Instr.Unreachable && op != Instr.Return { continue }
+        if depth_at[end_pc] >= 110 { continue }
         let best_start: u64 = NO_INDEX.to_u64()
         let lo = if end_pc > 120 { end_pc - 120 } else { 0 }
         let j = end_pc
         loop {
-            if is_h0[j] {
-                best_start = j
-            }
+            if is_h0[j] { best_start = j }
             if j == lo { break }
             let prev = j - 1
             if is_bb_boundary_cfg(code[prev]) { break }
             j = prev
         }
         if best_start == NO_INDEX.to_u64() {
-            // Fallback when earlier unknown-arity SIMD op hid `is_h0`: check from run start `j`
-            // (and small suffixes up to 8 ops before `end_pc`) for a provably self-contained tail!
             if slice_is_self_contained_term(code, j, end_pc, at, func_res_arity) {
                 best_start = j
             } else {
@@ -1765,101 +1752,91 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
                 let s = s_lo
                 while s < end_pc {
                     if slice_is_self_contained_term(code, s, end_pc, at, func_res_arity) {
-                        best_start = s
-                        break
+                        best_start = s; break
                     }
                     s += 1
                 }
             }
         }
-        if best_start == NO_INDEX.to_u64() {
-            continue
-        }
+        if best_start == NO_INDEX.to_u64() { continue }
         let slen = end_pc - best_start + 1
-        // Check if this slice is the exact entire body of `if (empty) <S> end` (no else!)
         let is_if_trap = best_start >= 1
             && code[best_start - 1] == (Instr.If { bt: BlockType.Empty })
             && bmap.match_else[best_start - 1] == NO_INDEX
             && bmap.match_end[best_start - 1] == (end_pc + 1).to_u32()
-
-        if !is_if_trap && slen < 2 {
-            continue
-        }
+        if !is_if_trap && slen < 2 { continue }
         let tb: u64 = 0
         for k in 0..slen {
             tb += instr_encoded_size(code[best_start + k], func.br_tables, func.simd_mem, func.select_types)
         }
-        // Must strictly save bytes per occurrence (> 2B for Br, or > 2B vs tb+3 for BrIf)
-        if !is_if_trap && tb <= 2 {
-            continue
-        }
-        cand_rep_start.push(if is_if_trap { (best_start - 1).to_u32() } else { best_start.to_u32() })
-        cand_rep_end.push(if is_if_trap { (end_pc + 2).to_u32() } else { (end_pc + 1).to_u32() })
-        cand_start.push(best_start.to_u32())
-        cand_len.push(slen.to_u32())
-        cand_is_if.push(is_if_trap)
-        cand_bytes.push(tb)
-        cand_hash.push(hash_instr_slice(code, best_start, slen))
+        if !is_if_trap && tb <= 2 { continue }
+        let rs = if is_if_trap { best_start - 1 } else { best_start }
+        let re = if is_if_trap { end_pc + 2 } else { end_pc + 1 }
+        cands.push((rs << 32) | re)
+        cands.push((best_start << 32) | (slen << 1) | (if is_if_trap { 1u64 } else { 0u64 }))
+        cands.push(tb)
+        cands.push(hash_instr_slice(code, best_start, slen))
     }
 
-    let nc = cand_start.len()
-    if nc < 2 {
-        return false
-    }
+    let nc = cands.len() / 4
+    if nc < 2 { return false }
 
-    // Group identical slices deterministically (up to 64 unique groups, hash-accelerated)
-    let grp_start: Vec<u32> = []
-    let grp_len: Vec<u32> = []
-    let grp_bytes: Vec<u64> = []
-    let grp_hash: Vec<u64> = []
-    let grp_count: Vec<u32> = []
-    let grp_occ_savings: Vec<u64> = []
+    // Group identical slices in 1 flat stride-4 `Vec<u64>`:
+    //   [0] = (start << 32) | len
+    //   [1] = (bytes << 32) | count
+    //   [2] = hash
+    //   [3] = occ_savings
+    let grps: Vec<u64> = []
     let cand_grp: Vec<u32> = Vec.with_capacity<u32>(nc)
 
     for c in 0..nc {
-        let cs = cand_start[c].to_u64()
-        let cl = cand_len[c].to_u64()
-        let ch = cand_hash[c]
-        let tb = cand_bytes[c]
-        let occ_sav = if cand_is_if[c] { tb + 1 } else { tb - 2 }
+        let cb = c * 4
+        let c1 = cands[cb + 1]
+        let cs = c1 >> 32
+        let cl = (c1 >> 1) & 0x7FFF_FFFFu64
+        let is_if = (c1 & 1u64) != 0u64
+        let tb = cands[cb + 2]
+        let ch = cands[cb + 3]
+        let occ_sav = if is_if { tb + 1 } else { tb - 2 }
 
+        let ng = grps.len() / 4
         let matched: u32 = NO_INDEX
-        for g in 0..grp_start.len() {
-            if grp_hash[g] == ch && grp_len[g].to_u64() == cl && instr_slice_eq(code, grp_start[g].to_u64(), cs, cl) {
-                matched = g.to_u32()
-                break
+        for g in 0..ng {
+            let gb = g * 4
+            let gl = grps[gb] & 0xFFFF_FFFFu64
+            if grps[gb + 2] == ch && gl == cl && instr_slice_eq(code, grps[gb] >> 32, cs, cl) {
+                matched = g.to_u32(); break
             }
         }
         if matched != NO_INDEX {
-            let mg = matched.to_u64()
-            grp_count[mg] += 1
-            grp_occ_savings[mg] += occ_sav
+            let gb = matched.to_u64() * 4
+            grps[gb + 1] += 1u64
+            grps[gb + 3] += occ_sav
             cand_grp.push(matched)
-        } else if grp_start.len() < 64 {
-            let gid = grp_start.len().to_u32()
-            grp_start.push(cand_start[c])
-            grp_len.push(cand_len[c])
-            grp_bytes.push(tb)
-            grp_hash.push(ch)
-            grp_count.push(1)
-            grp_occ_savings.push(occ_sav)
-            cand_grp.push(gid)
+        } else if ng < 64 {
+            grps.push((cs << 32) | cl)
+            grps.push((tb << 32) | 1u64)
+            grps.push(ch)
+            grps.push(occ_sav)
+            cand_grp.push(ng.to_u32())
         } else {
             cand_grp.push(NO_INDEX)
         }
     }
 
-    // Pick up to 16 strictly profitable groups in -Os/-Oz (huge win on large Blood dispatch funcs!)
+    let ng = grps.len() / 4
     let chosen_grps: Vec<u32> = []
-    let grp_to_slot: Vec<u32> = Vec.with_capacity<u32>(grp_start.len())
-    for _ in 0..grp_start.len() { grp_to_slot.push(NO_INDEX) }
+    let grp_to_slot: Vec<u32> = Vec.with_capacity<u32>(ng)
+    for _ in 0..ng { grp_to_slot.push(NO_INDEX) }
 
-    for g in 0..grp_start.len() {
+    for g in 0..ng {
         if chosen_grps.len() >= 16 { break }
-        if grp_count[g] < 2 { continue }
+        let gb = g * 4
+        let cnt = grps[gb + 1] & 0xFFFF_FFFFu64
+        if cnt < 2 { continue }
         let extra_ret: u64 = if chosen_grps.is_empty() { 1 } else { 0 }
-        let wrapper_cost = grp_bytes[g] + 3 + extra_ret
-        if grp_occ_savings[g] > wrapper_cost {
+        let wrapper_cost = (grps[gb + 1] >> 32) + 3 + extra_ret
+        if grps[gb + 3] > wrapper_cost {
             let slot = chosen_grps.len().to_u32()
             grp_to_slot[g] = slot
             chosen_grps.push(g.to_u32())
@@ -1867,28 +1844,22 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
     }
 
     let m_wraps = chosen_grps.len().to_u32()
-    if m_wraps == 0 {
-        return false
-    }
+    if m_wraps == 0 { return false }
 
-    // Mark replacement spans (guaranteed non-overlapping since each is a distinct terminating run)
-    let rep_slot: Vec<u32> = Vec.with_capacity<u32>(n)
-    let rep_end_pc: Vec<u32> = Vec.with_capacity<u32>(n)
-    let rep_is_if: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        rep_slot.push(NO_INDEX)
-        rep_end_pc.push(0)
-        rep_is_if.push(false)
-    }
+    // Packed replacement map (1 `Vec<u64>` instead of 3 `Vec`s!):
+    //   0 = none; else `((slot + 1) << 33) | (is_if << 32) | rep_end_pc`
+    let rep_map: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { rep_map.push(0u64) }
     for c in 0..nc {
         let g = cand_grp[c]
         if g != NO_INDEX {
             let slot = grp_to_slot[g.to_u64()]
             if slot != NO_INDEX {
-                let rs = cand_rep_start[c].to_u64()
-                rep_slot[rs] = slot
-                rep_end_pc[rs] = cand_rep_end[c]
-                rep_is_if[rs] = cand_is_if[c]
+                let cb = c * 4
+                let rs = cands[cb] >> 32
+                let re = cands[cb] & 0xFFFF_FFFFu64
+                let is_if_b = cands[cb + 1] & 1u64
+                rep_map[rs] = ((slot.to_u64() + 1u64) << 33) | (is_if_b << 32) | re
             }
         }
     }
@@ -1898,7 +1869,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
     let new_br_tables: Vec<Vec<u32>> = []
 
     for _ in 0..m_wraps {
-        out.push(Instr.Block { bt: BlockType.Empty })
+        push_ctrl(mut out, 0u32)
     }
 
     let d: u32 = 0
@@ -1906,14 +1877,15 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
     let body_end = n - 1
     let body_start_out = out.len()
     while i < body_end {
-        let slot = rep_slot[i]
-        if slot != NO_INDEX {
-            if rep_is_if[i] {
-                out.push(Instr.BrIf { depth: d + slot })
+        let rv = rep_map[i]
+        if rv != 0u64 {
+            let slot = ((rv >> 33) - 1u64).to_u32()
+            if ((rv >> 32) & 1u64) != 0u64 {
+                push_brif(mut out, d + slot)
             } else {
                 out.push(Instr.Br { depth: d + slot })
             }
-            i = rep_end_pc[i].to_u64()
+            i = rv & 0xFFFF_FFFFu64
             continue
         }
         let op = code[i]
@@ -1929,7 +1901,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
             }
             Instr.BrIf { depth } => {
                 let nd = if depth == d { depth + m_wraps } else { depth }
-                out.push(Instr.BrIf { depth: nd })
+                push_brif(mut out, nd)
             }
             Instr.BrTable { table_idx, default_depth } => {
                 let new_def = if default_depth == d { default_depth + m_wraps } else { default_depth }
@@ -1956,16 +1928,16 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
     }
 
     for slot in 0..m_wraps {
-        out.push(Instr.End)
-        let g = chosen_grps[slot.to_u64()].to_u64()
-        let gs = grp_start[g].to_u64()
-        let gl = grp_len[g].to_u64()
+        push_ctrl(mut out, 4u32)
+        let gb = chosen_grps[slot.to_u64()].to_u64() * 4
+        let gs = grps[gb] >> 32
+        let gl = grps[gb] & 0xFFFF_FFFFu64
         for k in 0..gl {
             out.push(code[gs + k])
         }
     }
 
-    out.push(Instr.End)
+    push_ctrl(mut out, 4u32)
     func.code = move out
     func.br_tables = move new_br_tables
     true
@@ -2269,7 +2241,7 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
                     let then_term = instr_is_terminator(code[elp - 1]) && !then_targets_if[i] && (!else_targets_if[i] || same_t)
                     let else_term = instr_is_terminator(code[ep - 1]) && !else_targets_if[i] && (!then_targets_if[i] || same_t)
                     if then_term {
-                        out.push(Instr.If { bt: BlockType.Empty })
+                        push_ctrl(mut out, 2u32)
                         let p = i + 1
                         while p < elp {
                             let cop = code[p]
@@ -2282,7 +2254,7 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
                             }
                             p += 1
                         }
-                        out.push(Instr.End)
+                        push_ctrl(mut out, 4u32)
                         emit_prefix_dec_depth(code, elp + 1, ep, mut out, func.br_tables, mut new_br_tables)
                         bb_start = out.len()
                         changed = true
@@ -2294,9 +2266,9 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
                         } else if out.len() > bb_start && invert_int_cmp(out[out.len() - 1]) is .Some(inv) {
                             out[out.len() - 1] = inv
                         } else {
-                            out.push(Instr.I32Eqz)
+                            push_tag(mut out, 4u32)
                         }
-                        out.push(Instr.If { bt: BlockType.Empty })
+                        push_ctrl(mut out, 2u32)
                         let p = elp + 1
                         while p < ep {
                             let cop = code[p]
@@ -2309,7 +2281,7 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
                             }
                             p += 1
                         }
-                        out.push(Instr.End)
+                        push_ctrl(mut out, 4u32)
                         emit_prefix_dec_depth(code, i + 1, elp, mut out, func.br_tables, mut new_br_tables)
                         bb_start = out.len()
                         changed = true

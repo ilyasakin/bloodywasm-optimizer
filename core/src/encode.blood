@@ -419,12 +419,37 @@ priv fn write_instr(
 }
 
 priv fn write_const_expr(mut out: Vec<u8>, expr: Vec<Instr>) {
-    let empty_bt: Vec<Vec<u32>> = []
-    let empty_v128: Vec<V128Bits> = []
-    let empty_sm: Vec<SimdMemArg> = []
-    let empty_st: Vec<Vec<ValType>> = []
     for i in 0..expr.len() {
-        write_instr(mut out, expr[i], empty_bt, empty_v128, empty_sm, empty_st)
+        match expr[i] {
+            Instr.End => out.push(0x0B)
+            Instr.GlobalGet { idx } => { out.push(0x23); write_u32_leb(mut out, idx) }
+            Instr.I32Const { v } => { out.push(0x41); write_i32_leb(mut out, v) }
+            Instr.I64Const { v } => { out.push(0x42); write_i64_leb(mut out, v) }
+            Instr.F32Const { bits } => { out.push(0x43); write_f32_bits(mut out, bits) }
+            Instr.F64Const { bits } => { out.push(0x44); write_f64_bits(mut out, bits) }
+            Instr.RefNull { rt } => { out.push(0xD0); out.push(val_type_byte(rt)) }
+            Instr.RefFunc { func_idx } => { out.push(0xD2); write_u32_leb(mut out, func_idx) }
+            op => {
+                let sb = simple_opcode_byte(op)
+                if sb != 0xFF { out.push(sb) }
+            }
+        }
+    }
+}
+
+priv fn elem_segment_flag(el: ElemSegment) -> u32 {
+    match el.mode {
+        ElemMode.Active => {
+            if el.use_exprs {
+                if el.table_idx == 0 && el.elem_type == ValType.FuncRef { 4 } else { 6 }
+            } else if el.table_idx == 0 {
+                0
+            } else {
+                2
+            }
+        }
+        ElemMode.Passive => if el.use_exprs { 5 } else { 1 }
+        ElemMode.Declarative => if el.use_exprs { 7 } else { 3 }
     }
 }
 
@@ -634,19 +659,7 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
         write_u32_leb(mut sec_buf, m.elems.len().to_u32())
         for i in 0..m.elems.len() {
             let el = m.elems[i]
-            let flag: u32 = match el.mode {
-                ElemMode.Active => {
-                    if el.use_exprs {
-                        if el.table_idx == 0 && el.elem_type == ValType.FuncRef { 4 } else { 6 }
-                    } else if el.table_idx == 0 {
-                        0
-                    } else {
-                        2
-                    }
-                }
-                ElemMode.Passive => if el.use_exprs { 5 } else { 1 }
-                ElemMode.Declarative => if el.use_exprs { 7 } else { 3 }
-            }
+            let flag = elem_segment_flag(el)
             write_u32_leb(mut sec_buf, flag)
             if flag == 2 || flag == 6 {
                 write_u32_leb(mut sec_buf, el.table_idx)
@@ -687,33 +700,34 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
     if !m.funcs.is_empty() {
         sec_buf.clear()
         write_u32_leb(mut sec_buf, m.funcs.len().to_u32())
-        let rle_counts: Vec<u32> = Vec.with_capacity<u32>(32)
-        let rle_types: Vec<ValType> = Vec.with_capacity<ValType>(32)
         for i in 0..m.funcs.len() {
             let f = m.funcs[i]
             body_buf.clear()
-            rle_counts.clear()
-            rle_types.clear()
 
-            // Run-length encode locals
-            for j in 0..f.locals.len() {
-                let vt = f.locals[j]
-                if !rle_types.is_empty() && rle_types[rle_types.len() - 1] == vt {
-                    let last = rle_counts.len() - 1
-                    rle_counts[last] = rle_counts[last] + 1
-                } else {
-                    rle_counts.push(1)
-                    rle_types.push(vt)
+            // Zero-allocation 2-pass RLE local encoding
+            let groups: u32 = 0
+            let ln = f.locals.len()
+            for j in 0..ln {
+                if j == 0 || f.locals[j] != f.locals[j - 1] {
+                    groups += 1
                 }
             }
-            write_u32_leb(mut body_buf, rle_counts.len().to_u32())
-            for j in 0..rle_counts.len() {
-                write_u32_leb(mut body_buf, rle_counts[j])
-                body_buf.push(val_type_byte(rle_types[j]))
+            write_u32_leb(mut body_buf, groups)
+            let j: u64 = 0
+            while j < ln {
+                let vt = f.locals[j]
+                let cnt: u32 = 1
+                j += 1
+                while j < ln && f.locals[j] == vt {
+                    cnt += 1
+                    j += 1
+                }
+                write_u32_leb(mut body_buf, cnt)
+                body_buf.push(val_type_byte(vt))
             }
 
-            for j in 0..f.code.len() {
-                write_instr(mut body_buf, f.code[j], f.br_tables, f.v128_consts, f.simd_mem, f.select_types)
+            for k in 0..f.code.len() {
+                write_instr(mut body_buf, f.code[k], f.br_tables, f.v128_consts, f.simd_mem, f.select_types)
             }
 
             write_u32_leb(mut sec_buf, body_buf.len().to_u32())
@@ -831,12 +845,18 @@ pub fn instr_encoded_size(
 }
 
 priv fn const_expr_size(expr: Vec<Instr>) -> u64 {
-    let empty_bt: Vec<Vec<u32>> = []
-    let empty_sm: Vec<SimdMemArg> = []
-    let empty_st: Vec<Vec<ValType>> = []
     let sz: u64 = 0
     for i in 0..expr.len() {
-        sz += instr_encoded_size(expr[i], empty_bt, empty_sm, empty_st)
+        sz += match expr[i] {
+            Instr.GlobalGet { idx } => 1 + leb_u32_size(idx).to_u64()
+            Instr.I32Const { v } => 1 + leb_i32_size(v).to_u64()
+            Instr.I64Const { v } => 1 + leb_i64_size(v).to_u64()
+            Instr.F32Const { .. } => 5
+            Instr.F64Const { .. } => 9
+            Instr.RefNull { .. } => 2
+            Instr.RefFunc { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
+            _ => 1
+        }
     }
     sz
 }
@@ -929,19 +949,7 @@ pub fn measure_module_bytes(m: Module) -> u64 {
         let sz = leb_u32_size(m.elems.len().to_u32()).to_u64()
         for i in 0..m.elems.len() {
             let el = m.elems[i]
-            let flag: u32 = match el.mode {
-                ElemMode.Active => {
-                    if el.use_exprs {
-                        if el.table_idx == 0 && el.elem_type == ValType.FuncRef { 4 } else { 6 }
-                    } else if el.table_idx == 0 {
-                        0
-                    } else {
-                        2
-                    }
-                }
-                ElemMode.Passive => if el.use_exprs { 5 } else { 1 }
-                ElemMode.Declarative => if el.use_exprs { 7 } else { 3 }
-            }
+            let flag = elem_segment_flag(el)
             sz += leb_u32_size(flag).to_u64()
             if flag == 2 || flag == 6 {
                 sz += leb_u32_size(el.table_idx).to_u64()

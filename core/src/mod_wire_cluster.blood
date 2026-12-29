@@ -572,8 +572,8 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     }
     let num_imp = m.num_imported_funcs()
     let is_cold = wire_detect_cold_funcs(m)
-    let sim_thresh: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 12 } else { 6 }
-    let boundary_min: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 14 } else { 16 }
+    let sim_thresh: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 8 } else { 6 }
+    let boundary_min: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 18 } else { 16 }
     let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
 
     if opts.optimize_for_wire {

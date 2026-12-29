@@ -363,8 +363,8 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                 if avail >= 1 && is_pure_leaf(out[out.len() - 1]) {
                     out[out.len() - 1] = Instr.I32Const { v: res }
                 } else {
-                    out.push(Instr.Drop)
-                    out.push(Instr.I32Const { v: res })
+                    push_tag(mut out, 15u32)
+                    push_i32c(mut out, res)
                 }
                 vstack.push(kb_const(res.to_u32().to_u64(), M32))
                 changed = true
@@ -383,9 +383,9 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                     let _ = pop_i_sp(mut out)
                     out[out.len() - 1] = Instr.I32Const { v: res }
                 } else {
-                    out.push(Instr.Drop)
-                    out.push(Instr.Drop)
-                    out.push(Instr.I32Const { v: res })
+                    push_tag(mut out, 15u32)
+                    push_tag(mut out, 15u32)
+                    push_i32c(mut out, res)
                 }
                 vstack.push(kb_const(res.to_u32().to_u64(), M32))
                 changed = true
@@ -750,76 +750,76 @@ priv fn souper_scev_bce_func(mut func: FuncBody) -> bool {
                         // Helper: push `max_iv` expression inline (at most 4 ops!)
                         if exit_kind == 1 {
                             // `(iv_0 <=_u lim) & (lim <_u -1)`
-                            out.push(Instr.LocalGet { idx: iv_l })
-                            out.push(Instr.LocalGet { idx: lim_l })
-                            out.push(Instr.I64LeU)
-                            out.push(Instr.LocalGet { idx: lim_l })
-                            out.push(Instr.I64Const { v: -1i64 })
-                            out.push(Instr.I64LtU)
-                            out.push(Instr.I32And)
+                            push_lget(mut out, iv_l)
+                            push_lget(mut out, lim_l)
+                            push_tag(mut out, 17u32)
+                            push_lget(mut out, lim_l)
+                            push_i64c(mut out, -1i64)
+                            push_tag(mut out, 16u32)
+                            push_tag(mut out, 2u32)
                         } else if exit_kind == 2 {
                             // `iv_0 <_u C`
-                            out.push(Instr.LocalGet { idx: iv_l })
-                            out.push(Instr.I64Const { v: lim_c })
-                            out.push(Instr.I64LtU)
+                            push_lget(mut out, iv_l)
+                            push_i64c(mut out, lim_c)
+                            push_tag(mut out, 16u32)
                         } else {
                             // `(cnt >_u 0) & (iv_0 + (cnt - 1) >=_u iv_0)`
-                            out.push(Instr.LocalGet { idx: cnt_l })
-                            out.push(Instr.I64Const { v: 0i64 })
+                            push_lget(mut out, cnt_l)
+                            push_i64c(mut out, 0i64)
                             out.push(Instr.I64GtU)
-                            out.push(Instr.LocalGet { idx: iv_l })
-                            out.push(Instr.LocalGet { idx: cnt_l })
-                            out.push(Instr.I64Const { v: 1i64 })
-                            out.push(Instr.I64Sub)
-                            out.push(Instr.I64Add)
-                            out.push(Instr.LocalGet { idx: iv_l })
-                            out.push(Instr.I64GeU)
-                            out.push(Instr.I32And)
+                            push_lget(mut out, iv_l)
+                            push_lget(mut out, cnt_l)
+                            push_i64c(mut out, 1i64)
+                            push_tag(mut out, 13u32)
+                            push_tag(mut out, 12u32)
+                            push_lget(mut out, iv_l)
+                            push_tag(mut out, 18u32)
+                            push_tag(mut out, 2u32)
                         }
 
                         // Emit `max_iv` check against `len` (plus `base + max_iv >=_u base` when `base_l != NO_INDEX`)!
                         if base_l != NO_INDEX {
-                            out.push(Instr.LocalGet { idx: base_l })
-                            if exit_kind == 1 { out.push(Instr.LocalGet { idx: lim_l }) }
-                            else if exit_kind == 2 { out.push(Instr.I64Const { v: lim_c - 1i64 }) }
+                            push_lget(mut out, base_l)
+                            if exit_kind == 1 { push_lget(mut out, lim_l) }
+                            else if exit_kind == 2 { push_i64c(mut out, lim_c - 1i64) }
                             else {
-                                out.push(Instr.LocalGet { idx: iv_l })
-                                out.push(Instr.LocalGet { idx: cnt_l })
-                                out.push(Instr.I64Const { v: 1i64 })
-                                out.push(Instr.I64Sub)
-                                out.push(Instr.I64Add)
+                                push_lget(mut out, iv_l)
+                                push_lget(mut out, cnt_l)
+                                push_i64c(mut out, 1i64)
+                                push_tag(mut out, 13u32)
+                                push_tag(mut out, 12u32)
                             }
-                            out.push(Instr.I64Add)
-                            out.push(Instr.LocalGet { idx: base_l })
-                            out.push(Instr.I64GeU)
-                            out.push(Instr.I32And)
-                            out.push(Instr.LocalGet { idx: base_l })
+                            push_tag(mut out, 12u32)
+                            push_lget(mut out, base_l)
+                            push_tag(mut out, 18u32)
+                            push_tag(mut out, 2u32)
+                            push_lget(mut out, base_l)
                         }
-                        if exit_kind == 1 { out.push(Instr.LocalGet { idx: lim_l }) }
-                        else if exit_kind == 2 { out.push(Instr.I64Const { v: lim_c - 1i64 }) }
+                        if exit_kind == 1 { push_lget(mut out, lim_l) }
+                        else if exit_kind == 2 { push_i64c(mut out, lim_c - 1i64) }
                         else {
-                            out.push(Instr.LocalGet { idx: iv_l })
-                            out.push(Instr.LocalGet { idx: cnt_l })
-                            out.push(Instr.I64Const { v: 1i64 })
-                            out.push(Instr.I64Sub)
-                            out.push(Instr.I64Add)
+                            push_lget(mut out, iv_l)
+                            push_lget(mut out, cnt_l)
+                            push_i64c(mut out, 1i64)
+                            push_tag(mut out, 13u32)
+                            push_tag(mut out, 12u32)
                         }
-                        if base_l != NO_INDEX { out.push(Instr.I64Add) }
-                        out.push(Instr.LocalGet { idx: len_l })
-                        out.push(Instr.I64LtU)
-                        out.push(Instr.I32And)
+                        if base_l != NO_INDEX { push_tag(mut out, 12u32) }
+                        push_lget(mut out, len_l)
+                        push_tag(mut out, 16u32)
+                        push_tag(mut out, 2u32)
 
-                        out.push(Instr.If { bt: BlockType.Empty })
+                        push_ctrl(mut out, 2u32)
                         // Fast loop (bounds check DELETED; preserve `iv_prev = iv` if needed!)
-                        out.push(Instr.Loop { bt: BlockType.Empty })
+                        push_ctrl(mut out, 1u32)
                         if iv_prev_l != NO_INDEX {
-                            out.push(Instr.LocalGet { idx: iv_l })
-                            out.push(Instr.LocalSet { idx: iv_prev_l })
+                            push_lget(mut out, iv_l)
+                            push_lset(mut out, iv_prev_l)
                         }
                         emit_slice_inc_br_by_nd(code, chk_end, le + 1, 1, 1, mut out, func.br_tables, mut new_br_tables)
-                        out.push(Instr.Else)
+                        push_ctrl(mut out, 3u32)
                         emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
-                        out.push(Instr.End)
+                        push_ctrl(mut out, 4u32)
 
                         changed = true
                         matched = true
@@ -871,21 +871,27 @@ pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
     any_changed
 }
 
-// Weapon V7-3b: `br_table` 1-case peeling (`-O3`) + PGO Mispredict-Guided CMOVConversion!
-priv fn cfg_peel_sparse_br_table(mut func: FuncBody) -> bool {
+// Weapon V9-2b: Static 1-case sparse peeling + BPGO v2 Hot-Case `br_table` Peeling!
+priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfile) -> bool {
     let code = func.code
     let n = code.len()
     if func.br_tables.is_empty() || n < 3 { return false }
-    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 8)
+    let can_pgo_peel = !pgo.brt_sites.is_empty()
+        && func.pgo_id != NO_INDEX
+        && num_params + func.locals.len().to_u32() < 36u32
+    let sel_l: u32 = NO_INDEX
+    let brt_ord: u32 = 0
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 16)
     let new_br_tables: Vec<Vec<u32>> = []
     let changed = false
 
     for i in 0..n {
         let op = code[i]
         if op is Instr.BrTable { table_idx, default_depth } {
+            let cur_ord = brt_ord
+            brt_ord += 1u32
             let tbl = func.br_tables[table_idx.to_u64()]
-            // If a `br_table` has >= 3 entries and ALL entries except ONE index `k` equal `default_depth`,
-            // replace indirect jump table with direct `i32.const k; i32.eq; br_if tgt; br default`!
+            // 1. Static 1-exception sparse peeling (`>= 3` entries, only 1 differs from default)
             if tbl.len() >= 3 {
                 let diff_idx: u64 = NO_INDEX.to_u64()
                 let diff_cnt: u32 = 0
@@ -897,12 +903,45 @@ priv fn cfg_peel_sparse_br_table(mut func: FuncBody) -> bool {
                     }
                 }
                 if diff_cnt == 1 && diff_idx <= 0x7FFF_FFFFu64 {
-                    out.push(Instr.I32Const { v: diff_idx.to_i32() })
-                    out.push(Instr.I32Eq)
-                    out.push(Instr.BrIf { depth: tbl[diff_idx] })
+                    push_i32c(mut out, diff_idx.to_i32())
+                    push_tag(mut out, 5u32)
+                    push_brif(mut out, tbl[diff_idx])
                     out.push(Instr.Br { depth: default_depth })
                     changed = true
                     continue
+                }
+            }
+            // 2. BPGO v2 Top-1..2 dominant-target peeling (`>= 25%` of >= 128 hits, idempotent!)
+            let already_peeled = i >= 3
+                && (code[i - 1] is Instr.LocalGet { .. })
+                && (code[i - 2] is Instr.BrIf { .. })
+                && code[i - 3] == Instr.I32Eq
+            if can_pgo_peel && !already_peeled && tbl.len() >= 3 {
+                if pgo_lookup_brt(pgo, func.pgo_id, cur_ord) is .Some(site) {
+                    let s1 = site.top1_slot.to_u64()
+                    if site.total_hits >= 128u64 && s1 < tbl.len() && site.top1_hits * 4u64 >= site.total_hits {
+                        if sel_l == NO_INDEX {
+                            sel_l = num_params + func.locals.len().to_u32()
+                            func.locals.push(ValType.I32)
+                        }
+                        push_ltee(mut out, sel_l)
+                        push_i32c(mut out, site.top1_slot.to_i32())
+                        push_tag(mut out, 5u32)
+                        push_brif(mut out, tbl[s1])
+                        let s2 = site.top2_slot.to_u64()
+                        if s2 < tbl.len() && s2 != s1 && site.top2_hits * 4u64 >= site.total_hits {
+                            push_lget(mut out, sel_l)
+                            push_i32c(mut out, site.top2_slot.to_i32())
+                            push_tag(mut out, 5u32)
+                            push_brif(mut out, tbl[s2])
+                        }
+                        push_lget(mut out, sel_l)
+                        let nti = new_br_tables.len().to_u32()
+                        new_br_tables.push(tbl.clone())
+                        out.push(Instr.BrTable { table_idx: nti, default_depth })
+                        changed = true
+                        continue
+                    }
                 }
             }
             let nti = new_br_tables.len().to_u32()
@@ -920,12 +959,74 @@ priv fn cfg_peel_sparse_br_table(mut func: FuncBody) -> bool {
     changed
 }
 
+// Weapon V9-2b: BPGO v2 Branch-Direction Canonicalization!
+// When `If/Else` has `not_taken > 3 * taken` (`tot >= 64`), invert condition and swap
+// `Else` ahead of `Then` so the >75% hot arm is the fallthrough path!
+priv fn cfg_canon_pgo_branches(mut func: FuncBody, pgo: PgoProfile) -> bool {
+    if pgo.branch_counts.is_empty() || func.pgo_id == NO_INDEX { return false }
+    let code = func.code
+    let n = code.len()
+    if n < 6 { return false }
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 8)
+    let if_ord: u32 = 0
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let op = code[i]
+        if op is Instr.If { .. } {
+            let cur_ord = if_ord
+            if_ord += 1u32
+            let elp_u = bmap.match_else[i]
+            let ep_u = bmap.match_end[i]
+            let already_inv = !out.is_empty() && out[out.len() - 1] == Instr.I32Eqz
+            if !already_inv && elp_u != NO_INDEX && ep_u != NO_INDEX {
+                if pgo_lookup_branch(pgo, func.pgo_id, cur_ord) is .Some((taken, not_taken)) {
+                    let tot = taken.to_u64() + not_taken.to_u64()
+                    if tot >= 64u64 && not_taken.to_u64() > taken.to_u64() * 3u64 {
+                        // Invert condition cheaply (fold int cmp directly if possible, else push I32Eqz!)
+                        if !out.is_empty() && invert_int_cmp(out[out.len() - 1]) is .Some(inv_cmp) {
+                            out[out.len() - 1] = inv_cmp
+                        } else {
+                            push_tag(mut out, 4u32)
+                        }
+                        let elp = elp_u.to_u64()
+                        let ep = ep_u.to_u64()
+                        // Advance `if_ord` past any inner `If`s inside `i+1..ep`
+                        for k in (i + 1)..ep {
+                            if code[k] is Instr.If { .. } { if_ord += 1u32 }
+                        }
+                        out.push(op)
+                        for k in (elp + 1)..ep { out.push(code[k]) }
+                        push_ctrl(mut out, 3u32)
+                        for k in (i + 1)..elp { out.push(code[k]) }
+                        push_ctrl(mut out, 4u32)
+                        changed = true
+                        i = ep + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(op)
+        i += 1
+    }
+
+    if changed { func.code = move out }
+    changed
+}
+
 pub fn pass_cfg_with_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
-    let _ = pgo
     let ch = pass_simplify_control_flow(mut m, level)
     if level == OptLevel.O2 || level == OptLevel.O3 {
+        let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+        for i in 0..m.funcs.len() { param_counts.push(m.func_param_count(i)) }
+        let idx: u64 = 0
         for f in mut m.funcs {
-            if cfg_peel_sparse_br_table(mut f) { ch = true }
+            if cfg_canon_pgo_branches(mut f, pgo) { ch = true }
+            if cfg_peel_br_table_pgo(mut f, param_counts[idx], pgo) { ch = true }
+            idx += 1
         }
     }
     ch

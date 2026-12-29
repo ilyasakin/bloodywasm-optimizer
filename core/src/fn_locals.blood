@@ -361,7 +361,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     if k == 1 {
                         let src = state_copy[idx.to_u64()]
                         if src != idx && src < total_locals {
-                            out.push(Instr.LocalGet { idx: src })
+                            push_lget(mut out, src)
                             step2_changed = true
                             continue
                         }
@@ -450,25 +450,17 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let code = func.code
         let n = code.len()
         let tl = total_locals.to_u64()
-        let r_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let w_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let first_r: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let last_r: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let def_pc: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let def_reg_end: Vec<u32> = Vec.with_capacity<u32>(tl)
+        // Flat stride-6 `Vec<u32>` per local: [r_cnt, w_cnt, first_r, last_r, def_pc, def_reg_end]
+        let s2b: Vec<u32> = Vec.with_capacity<u32>(tl * 6)
+        let s2b_fl: Vec<u8> = Vec.with_capacity<u8>(tl) // bit 0=def_in_loop, 1=prop_active, 2=is_prop_target
+        let prop_val: Vec<Instr> = Vec.with_capacity<Instr>(tl)
         for _ in 0..tl {
-            r_cnt.push(0)
-            w_cnt.push(0)
-            first_r.push(NO_INDEX)
-            last_r.push(0)
-            def_pc.push(NO_INDEX)
-            def_reg_end.push(0)
+            s2b.push(0); s2b.push(0); s2b.push(NO_INDEX); s2b.push(0); s2b.push(NO_INDEX); s2b.push(0)
+            s2b_fl.push(0); prop_val.push(Instr.Nop)
         }
 
         let bmap = compute_block_map(code)
         let reg_end_stack: Vec<u32> = [(n - 1).to_u32()]
-        let def_in_loop: Vec<bool> = Vec.with_capacity<bool>(tl)
-        for _ in 0..tl { def_in_loop.push(false) }
         let loop_depth: u32 = 0
         let open_is_loop: Vec<bool> = []
 
@@ -501,79 +493,67 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 }
                 Instr.End => {
                     if reg_end_stack.len() > 1 { let _ = pop_u32_l(mut reg_end_stack) }
-                    if !open_is_loop.is_empty() {
-                        if pop_bool_l(mut open_is_loop) && loop_depth > 0 {
-                            loop_depth -= 1
-                        }
+                    if !open_is_loop.is_empty() && pop_bool_l(mut open_is_loop) && loop_depth > 0 {
+                        loop_depth -= 1
                     }
                 }
                 Instr.LocalGet { idx } => {
                     let u = idx.to_u64()
                     if u < tl {
-                        r_cnt[u] += 1
-                        if first_r[u] == NO_INDEX { first_r[u] = pc }
-                        last_r[u] = pc
+                        let b = u * 6
+                        s2b[b] += 1
+                        if s2b[b + 2] == NO_INDEX { s2b[b + 2] = pc }
+                        s2b[b + 3] = pc
                     }
                 }
                 Instr.LocalSet { idx } => {
                     let u = idx.to_u64()
                     if u < tl {
-                        w_cnt[u] += 1
-                        def_pc[u] = pc
-                        def_reg_end[u] = reg_end_stack[reg_end_stack.len() - 1]
-                        if loop_depth > 0 { def_in_loop[u] = true }
+                        let b = u * 6
+                        s2b[b + 1] += 1
+                        s2b[b + 4] = pc
+                        s2b[b + 5] = reg_end_stack[reg_end_stack.len() - 1]
+                        if loop_depth > 0 { s2b_fl[u] = s2b_fl[u] | 1u8 }
                     }
                 }
                 Instr.LocalTee { idx } => {
                     let u = idx.to_u64()
                     if u < tl {
-                        w_cnt[u] += 1
-                        def_pc[u] = NO_INDEX
-                        if loop_depth > 0 { def_in_loop[u] = true }
+                        let b = u * 6
+                        s2b[b + 1] += 1
+                        s2b[b + 4] = NO_INDEX
+                        if loop_depth > 0 { s2b_fl[u] = s2b_fl[u] | 1u8 }
                     }
                 }
                 _ => ()
             }
         }
 
-        let prop_active: Vec<bool> = Vec.with_capacity<bool>(tl)
-        let is_prop_target: Vec<bool> = Vec.with_capacity<bool>(tl)
-        let prop_val: Vec<Instr> = Vec.with_capacity<Instr>(tl)
-        for _ in 0..tl {
-            prop_active.push(false)
-            is_prop_target.push(false)
-            prop_val.push(Instr.Nop)
-        }
         let any_prop = false
         let u = num_params.to_u64()
         while u < tl {
-            if !is_prop_target[u] && w_cnt[u] == 1 && r_cnt[u] >= 1 && def_pc[u] != NO_INDEX && def_pc[u] >= 1 {
-                let sp = def_pc[u]
-                if first_r[u] != NO_INDEX && first_r[u] > sp && last_r[u] < def_reg_end[u] {
+            let b = u * 6
+            if (s2b_fl[u] & 4u8) == 0u8 && s2b[b + 1] == 1 && s2b[b] >= 1 && s2b[b + 4] != NO_INDEX && s2b[b + 4] >= 1 {
+                let sp = s2b[b + 4]
+                if s2b[b + 2] != NO_INDEX && s2b[b + 2] > sp && s2b[b + 3] < s2b[b + 5] {
                     let prev = code[sp.to_u64() - 1]
                     let can_prop = false
                     let target_su: u64 = tl
                     if prev is Instr.LocalGet { idx: src } && src.to_u64() < tl && src.to_u64() != u {
                         let su = src.to_u64()
-                        // Read-only param (`w_cnt == 0`) OR single-def non-loop local written strictly before `sp`!
-                        if w_cnt[su] == 0 {
-                            can_prop = true
-                            target_su = su
-                        } else if w_cnt[su] == 1 && !def_in_loop[su] && def_pc[su] != NO_INDEX && def_pc[su] < sp && !prop_active[su] {
-                            can_prop = true
-                            target_su = su
+                        let sb = su * 6
+                        if s2b[sb + 1] == 0 {
+                            can_prop = true; target_su = su
+                        } else if s2b[sb + 1] == 1 && (s2b_fl[su] & 3u8) == 0u8 && s2b[sb + 4] != NO_INDEX && s2b[sb + 4] < sp {
+                            can_prop = true; target_su = su
                         }
-                    } else if is_small_const(prev) {
-                        can_prop = true
-                    } else if r_cnt[u] == 1 && instr_is_const(prev) {
+                    } else if is_small_const(prev) || (s2b[b] == 1 && instr_is_const(prev)) {
                         can_prop = true
                     }
                     if can_prop {
-                        prop_active[u] = true
+                        s2b_fl[u] = s2b_fl[u] | 2u8
                         prop_val[u] = prev
-                        if target_su < tl {
-                            is_prop_target[target_su] = true
-                        }
+                        if target_su < tl { s2b_fl[target_su] = s2b_fl[target_su] | 4u8 }
                         any_prop = true
                     }
                 }
@@ -586,8 +566,8 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             for _ in 0..n { del_pc.push(false) }
             let u2 = num_params.to_u64()
             while u2 < tl {
-                if prop_active[u2] {
-                    let sp = def_pc[u2].to_u64()
+                if (s2b_fl[u2] & 2u8) != 0u8 {
+                    let sp = s2b[u2 * 6 + 4].to_u64()
                     del_pc[sp - 1] = true
                     del_pc[sp] = true
                 }
@@ -597,7 +577,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             for i in 0..n {
                 if del_pc[i] { continue }
                 let op = code[i]
-                if op is Instr.LocalGet { idx } && idx.to_u64() < tl && prop_active[idx.to_u64()] {
+                if op is Instr.LocalGet { idx } && idx.to_u64() < tl && (s2b_fl[idx.to_u64()] & 2u8) != 0u8 {
                     out.push(prop_val[idx.to_u64()])
                 } else {
                     out.push(op)
@@ -789,14 +769,24 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
             if any_dead {
                 let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+                let bb_out_s: u64 = 0
                 for i in 0..n {
                     let act = action[i]
                     if act == 2 {
                         continue
                     } else if act == 1 {
-                        out.push(Instr.Drop)
+                        // Immediately peel pure leaf (e.g. `0; local.set $dead`) or `LocalTee -> LocalSet`!
+                        if out.len() > bb_out_s && is_pure_leaf(out[out.len() - 1]) {
+                            let _ = pop_l(mut out)
+                        } else if out.len() > bb_out_s && out[out.len() - 1] is Instr.LocalTee { idx: ti } {
+                            out[out.len() - 1] = Instr.LocalSet { idx: ti }
+                        } else {
+                            push_tag(mut out, 15u32)
+                        }
                     } else {
-                        out.push(code[i])
+                        let op = code[i]
+                        out.push(op)
+                        if is_control_op(op) { bb_out_s = out.len() }
                     }
                 }
                 func.code = move out
@@ -943,7 +933,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     } else if !out.is_empty() && out[out.len() - 1] is Instr.LocalTee { idx: tidx } {
                         out[out.len() - 1] = Instr.LocalSet { idx: tidx }
                     } else {
-                        out.push(Instr.Drop)
+                        push_tag(mut out, 15u32)
                     }
                 }
                 // Dead `local.tee`: omit completely!
@@ -1034,7 +1024,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 if found_k > 0 {
                     let is_last_use = single_use || (has_dead_after && dead_after_get[found_k])
                     if !is_last_use {
-                        out.push(Instr.LocalTee { idx: x })
+                        push_ltee(mut out, x)
                     }
                     let p = i + 1
                     while p < found_k {

@@ -360,22 +360,16 @@ priv fn push_instr_wat(
             b.push_byte(32u8)
             b.push_u64(lane.to_u64())
         }
-        Instr.SimdMem { sub, aux_idx } => {
-            b.push_str("v128.mem_0xfd_")
+        Instr.SimdMem { sub, aux_idx } | Instr.SimdMemLane { sub, aux_idx } => {
+            b.push_str(if op is Instr.SimdMemLane { .. } { "v128.memlane_0xfd_" } else { "v128.mem_0xfd_" })
             b.push_u64(sub.to_u64())
             if aux_idx.to_u64() < simd_mem.len() {
                 let ma = simd_mem[aux_idx.to_u64()]
                 push_memarg_wat(mut b, ma.align, ma.offset)
-            }
-        }
-        Instr.SimdMemLane { sub, aux_idx } => {
-            b.push_str("v128.memlane_0xfd_")
-            b.push_u64(sub.to_u64())
-            if aux_idx.to_u64() < simd_mem.len() {
-                let ma = simd_mem[aux_idx.to_u64()]
-                push_memarg_wat(mut b, ma.align, ma.offset)
-                b.push_byte(32u8)
-                b.push_u64(ma.lane.to_u64())
+                if op is Instr.SimdMemLane { .. } {
+                    b.push_byte(32u8)
+                    b.push_u64(ma.lane.to_u64())
+                }
             }
         }
         _ => ()

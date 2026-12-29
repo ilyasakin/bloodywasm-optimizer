@@ -1218,3 +1218,166 @@ test "mod v8 inline skips zero-init for fresh non-loop callee locals" {
     // Both helpers got distinct fresh locals so Wasm zero-init is 100% sound!
     assert m.funcs[0].locals.len() == 2
 }
+
+test "mod v9 bpgo v2 instruments and decodes branch and br_table profiles with 0 imports" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // func 0: contains a >= 10-op If AND a 4-case BrTable!
+    let f0 = FuncBody {
+        type_idx: 0
+        locals: []
+        code: [
+            Instr.LocalGet { idx: 0 },
+            Instr.If { bt: BlockType.Empty },
+                Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.Drop,
+                Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 2 }, Instr.I32Add, Instr.Drop,
+                Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Add, Instr.Drop,
+            Instr.End,
+            Instr.Block { bt: BlockType.Empty },
+                Instr.LocalGet { idx: 0 },
+                Instr.BrTable { table_idx: 0, default_depth: 0 },
+            Instr.End,
+            Instr.LocalGet { idx: 0 },
+            Instr.End
+        ]
+        br_tables: [[0, 0, 0, 0]]
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+    m.funcs.push(move f0)
+    m.exports.push(ExportEntry { name: "go", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_pgo_instrument(mut m)
+    assert ch
+    assert m.imports.is_empty()
+    // 1 orig + 1 branch helper + 1 br_table helper + ptr + len = 5 funcs
+    assert m.funcs.len() == 5
+    // Encodes & decodes cleanly
+    let enc = encode_module(m)
+    let dec_ok = try { let _ = decode_module(enc)?; true } catch { DecodeError { .. } => false }
+    assert dec_ok
+
+    // BPGO v2 binary codec roundtrip (header=24, 1 func, 0 icp, 1 branch, 1 brt)
+    let buf: Vec<u8> = []
+    push_u32_le_test(mut buf, 0x4F47_5042) // "BPGO"
+    push_u32_le_test(mut buf, 2)           // version 2
+    push_u32_le_test(mut buf, 1)           // n_funcs
+    push_u32_le_test(mut buf, 0)           // n_icp
+    push_u32_le_test(mut buf, 1)           // n_br
+    push_u32_le_test(mut buf, 1)           // n_brt
+    push_u32_le_test(mut buf, 500); push_u32_le_test(mut buf, 0) // func 0 count = 500
+    // branch record: di=0, if_ord=0, taken=0, not_taken=500
+    push_u32_le_test(mut buf, 0); push_u32_le_test(mut buf, 0)
+    push_u32_le_test(mut buf, 0); push_u32_le_test(mut buf, 500)
+    // brt record: di=0, brt_ord=0, top1=2 (400), top2=1 (80), total=500, res=0
+    push_u32_le_test(mut buf, 0); push_u32_le_test(mut buf, 0)
+    push_u32_le_test(mut buf, 2); push_u32_le_test(mut buf, 400)
+    push_u32_le_test(mut buf, 1); push_u32_le_test(mut buf, 80)
+    push_u32_le_test(mut buf, 500); push_u32_le_test(mut buf, 0)
+
+    let pgo = decode_pgo_profile(buf)
+    assert pgo.func_counts.len() == 1 && pgo.func_counts[0] == 500
+    if pgo_lookup_branch(pgo, 0, 0) is .Some((tk, nt)) {
+        assert tk == 0 && nt == 500
+    } else {
+        assert false
+    }
+    if pgo_lookup_brt(pgo, 0, 0) is .Some(bs) {
+        assert bs.top1_slot == 2 && bs.top1_hits == 400 && bs.total_hits == 500
+    } else {
+        assert false
+    }
+}
+
+test "mod v9 bolt split v2 outlines 0-hit non-trap if-empty arm under bpgo v2" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [ValType.I32], results: [] })           // 1: side-effecting cold callee
+    m.funcs.push(make_func(1, [], [Instr.Nop, Instr.End]))
+    // func 1 (pgo_id=1): hot function with a 14-op NON-TRAPPING If(Empty) arm that had 0 hits!
+    let body: Vec<Instr> = [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 100 }, Instr.I32GtU,
+        Instr.If { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+            Instr.I32Const { v: 2 }, Instr.I32Mul,
+            Instr.I32Const { v: 3 }, Instr.I32Xor,
+            Instr.I32Const { v: 4 }, Instr.I32Add,
+            Instr.I32Const { v: 5 }, Instr.I32Xor,
+            Instr.Call { func_idx: 0 },
+        Instr.End
+    ]
+    for _ in 0..8 {
+        body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.I32Const { v: 1 })
+        body.push(Instr.I32Add); body.push(Instr.Drop)
+    }
+    body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.End)
+    let hf = make_func(0, [], move body)
+    hf.pgo_id = 1
+    m.funcs.push(move hf)
+    m.exports.push(ExportEntry { name: "hot", kind: ExportKind.Func, index: 1 })
+
+    let pgo = PgoProfile {
+        func_counts: [0, 500]
+        icp_sites: []
+        branch_counts: [(1u64 << 32) | 0u64, (0u64 << 32) | 500u64]
+        brt_sites: []
+    }
+    let ch = pass_hot_cold_with_pgo(mut m, OptLevel.O3, pgo)
+    assert ch
+    assert m.funcs.len() == 3
+    // Verify NO trailing Unreachable was emitted for the non-trapping arm!
+    let has_unreach = false
+    for pc in 0..m.funcs[1].code.len() {
+        if m.funcs[1].code[pc] == Instr.Unreachable { has_unreach = true }
+    }
+    assert !has_unreach
+}
+
+test "mod v9 oz in-loop single-use inline skips unprofitable zero-init bloat and def_init crosses block" {
+    // Part A: Helper with local written inside entry Block is definitely-init -> inlines cleanly with 0 zero-inits!
+    let m1 = empty_test_module()
+    m1.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m1.funcs.push(make_func(0, [ValType.I32], [
+        Instr.Block { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 5 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.End,
+        Instr.LocalGet { idx: 1 }, Instr.End
+    ]))
+    m1.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.LocalTee { idx: 0 },
+            Instr.I32Const { v: 10 }, Instr.I32LtS, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    m1.exports.push(ExportEntry { name: "b", kind: ExportKind.Func, index: 1 })
+    assert pass_inlining(mut m1, OptLevel.Oz)
+    assert m1.funcs.len() == 1
+    let zcnt: u32 = 0
+    for pc in 1..m1.funcs[0].code.len() {
+        if m1.funcs[0].code[pc - 1] == (Instr.I32Const { v: 0 }) && (m1.funcs[0].code[pc] is Instr.LocalSet { .. }) {
+            zcnt += 1
+        }
+    }
+    assert zcnt == 0
+
+    // Part B: Helper with 5 uninitialized locals read inside a loop -> net-byte guard skips inlining!
+    let m2 = empty_test_module()
+    m2.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m2.funcs.push(make_func(0, [ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 2 }, Instr.I32Add,
+        Instr.LocalGet { idx: 3 }, Instr.I32Add, Instr.LocalGet { idx: 4 }, Instr.I32Add,
+        Instr.LocalGet { idx: 5 }, Instr.I32Add, Instr.LocalGet { idx: 0 }, Instr.I32Add, Instr.End
+    ]))
+    m2.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.LocalTee { idx: 0 },
+            Instr.I32Const { v: 10 }, Instr.I32LtS, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    m2.exports.push(ExportEntry { name: "b", kind: ExportKind.Func, index: 1 })
+    assert !pass_inlining(mut m2, OptLevel.Oz)
+    assert m2.funcs.len() == 2
+}

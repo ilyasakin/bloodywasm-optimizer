@@ -250,20 +250,19 @@ priv fn json_push_str(mut b: std.bytes.Bytes, s: str) {
     let hex = "0123456789abcdef"
     for i in 0..s.len() {
         let c = s.byte(i)
-        if c == 34u8 {
-            b.push_str("\\\"")
-        } else if c == 92u8 {
-            b.push_str("\\\\")
-        } else if c == 8u8 {
-            b.push_str("\\b")
-        } else if c == 12u8 {
-            b.push_str("\\f")
-        } else if c == 10u8 {
-            b.push_str("\\n")
-        } else if c == 13u8 {
-            b.push_str("\\r")
-        } else if c == 9u8 {
-            b.push_str("\\t")
+        let esc: u8 = match c {
+            34u8 => 34u8
+            92u8 => 92u8
+            8u8 => 98u8
+            12u8 => 102u8
+            10u8 => 110u8
+            13u8 => 114u8
+            9u8 => 116u8
+            _ => 0u8
+        }
+        if esc != 0u8 {
+            b.push_byte(92u8)
+            b.push_byte(esc)
         } else if c < 32u8 {
             b.push_str("\\u00")
             b.push_byte(hex.byte(((c >> 4) & 0xF).to_u64()))

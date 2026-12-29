@@ -43,12 +43,6 @@ priv struct OutlineCand {
     raw_bytes: u32
 }
 
-priv struct OutlineGroup {
-    net_savings: u64
-    rep_cand_idx: u32
-    occ_indices: Vec<u32>
-}
-
 priv fn outline_vt_from_code(c: u32) -> ValType {
     match c {
         0 => ValType.I32
@@ -776,7 +770,10 @@ priv fn run_outline_round(mut m: Module) -> bool {
     let est_helper_idx = num_imp + n_funcs.to_u32() + 32
     let call_sz = 1u64 + leb_u32_size(est_helper_idx).to_u64()
 
-    let groups: Vec<OutlineGroup> = []
+    // Flat group storage (eliminates Vec<OutlineGroup> nested-Vec drop glue in std/rt!)
+    let all_occs: Vec<u32> = []
+    let grp_span: Vec<u64> = [] // (start << 32) | len
+    let grp_rep: Vec<u32> = []
     let group_scores: Vec<u64> = []
     let b_start: u64 = 0
 
@@ -809,7 +806,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 if occs.len() < 2 { continue }
 
                 // Deduplicate overlapping occurrences within the same function
-                // (Candidates were collected in ascending (func_di, start) order, and merge sort is stable!)
                 let non_ov: Vec<u32> = []
                 let prev_fi: u32 = NO_INDEX
                 let prev_end: u32 = 0
@@ -824,8 +820,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 }
 
                 let k = non_ov.len()
-                // Brotli-optimal frequency gate: require >= 4 occurrences so we NEVER spawn
-                // noisy 2-3x helpers whose Function-section + call-index entropy hurts Brotli-11!
                 if k < 4 { continue }
                 let raw_b = rep.raw_bytes.to_u64()
                 let site_b = rep.n_params.to_u64() * 2 + call_sz
@@ -837,11 +831,10 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 }
                 if k * raw_b > k * site_b + helper_b + min_sav {
                     let net = k * raw_b - (k * site_b + helper_b)
-                    groups.push(OutlineGroup {
-                        net_savings: net
-                        rep_cand_idx: rep_idx
-                        occ_indices: move non_ov
-                    })
+                    let o_st = all_occs.len()
+                    for oi in 0..k { all_occs.push(non_ov[oi]) }
+                    grp_span.push((o_st << 32) | k)
+                    grp_rep.push(rep_idx)
                     group_scores.push(net)
                 }
             }
@@ -849,14 +842,13 @@ priv fn run_outline_round(mut m: Module) -> bool {
         b_start = b_end
     }
 
-    if groups.is_empty() {
+    if grp_rep.is_empty() {
         return false
     }
 
-    // Step 3: Greedily select highest-savings non-overlapping groups (up to 96 helpers per round)
+    // Step 3: Greedily select highest-savings non-overlapping groups
     let g_order = sort_indices_desc_u64(group_scores)
 
-    // Flat per-instruction occupancy mask across all original functions
     let func_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let total_pcs: u64 = 0
     for fi in 0..n_funcs {
@@ -866,27 +858,26 @@ priv fn run_outline_round(mut m: Module) -> bool {
     let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
     for _ in 0..total_pcs { pc_used.push(false) }
 
-    // Flat global site arrays (zero Vec<Vec<SiteReplacement>> monomorphizations!)
+    // Compact 3-Vec global site buffers
     let s_key: Vec<u64> = []
-    let s_end: Vec<u32> = []
-    let s_hidx: Vec<u32> = []
-    let s_flags: Vec<u32> = []
-    let s_c0: Vec<Instr> = []
-    let s_c1: Vec<Instr> = []
+    let s_meta: Vec<u64> = []
+    let s_consts: Vec<Instr> = []
 
     let extracted: u32 = 0
-    let max_helpers: u32 = 72
+    let max_helpers: u32 = 56
 
     for gi_pos in 0..g_order.len() {
         if extracted >= max_helpers { break }
         let gi = g_order[gi_pos].to_u64()
-        let rep = cands[groups[gi].rep_cand_idx.to_u64()]
-        let occs = groups[gi].occ_indices
+        let rep = cands[grp_rep[gi].to_u64()]
+        let g_st = grp_span[gi] >> 32
+        let g_len = grp_span[gi] & 0xFFFF_FFFFu64
 
         // Filter occurrences not overlapping already-committed sites
         let avail: Vec<u32> = []
-        for oi in 0..occs.len() {
-            let c = cands[occs[oi].to_u64()]
+        for oi in 0..g_len {
+            let cid = all_occs[g_st + oi]
+            let c = cands[cid.to_u64()]
             let base = func_offsets[c.func_di.to_u64()]
             let free = for pc in c.start.to_u64()..c.end.to_u64() {
                 if pc_used[base + pc] { break false }
@@ -894,7 +885,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 true
             }
             if free {
-                avail.push(occs[oi])
+                avail.push(cid)
             }
         }
         let k = avail.len()
@@ -944,12 +935,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
             for pc in c.start.to_u64()..c.end.to_u64() {
                 pc_used[base + pc] = true
             }
-            s_key.push((c.func_di.to_u64() << 32) | c.start.to_u64())
-            s_end.push(c.end)
-            s_hidx.push(helper_idx)
-            s_flags.push(1)
-            s_c0.push(Instr.Nop)
-            s_c1.push(Instr.Nop)
+            push_flat_site(mut s_key, mut s_meta, mut s_consts, c.func_di.to_u64(), c.start, c.end, helper_idx, 1, Instr.Nop, Instr.Nop)
         }
         extracted += 1
     }
@@ -958,7 +944,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
         return false
     }
 
-    rewrite_flat_sites(mut m, s_key, s_end, s_hidx, s_flags, s_c0, s_c1)
+    rewrite_flat_sites(mut m, s_key, s_meta, s_consts)
     true
 }
 
@@ -993,16 +979,31 @@ priv fn emit_site_first_locals(old_code: Vec<Instr>, start: u64, end: u64, mut n
     }
 }
 
-// Unified flat-array site rewriter shared by ALL 3 outliners (zero Vec<Vec<Struct>>!):
-//   s_flags bits: 1 = emit_first_locals, 2 = emit c0, 4 = emit c1, 8 = emit trailing Unreachable
+priv fn push_flat_site(
+    mut s_key: Vec<u64>,
+    mut s_meta: Vec<u64>,
+    mut s_consts: Vec<Instr>,
+    fi: u64,
+    start: u32,
+    end: u32,
+    hidx: u32,
+    fl: u32,
+    c0: Instr,
+    c1: Instr,
+) {
+    s_key.push((fi << 32) | start.to_u64())
+    s_meta.push(((fl.to_u64() & 0xFu64) << 60) | ((end.to_u64() & 0x0FFF_FFFFu64) << 32) | hidx.to_u64())
+    s_consts.push(c0)
+    s_consts.push(c1)
+}
+
+// Unified 3-Vec flat-array site rewriter shared by ALL 3 outliners:
+//   meta bits: [63..60] flags (1=locals, 2=c0, 4=c1, 8=unreachable), [59..32] end, [31..0] hidx
 priv fn rewrite_flat_sites(
     mut m: Module,
     s_key: Vec<u64>,
-    s_end: Vec<u32>,
-    s_hidx: Vec<u32>,
-    s_flags: Vec<u32>,
-    s_c0: Vec<Instr>,
-    s_c1: Vec<Instr>,
+    s_meta: Vec<u64>,
+    s_consts: Vec<Instr>,
 ) {
     if s_key.is_empty() { return () }
     let ord = sort_indices_asc_u64(s_key)
@@ -1023,12 +1024,14 @@ priv fn rewrite_flat_sites(
                 let k = ord[si].to_u64()
                 let st = s_key[k] & 0xFFFF_FFFFu64
                 if pc == st {
-                    let en = s_end[k].to_u64()
-                    let fl = s_flags[k]
+                    let meta = s_meta[k]
+                    let fl = (meta >> 60).to_u32()
+                    let en = (meta >> 32) & 0x0FFF_FFFFu64
+                    let hidx = (meta & 0xFFFF_FFFFu64).to_u32()
                     if (fl & 1) != 0 { emit_site_first_locals(old_code, st, en, mut new_code) }
-                    if (fl & 2) != 0 { new_code.push(s_c0[k]) }
-                    if (fl & 4) != 0 { new_code.push(s_c1[k]) }
-                    new_code.push(Instr.Call { func_idx: s_hidx[k] })
+                    if (fl & 2) != 0 { new_code.push(s_consts[k * 2]) }
+                    if (fl & 4) != 0 { new_code.push(s_consts[k * 2 + 1]) }
+                    new_code.push(Instr.Call { func_idx: hidx })
                     if (fl & 8) != 0 { new_code.push(Instr.Unreachable) }
                     pc = en
                     si += 1
@@ -1210,11 +1213,8 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
     let site_used: Vec<bool> = Vec.with_capacity<bool>(sites.len())
     for _ in 0..sites.len() { site_used.push(false) }
     let t_key: Vec<u64> = []
-    let t_end: Vec<u32> = []
-    let t_hidx: Vec<u32> = []
-    let t_flags: Vec<u32> = []
-    let t_c0: Vec<Instr> = []
-    let t_c1: Vec<Instr> = []
+    let t_meta: Vec<u64> = []
+    let t_consts: Vec<Instr> = []
 
     let helpers_added: u32 = 0
 
@@ -1282,12 +1282,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                         site_used[si] = true
                         let s = sites[si]
                         let fl: u32 = (if s.n_consts >= 2 { 4u32 } else { 0u32 }) | (if !s.is_if { 8u32 } else { 0u32 })
-                        t_key.push((s.func_di.to_u64() << 32) | s.start.to_u64())
-                        t_end.push(s.end)
-                        t_hidx.push(helper_idx)
-                        t_flags.push(fl)
-                        t_c0.push(s.c0)
-                        t_c1.push(s.c1)
+                        push_flat_site(mut t_key, mut t_meta, mut t_consts, s.func_di.to_u64(), s.start, s.end, helper_idx, fl, s.c0, s.c1)
                     }
                     helpers_added += 1
                 }
@@ -1353,12 +1348,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                             site_used[si] = true
                             let s = sites[si]
                             let fl: u32 = (if s.n_consts >= 1 { 2u32 } else { 0u32 }) | (if s.n_consts >= 2 { 4u32 } else { 0u32 })
-                            t_key.push((s.func_di.to_u64() << 32) | s.start.to_u64())
-                            t_end.push(s.end)
-                            t_hidx.push(helper_idx)
-                            t_flags.push(fl)
-                            t_c0.push(s.c0)
-                            t_c1.push(s.c1)
+                            push_flat_site(mut t_key, mut t_meta, mut t_consts, s.func_di.to_u64(), s.start, s.end, helper_idx, fl, s.c0, s.c1)
                         }
                         helpers_added += 1
                     }
@@ -1369,7 +1359,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
     }
 
     if helpers_added == 0 { return false }
-    rewrite_flat_sites(mut m, t_key, t_end, t_hidx, t_flags, t_c0, t_c1)
+    rewrite_flat_sites(mut m, t_key, t_meta, t_consts)
     true
 }
 
@@ -1762,11 +1752,8 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
     for _ in 0..total_pcs { pc_used.push(false) }
 
     let sa_key: Vec<u64> = []
-    let sa_end: Vec<u32> = []
-    let sa_hidx: Vec<u32> = []
-    let sa_flags: Vec<u32> = []
-    let sa_c0: Vec<Instr> = []
-    let sa_c1: Vec<Instr> = []
+    let sa_meta: Vec<u64> = []
+    let sa_consts: Vec<Instr> = []
 
     let extracted: u32 = 0
     let max_ext: u32 = 36
@@ -1843,7 +1830,8 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
         }
 
         let k = occ_fi.len()
-        if k < 3 || (blen < 36 && k < 4) { continue }
+        // Require >= 4 occurrences across all SA+LCP outlines so 3x helpers never hurt Brotli-11!
+        if k < 4 { continue }
 
         // Find 0..2 differing scalar constant positions
         let diff_off0: u64 = NO_SPAN
@@ -1879,10 +1867,7 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
         }
 
         // Strict Brotli-aware profit check!
-        // Require >= 4 occurrences whenever any parameter/wildcard is passed so 3x helpers
-        // never fragment Brotli-11 LZ77 windows on medium modules like bloodquake!
         let tot_params = rep_locs.len() + n_cparams.to_u64()
-        if k < 4 && (tot_params >= 2 || n_cparams >= 1) { continue }
         let helper_idx = num_imp + m.funcs.len().to_u32()
         let call_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
         let extra_c_b: u64 = if n_cparams == 0 { 0 } else if n_cparams == 1 { 3 } else { 6 }
@@ -1935,18 +1920,13 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
             let c0 = if n_cparams >= 1 { oc[opc + diff_off0] } else { Instr.Nop }
             let c1 = if n_cparams >= 2 { oc[opc + diff_off1] } else { Instr.Nop }
             let fl: u32 = 1u32 | (if n_cparams >= 1 { 2u32 } else { 0u32 }) | (if n_cparams >= 2 { 4u32 } else { 0u32 })
-            sa_key.push((ofi << 32) | opc)
-            sa_end.push((opc + blen).to_u32())
-            sa_hidx.push(helper_idx)
-            sa_flags.push(fl)
-            sa_c0.push(c0)
-            sa_c1.push(c1)
+            push_flat_site(mut sa_key, mut sa_meta, mut sa_consts, ofi, opc.to_u32(), (opc + blen).to_u32(), helper_idx, fl, c0, c1)
         }
         extracted += 1
     }
 
     if extracted == 0 { return false }
-    rewrite_flat_sites(mut m, sa_key, sa_end, sa_hidx, sa_flags, sa_c0, sa_c1)
+    rewrite_flat_sites(mut m, sa_key, sa_meta, sa_consts)
     true
 }
 

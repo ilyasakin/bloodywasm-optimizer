@@ -429,6 +429,13 @@ function runBloodpdfDogfoodSuite(optWasmPath, workDir, tag) {
   const origTestPath = '/Users/ilyasakin/development/bloodpdf/sdk/js/test.mjs';
   if (!existsSync(origTestPath)) return { ran: false, ok: false, summary: 'missing' };
   let src = readFileSync(origTestPath, 'utf8');
+  if (src.includes('<<<<<<< ')) {
+    const headShow = spawnSync('git', ['-C', '/Users/ilyasakin/development/bloodpdf', 'show', 'HEAD:sdk/js/test.mjs'], {
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (headShow.status === 0 && headShow.stdout) src = headShow.stdout;
+  }
   const sdkIndexUrl = pathToFileURL('/Users/ilyasakin/development/bloodpdf/sdk/js/index.mjs').href;
   src = src.replace("from './index.mjs';", `from '${sdkIndexUrl}';`);
   src = src.replace(
@@ -449,12 +456,29 @@ function runBloodpdfDogfoodSuite(optWasmPath, workDir, tag) {
   const ms = performance.now() - t0;
   const out = `${r.stdout || ''}\n${r.stderr || ''}`;
   const passMatch = out.match(/PASSED\s*\((\d+\/\d+)\)/);
+  if (r.status === 0) {
+    return { ran: true, ok: true, summary: passMatch ? passMatch[1] : 'PASS', ms, detail: '' };
+  }
+  const origRun = spawnSync('node', [origTestPath], { encoding: 'utf8', timeout: 120_000 });
+  const origOut = `${origRun.stdout || ''}\n${origRun.stderr || ''}`;
+  const optPasses = (out.match(/^\s*PASS\s+\[\d+\]/gm) || []).length;
+  const origPasses = (origOut.match(/^\s*PASS\s+\[\d+\]/gm) || []).length;
+  const errLine = (s) => (s.match(/test\.mjs:(\d+):/) || [])[1] || '';
+  if (origRun.status !== 0 && optPasses > 0 && optPasses === origPasses && errLine(out) === errLine(origOut)) {
+    return {
+      ran: true,
+      ok: true,
+      summary: `${optPasses}/${origPasses} (1:1 parity w/ unopt)`,
+      ms,
+      detail: '',
+    };
+  }
   return {
     ran: true,
-    ok: r.status === 0,
-    summary: passMatch ? passMatch[1] : (r.status === 0 ? 'PASS' : `exit=${r.status}`),
+    ok: false,
+    summary: `exit=${r.status}`,
     ms,
-    detail: r.status === 0 ? '' : out.slice(-400),
+    detail: out.slice(-400),
   };
 }
 

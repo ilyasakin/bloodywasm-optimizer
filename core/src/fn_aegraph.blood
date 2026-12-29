@@ -498,7 +498,7 @@ priv fn eg_extract(g: AeGraph, root: u32, mut out: Vec<Instr>) {
             continue
         }
         if eg_cached_local(g, eid) is .Some(cloc) {
-            out.push(Instr.LocalGet { idx: cloc })
+            push_lget(mut out, cloc)
             continue
         }
         let rep_id = nd.best_node

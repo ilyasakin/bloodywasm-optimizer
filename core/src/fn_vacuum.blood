@@ -183,7 +183,7 @@ priv fn emit_drop_peeled(mut out: Vec<Instr>) -> bool {
     let pending: u32 = 1
     while pending > 0 {
         if out.is_empty() {
-            out.push(Instr.Drop)
+            push_tag(mut out, 15u32)
             pending -= 1
             continue
         }
@@ -232,7 +232,7 @@ priv fn emit_drop_peeled(mut out: Vec<Instr>) -> bool {
                 }
             }
         }
-        out.push(Instr.Drop)
+        push_tag(mut out, 15u32)
         pending -= 1
     }
     changed
@@ -268,7 +268,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                 Instr.Else => {
                     if skip_nest == 0 {
                         skipping = false
-                        out.push(Instr.Else)
+                        push_ctrl(mut out, 3u32)
                     } else {
                         changed = true
                     }
@@ -276,7 +276,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                 Instr.End => {
                     if skip_nest == 0 {
                         skipping = false
-                        out.push(Instr.End)
+                        push_ctrl(mut out, 4u32)
                     } else {
                         skip_nest -= 1
                         changed = true
@@ -310,7 +310,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                         out.push(code[k])
                         k += 1
                     }
-                    out.push(Instr.End)
+                    push_ctrl(mut out, 4u32)
                     i = end_pc.to_u64() + 1
                     changed = true
                     continue
@@ -322,7 +322,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                             out.push(code[k])
                             k += 1
                         }
-                        out.push(Instr.End)
+                        push_ctrl(mut out, 4u32)
                         i = end_pc.to_u64() + 1
                         changed = true
                         continue
@@ -390,7 +390,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                 let open_pc = bmap.match_open[i]
                 if open_pc != NO_INDEX && code[open_pc.to_u64()] == (Instr.If { bt: BlockType.Empty }) {
                     let _ = pop_instr(mut out)
-                    out.push(Instr.End)
+                    push_ctrl(mut out, 4u32)
                     changed = true
                     i += 1
                     continue
