@@ -14,6 +14,8 @@
 
 # bloodywasm-optimizer v1.0.0
 
+[![BloodPkg](https://bloodpkg.org/badge/ilyasakin/bloodywasm-optimizer.svg)](https://bloodpkg.org/pkg/ilyasakin/bloodywasm-optimizer/)
+
 > **Live Web Studio (100% Client-Side, Zero Upload):** [ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/) · [wasmopt.bloodpkgs.org](https://wasmopt.bloodpkgs.org/)
 
 A **pure-Blood (`caps: []`), zero-`unsafe`, zero-host-import WebAssembly binary optimizer** engineered as a blazing-fast, sub-1MB drop-in replacement for Binaryen `wasm-opt` — compiling from one deterministic codebase into:
