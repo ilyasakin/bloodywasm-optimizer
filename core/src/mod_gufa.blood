@@ -43,11 +43,14 @@ pub fn compute_global_effects(m: Module) -> Vec<u32> {
             if instr_can_trap(op) { e = e | EFF_TRAPS }
             match op {
                 Instr.GlobalSet { .. } => e = e | EFF_WRITES_GLOBAL
+                Instr.DataDrop { .. } | Instr.ElemDrop { .. } | Instr.TableGrow { .. } => {
+                    e = e | EFF_WRITES_MEM | EFF_TRAPS | EFF_WRITES_GLOBAL
+                }
                 Instr.Call { func_idx } => {
-                    if func_idx < num_imp { e = e | EFF_CALLS_IMP | EFF_WRITES_MEM | EFF_TRAPS | EFF_WRITES_GLOBAL }
+                    if func_idx < num_imp { e = e | EFF_READS_MEM | EFF_CALLS_IMP | EFF_WRITES_MEM | EFF_TRAPS | EFF_WRITES_GLOBAL }
                 }
                 Instr.ReturnCall { func_idx } => {
-                    if func_idx < num_imp { e = e | EFF_CALLS_IMP | EFF_WRITES_MEM | EFF_TRAPS | EFF_WRITES_GLOBAL }
+                    if func_idx < num_imp { e = e | EFF_READS_MEM | EFF_CALLS_IMP | EFF_WRITES_MEM | EFF_TRAPS | EFF_WRITES_GLOBAL }
                 }
                 Instr.CallIndirect { .. } => e = e | EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS | EFF_CALLS_IMP | EFF_WRITES_GLOBAL
                 Instr.ReturnCallIndirect { .. } => e = e | EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS | EFF_CALLS_IMP | EFF_WRITES_GLOBAL
@@ -66,8 +69,10 @@ pub fn compute_global_effects(m: Module) -> Vec<u32> {
         effs[di] = e
     }
 
-    // Fixed-point transitive propagation across direct calls (converges in <= 8 passes)
-    for _ in 0..8 {
+    // Fixed-point transitive propagation across direct calls (usually converges in <= 8 passes;
+    // cap at 64 and conservatively mark any still-changing callers so MemorySSA is 100% sound
+    // even on >64-deep call chains!).
+    let converged = for _ in 0..64 {
         let changed = false
         for di in 0..n {
             let code = m.funcs[di].code
@@ -96,10 +101,37 @@ pub fn compute_global_effects(m: Module) -> Vec<u32> {
                 changed = true
             }
         }
-        if !changed { break }
+        if !changed { break true }
+    } else {
+        false
+    }
+    if !converged {
+        let fallback: u32 = EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS | EFF_WRITES_GLOBAL
+        for di in 0..n {
+            let code = m.funcs[di].code
+            for pc in 0..code.len() {
+                if (code[pc] is Instr.Call { .. }) || (code[pc] is Instr.ReturnCall { .. }) {
+                    effs[di] = effs[di] | fallback
+                    break
+                }
+            }
+        }
     }
 
     effs
+}
+
+// Overdrive v11.0: Full Wasm function-index effect mask (`0 .. num_imp + n_def - 1`)
+// for intra-procedural MemorySSA & LICM-Mem2Reg (`fn_gvn_licm.blood`).
+// Reuses `compute_global_effects(m)` directly with zero duplication.
+pub fn compute_global_effects_mask(m: Module) -> Vec<u32> {
+    let num_imp = m.num_imported_funcs().to_u64()
+    let def_effs = compute_global_effects(m)
+    let out: Vec<u32> = Vec.with_capacity<u32>(num_imp + def_effs.len())
+    let imp_eff: u32 = EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS | EFF_CALLS_IMP | EFF_WRITES_GLOBAL
+    for _ in 0..num_imp { out.push(imp_eff) }
+    for i in 0..def_effs.len() { out.push(def_effs[i]) }
+    out
 }
 
 // Delete dead calls to provably pure, terminating, non-trapping functions!

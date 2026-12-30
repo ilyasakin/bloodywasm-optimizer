@@ -195,6 +195,12 @@ priv fn push_pass_stat(mut st: PipeState, move name: str, before: u64, after: u6
     })
 }
 
+priv fn run_gvn_licm_with_ctx(mut m: Module, opts: OptOptions) -> bool {
+    let sp_idx = detect_shadow_sp_global(m)
+    let eff_mask = compute_global_effects_mask(m)
+    pass_gvn_rle_dse_licm_with_ctx(mut m, opts.level, sp_idx, eff_mask, opts.traps_never_happen)
+}
+
 priv fn exec_pass(
     mut m: Module,
     opts: OptOptions,
@@ -222,7 +228,7 @@ priv fn exec_pass(
         PassId.Locals => pass_simplify_locals(mut m)
         PassId.BceFusion => pass_bce_and_load_store_fusion(mut m, lvl)
         PassId.LoopSroa => pass_loop_sroa_and_simd(mut m, lvl)
-        PassId.GvnLicm => pass_gvn_rle_dse_licm(mut m, lvl)
+        PassId.GvnLicm => run_gvn_licm_with_ctx(mut m, opts)
         PassId.Coalesce => pass_coalesce_and_reorder_locals(mut m)
         PassId.DedupTypes => pass_dedup_types(mut m)
         PassId.Dae => pass_dae(mut m)

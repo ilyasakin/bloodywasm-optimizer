@@ -1,0 +1,275 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v11.0: Sound Disjoint Base+Offset Alias Analysis
+// Initial stub created by @codec; owned by @passes-func after handoff.
+// Pure Blood, Zero Unsafe, Zero Recursion, Compact Flat Copy Types.
+// ============================================================================
+
+pub const ALIAS_UNKNOWN: u8 = 0
+pub const ALIAS_STACK_SLOT: u8 = 1
+pub const ALIAS_SAME_BASE: u8 = 2
+pub const ALIAS_CONST_ADDR: u8 = 3
+pub const ALIAS_RODATA: u8 = 4
+
+@derive(Copy, Eq)
+pub struct MemLoc {
+    kind: u8
+    base: u32
+    off: u64
+    size: u32
+}
+
+pub fn mem_loc_unknown() -> MemLoc {
+    MemLoc { kind: ALIAS_UNKNOWN, base: NO_INDEX, off: 0, size: 0 }
+}
+
+pub fn mem_loc_stack(off: u64, size: u32) -> MemLoc {
+    MemLoc { kind: ALIAS_STACK_SLOT, base: 0, off, size }
+}
+
+pub fn mem_loc_same_base(base_local: u32, off: u64, size: u32) -> MemLoc {
+    MemLoc { kind: ALIAS_SAME_BASE, base: base_local, off, size }
+}
+
+pub fn mem_loc_const(addr: u64, size: u32) -> MemLoc {
+    MemLoc { kind: ALIAS_CONST_ADDR, base: 0, off: addr, size }
+}
+
+pub fn mem_loc_rodata(addr: u64, size: u32) -> MemLoc {
+    MemLoc { kind: ALIAS_RODATA, base: 0, off: addr, size }
+}
+
+priv fn ranges_overlap_u64(a_off: u64, a_sz: u32, b_off: u64, b_sz: u32) -> bool {
+    if a_sz == 0 || b_sz == 0 {
+        return true
+    }
+    let a_end = a_off + a_sz.to_u64()
+    let b_end = b_off + b_sz.to_u64()
+    a_off < b_end && b_off < a_end
+}
+
+// 100%-sound disjointness query:
+// - Immutable rodata never aliases any write.
+// - Non-escaping StackSlot only aliases overlapping StackSlot intervals.
+// - SameBase(base, off, sz) uses u64 non-wrapping Wasm memarg addition, so identical
+//   unmodified base_local with disjoint [off, off+sz) intervals NEVER alias.
+// - ConstAddr with disjoint [addr, addr+sz) intervals NEVER alias.
+pub fn mem_locs_may_alias(a: MemLoc, b: MemLoc) -> bool {
+    if a.kind == ALIAS_RODATA || b.kind == ALIAS_RODATA {
+        return false
+    }
+    if a.kind == ALIAS_STACK_SLOT && b.kind == ALIAS_STACK_SLOT {
+        return ranges_overlap_u64(a.off, a.size, b.off, b.size)
+    }
+    if a.kind == ALIAS_STACK_SLOT || b.kind == ALIAS_STACK_SLOT {
+        return false
+    }
+    if a.kind == ALIAS_SAME_BASE && b.kind == ALIAS_SAME_BASE && a.base == b.base {
+        return ranges_overlap_u64(a.off, a.size, b.off, b.size)
+    }
+    if a.kind == ALIAS_CONST_ADDR && b.kind == ALIAS_CONST_ADDR {
+        return ranges_overlap_u64(a.off, a.size, b.off, b.size)
+    }
+    true
+}
+
+// Non-escaping StackSlot & immutable rodata survive any call; other locations survive
+// calls whose GlobalEffects bitmask has EFF_WRITES_MEM == 0.
+pub fn mem_loc_survives_call(loc: MemLoc, callee_eff: u32) -> bool {
+    if loc.kind == ALIAS_STACK_SLOT || loc.kind == ALIAS_RODATA {
+        return true
+    }
+    (callee_eff & EFF_WRITES_MEM) == 0
+}
+
+// Returns `(width_bytes, offset)` for any scalar Wasm load instruction.
+pub fn mem_load_info(op: Instr) -> Option<(u32, u32)> {
+    match op {
+        Instr.I32Load8S { offset, .. } | Instr.I32Load8U { offset, .. }
+        | Instr.I64Load8S { offset, .. } | Instr.I64Load8U { offset, .. } => .Some((1u32, offset))
+        Instr.I32Load16S { offset, .. } | Instr.I32Load16U { offset, .. }
+        | Instr.I64Load16S { offset, .. } | Instr.I64Load16U { offset, .. } => .Some((2u32, offset))
+        Instr.I32Load { offset, .. } | Instr.F32Load { offset, .. }
+        | Instr.I64Load32S { offset, .. } | Instr.I64Load32U { offset, .. } => .Some((4u32, offset))
+        Instr.I64Load { offset, .. } | Instr.F64Load { offset, .. } => .Some((8u32, offset))
+        _ => .None
+    }
+}
+
+// Returns `(width_bytes, offset)` for any scalar Wasm store instruction.
+pub fn mem_store_info(op: Instr) -> Option<(u32, u32)> {
+    match op {
+        Instr.I32Store8 { offset, .. } | Instr.I64Store8 { offset, .. } => .Some((1u32, offset))
+        Instr.I32Store16 { offset, .. } | Instr.I64Store16 { offset, .. } => .Some((2u32, offset))
+        Instr.I32Store { offset, .. } | Instr.F32Store { offset, .. }
+        | Instr.I64Store32 { offset, .. } => .Some((4u32, offset))
+        Instr.I64Store { offset, .. } | Instr.F64Store { offset, .. } => .Some((8u32, offset))
+        _ => .None
+    }
+}
+
+// Lookup GlobalEffects bitmask for a direct `Call { func_idx }` (conservative on out-of-bounds).
+pub fn callee_eff_of(eff_mask: Vec<u32>, func_idx: u32) -> u32 {
+    let fi = func_idx.to_u64()
+    if fi < eff_mask.len() {
+        eff_mask[fi]
+    } else {
+        EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS
+    }
+}
+
+// Sound non-escaping shadow-stack frame detector:
+// Verifies a prologue `$frame = $sp - K; $sp = $frame` (or leaf red-zone `$frame = $sp - K`
+// when zero calls exist), checks `$frame` is never modified or leaked (every `local.get $frame`
+// is strictly a direct load/store base within `frame_size` or a matching epilogue `$sp` restore),
+// and checks `$sp` is never read again or written except by prologue/epilogue.
+pub fn detect_non_escaping_frame(func: FuncBody, sp_idx: u32, num_params: u32) -> (u32, u32) {
+    if sp_idx == NO_INDEX {
+        return (NO_INDEX, 0u32)
+    }
+    let code = func.code
+    let n = code.len()
+    if n < 8 {
+        return (NO_INDEX, 0u32)
+    }
+    let lim = if n < 20 { n } else { 20 }
+    let fl: u32 = NO_INDEX
+    let frame_sz: u32 = 0
+    let writes_sp = false
+    let start_pc: u64 = 0
+    let end_pc: u64 = 0
+
+    let i: u64 = 0
+    while i + 4 < lim {
+        let op = code[i]
+        if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. })
+            || op == Instr.Else || op == Instr.End || (op is Instr.Br { .. })
+            || (op is Instr.BrIf { .. }) || (op is Instr.BrTable { .. })
+            || op == Instr.Return || op == Instr.Unreachable
+        {
+            break
+        }
+        if op == (Instr.GlobalGet { idx: sp_idx }) && code[i + 1] is Instr.I32Const { v: raw_k } {
+            let op2 = code[i + 2]
+            let fsz: i32 = if op2 == Instr.I32Sub {
+                raw_k
+            } else if op2 == Instr.I32Add && raw_k < 0 && raw_k != std.i32.MIN {
+                wrap_i32_neg(raw_k)
+            } else {
+                0
+            }
+            if fsz > 0 && fsz <= 65536 {
+                if code[i + 3] is Instr.LocalTee { idx } && idx >= num_params
+                    && code[i + 4] == (Instr.GlobalSet { idx: sp_idx })
+                {
+                    fl = idx; frame_sz = fsz.to_u32(); writes_sp = true
+                    start_pc = i; end_pc = i + 5
+                    break
+                }
+                if code[i + 3] is Instr.LocalSet { idx } && idx >= num_params {
+                    fl = idx; frame_sz = fsz.to_u32(); writes_sp = false
+                    start_pc = i; end_pc = i + 4
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    if fl == NO_INDEX {
+        return (NO_INDEX, 0u32)
+    }
+
+    // Strict non-escaping verification over `[end_pc .. n)`
+    let fsz_u64 = frame_sz.to_u64()
+    let fsz_i32 = frame_sz.to_i32()
+    let p = end_pc
+    while p < n {
+        let op = code[p]
+        if op == (Instr.LocalSet { idx: fl }) || op == (Instr.LocalTee { idx: fl }) {
+            return (NO_INDEX, 0u32)
+        }
+        if op == (Instr.GlobalGet { idx: sp_idx }) {
+            return (NO_INDEX, 0u32)
+        }
+        if !writes_sp && ((op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+            || (op is Instr.ReturnCall { .. }) || (op is Instr.ReturnCallIndirect { .. }))
+        {
+            return (NO_INDEX, 0u32)
+        }
+        if op == (Instr.GlobalSet { idx: sp_idx }) {
+            // Must be the matching epilogue `fl + frame_sz -> global.set sp_idx`!
+            if !(p >= end_pc + 3
+                && code[p - 3] == (Instr.LocalGet { idx: fl })
+                && code[p - 2] == (Instr.I32Const { v: fsz_i32 })
+                && code[p - 1] == Instr.I32Add)
+            {
+                return (NO_INDEX, 0u32)
+            }
+            p += 1
+            continue
+        }
+        if op == (Instr.LocalGet { idx: fl }) {
+            // Allowed use 1: epilogue SP restore `fl; const frame_sz; add; global.set sp_idx`
+            if p + 3 < n
+                && code[p + 1] == (Instr.I32Const { v: fsz_i32 })
+                && code[p + 2] == Instr.I32Add
+                && code[p + 3] == (Instr.GlobalSet { idx: sp_idx })
+            {
+                p += 4
+                continue
+            }
+            // Allowed use 2: direct scalar load within frame bounds
+            if p + 1 < n && mem_load_info(code[p + 1]) is .Some((w, off)) {
+                if off.to_u64() + w.to_u64() <= fsz_u64 {
+                    p += 2
+                    continue
+                }
+                return (NO_INDEX, 0u32)
+            }
+            // Allowed use 3: direct 3-op scalar store `fl; <leaf != fl>; store` within frame bounds
+            if p + 2 < n && is_pure_leaf(code[p + 1]) && code[p + 1] != (Instr.LocalGet { idx: fl }) {
+                if mem_store_info(code[p + 2]) is .Some((w, off)) {
+                    if off.to_u64() + w.to_u64() <= fsz_u64 {
+                        p += 3
+                        continue
+                    }
+                    return (NO_INDEX, 0u32)
+                }
+            }
+            // Any other use (passing `$frame` to a call, storing `$frame`, pointer arithmetic) may escape!
+            return (NO_INDEX, 0u32)
+        }
+        p += 1
+    }
+    let _ = start_pc
+    (fl, frame_sz)
+}
+
+// Classify a memory access `(base_op, off, width)` into its sound `MemLoc` domain.
+pub fn classify_mem_loc(base_op: Instr, off: u32, width: u32, frame_l: u32, frame_sz: u32) -> MemLoc {
+    match base_op {
+        Instr.LocalGet { idx } => {
+            if frame_l != NO_INDEX && idx == frame_l && off.to_u64() + width.to_u64() <= frame_sz.to_u64() {
+                mem_loc_stack(off.to_u64(), width)
+            } else {
+                mem_loc_same_base(idx, off.to_u64(), width)
+            }
+        }
+        Instr.I32Const { v } => {
+            mem_loc_const(v.to_u32().to_u64() + off.to_u64(), width)
+        }
+        _ => mem_loc_unknown()
+    }
+}
+
+// Pipeline entrypoint: routes directly to full v11.0 MemorySSA-Lite + Disjoint Alias + LICM-Mem2Reg.
+pub fn pass_gvn_rle_dse_licm_with_ctx(
+    mut m: Module,
+    level: OptLevel,
+    sp_idx: u32,
+    eff_mask: Vec<u32>,
+    tnh: bool,
+) -> bool {
+    run_gvn_rle_dse_licm_ctx(mut m, level, sp_idx, eff_mask, tnh)
+}

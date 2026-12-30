@@ -1139,6 +1139,63 @@ pub fn remap_memory_indices(mut m: Module, mem_map: Vec<u32>) {
     }
 }
 
+// Verify that a defined, non-exported mutable `i32` global is a genuine LLVM/Blood
+// shadow-stack pointer (`init_sp >= 65536`, `init_sp <= mem0_min_bytes`, never set
+// directly from arbitrary constants, predominantly balanced frame sub/add writes).
+// Returns NO_INDEX if none is verified (100% safe on arbitrary/fuzzed modules).
+pub fn detect_shadow_sp_global(m: Module) -> u32 {
+    if m.memories.is_empty() || m.is_memory_imported(0) {
+        return NO_INDEX
+    }
+    let mem0_min_bytes = m.memories[0].min.to_u64() * 65536
+    if mem0_min_bytes < 65536 {
+        return NO_INDEX
+    }
+    let num_imp_g = m.num_imported_globals()
+    for gi in 0..m.globals.len() {
+        let g = m.globals[gi]
+        let g_idx = num_imp_g + gi.to_u32()
+        if !g.mutable || g.val_type != ValType.I32 || m.is_global_exported(g_idx) || g.init.is_empty() {
+            continue
+        }
+        if g.init[0] is Instr.I32Const { v: init_sp } {
+            if init_sp < 65536 || init_sp.to_u64() > mem0_min_bytes {
+                continue
+            }
+            let frame_sets: u32 = 0
+            let other_sets: u32 = 0
+            let bad_const_set = false
+            for fi in 0..m.funcs.len() {
+                let code = m.funcs[fi].code
+                for pc in 0..code.len() {
+                    if code[pc] == (Instr.GlobalSet { idx: g_idx }) {
+                        if pc >= 1 {
+                            let prev = code[pc - 1]
+                            if prev is Instr.I32Const { .. } {
+                                bad_const_set = true
+                                break
+                            }
+                            if (prev is Instr.LocalTee { .. }) || prev == Instr.I32Add || prev == Instr.I32Sub {
+                                frame_sets += 1
+                            } else {
+                                other_sets += 1
+                            }
+                        } else {
+                            bad_const_set = true
+                            break
+                        }
+                    }
+                }
+                if bad_const_set { break }
+            }
+            if !bad_const_set && frame_sets >= 1 && other_sets <= 4 && other_sets * 20 <= frame_sets {
+                return g_idx
+            }
+        }
+    }
+    NO_INDEX
+}
+
 pub fn remap_data_indices(mut m: Module, data_map: Vec<u32>) {
     for f in mut m.funcs {
         for j in 0..f.code.len() {

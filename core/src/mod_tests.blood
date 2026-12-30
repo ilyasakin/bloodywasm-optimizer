@@ -1430,3 +1430,43 @@ test "mod v10 jit cost gates block weak pgo icp and allow small single-caller fo
     assert pass_inlining_with_pgo(mut m2, OptLevel.O3, cold_pgo)
     assert m2.funcs.len() == 1
 }
+
+test "mod v11 compute_global_effects_mask indexes imports and transitive memory effects" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [ValType.I32], results: [] })           // 1
+    // func 0: imported function (conservatively reads/writes mem, traps, calls imp, writes global)
+    m.imports.push(ImportEntry { module: "env", name: "ext", desc: ImportDesc.Func { type_idx: 0 } })
+    // func 1 (def 0): pure leaf arithmetic
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.End]))
+    // func 2 (def 1): memory reader leaf
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Load { align: 2, offset: 0 }, Instr.End]))
+    // func 3 (def 2): memory writer leaf
+    m.funcs.push(make_func(1, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 42 }, Instr.I32Store { align: 2, offset: 0 }, Instr.End]))
+    // func 4 (def 3): transitive caller of func 3 (memory writer)
+    m.funcs.push(make_func(1, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 3 }, Instr.End]))
+    // func 5 (def 4): transitive caller of pure func 1 (does NOT write mem or globals)
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 1 }, Instr.End]))
+
+    let mask = compute_global_effects_mask(m)
+    assert mask.len() == 6
+    // func 0 (import): full conservative mask, NOT noreturn
+    assert (mask[0] & EFF_READS_MEM) != 0
+    assert (mask[0] & EFF_WRITES_MEM) != 0
+    assert (mask[0] & EFF_CALLS_IMP) != 0
+    assert (mask[0] & EFF_WRITES_GLOBAL) != 0
+    assert (mask[0] & EFF_NORETURN) == 0
+    // func 1 (pure leaf): completely clean
+    assert mask[1] == 0
+    // func 2 (reader leaf): reads mem, does NOT write mem or globals
+    assert (mask[2] & EFF_READS_MEM) != 0
+    assert (mask[2] & EFF_WRITES_MEM) == 0
+    assert (mask[2] & EFF_WRITES_GLOBAL) == 0
+    // func 3 & func 4 (writer & transitive caller): both report EFF_WRITES_MEM
+    assert (mask[3] & EFF_WRITES_MEM) != 0
+    assert (mask[4] & EFF_WRITES_MEM) != 0
+    // func 5 (transitive pure caller): does NOT read/write mem or write globals
+    assert (mask[5] & EFF_READS_MEM) == 0
+    assert (mask[5] & EFF_WRITES_MEM) == 0
+    assert (mask[5] & EFF_WRITES_GLOBAL) == 0
+}

@@ -156,22 +156,24 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
 }
 
 // ============================================================================
-// Sub-pass 2: Sound RLE (Load-after-Store & Load-after-Load), Sound DSE &
-// Zero-Register-Pressure Dominator CSE/GVN (reuses existing LocalSet/LocalTee!)
+// Sub-pass 2 (Overdrive v11.0): Structured-CFG Dominator MemorySSA-Lite
+//   - Disjoint Base+Offset Alias Analysis (`fn_alias.blood`: StackSlot,
+//     SameBase non-wrapping u64 memarg, ConstAddr)
+//   - Cross-Block STLF & RLE across `Block`/`If`/`Else`/`End` diamonds AND
+//     loop-invariant survival across `Loop`s using O(1) 16-bit bitmasks!
+//   - GlobalEffects-aware call survival (`EFF_WRITES_MEM == 0`, non-escaping
+//     `StackSlot` survives all calls!)
+//   - Cross-Block Sound DSE (survives pure/non-aliasing/trap-free blocks!)
 // ============================================================================
 
 @derive(Copy)
 priv struct MemFact {
-    active: bool
-    base_is_const0: bool
-    base_local: u32
-    offset: u32
-    width: u32
+    loc: MemLoc
     vt: ValType
     val_op: Instr
     val_local: u32     // NO_INDEX if val_op is a const
     store_out_idx: u64 // index of `base` in `out` if 3-op leaf store eligible for DSE, else NO_INDEX
-    can_dse: bool
+    store_depth: u32   // `scope.len()` at store time (prevents conditional inner store DSE-ing outer store!)
 }
 
 priv fn load_full_info(op: Instr) -> Option<(u32, u32, ValType)> {
@@ -209,75 +211,152 @@ priv fn leaf_local_idx(op: Instr) -> u32 {
     if op is Instr.LocalGet { idx } { idx } else { NO_INDEX }
 }
 
-priv fn clear_mem_facts(mut mf: Vec<MemFact>) {
-    for i in 0..mf.len() {
-        mf[i].active = false
-    }
+priv fn is_mem_base_leaf(op: Instr) -> bool {
+    (op is Instr.LocalGet { .. }) || (op is Instr.I32Const { .. })
 }
 
-priv fn clear_dse_flags(mut mf: Vec<MemFact>) {
-    for i in 0..mf.len() {
-        mf[i].can_dse = false
+// Flat stride-5 scope frame: [kind (0=Block,1=If,2=Loop), pre_act, killed_act, pre_dse, killed_dse]
+priv fn mssa_kill_act_bit(act_in: u32, dse_in: u32, mut scope: Vec<u32>, bit: u32) -> (u32, u32) {
+    let keep = 0xFFFFu32 ^ bit
+    let act = act_in & keep
+    let dse = dse_in & keep
+    let f: u64 = 0
+    while f + 4 < scope.len() {
+        if (scope[f + 1] & bit) != 0 { scope[f + 2] = scope[f + 2] | bit }
+        if (scope[f + 3] & bit) != 0 { scope[f + 4] = scope[f + 4] | bit }
+        f += 5
     }
+    (act, dse)
 }
 
-priv fn invalidate_mem_on_local(mut mf: Vec<MemFact>, loc: u32) {
-    for i in 0..mf.len() {
-        if mf[i].active {
-            if (!mf[i].base_is_const0 && mf[i].base_local == loc) || mf[i].val_local == loc {
-                mf[i].active = false
+priv fn mssa_kill_dse_mask(dse_in: u32, mut scope: Vec<u32>, mask: u32) -> u32 {
+    let dse = dse_in & (0xFFFFu32 ^ mask)
+    let f: u64 = 0
+    while f + 4 < scope.len() {
+        scope[f + 4] = scope[f + 4] | (scope[f + 3] & mask)
+        f += 5
+    }
+    dse
+}
+
+priv fn mssa_pinned_mask(scope: Vec<u32>) -> u32 {
+    let p: u32 = 0
+    let f: u64 = 0
+    while f + 4 < scope.len() {
+        p = p | scope[f + 1] | scope[f + 3]
+        f += 5
+    }
+    p
+}
+
+priv fn mssa_kill_local(mf: Vec<MemFact>, act_in: u32, dse_in: u32, mut scope: Vec<u32>, loc: u32) -> (u32, u32) {
+    let act = act_in
+    let dse = dse_in
+    let union_m = act | dse
+    if union_m == 0 { return (act, dse) }
+    for m in 0..mf.len() {
+        let bit = 1u32 << m.to_u32()
+        if (union_m & bit) != 0 {
+            let fl = mf[m].loc
+            let base_uses = fl.kind == ALIAS_SAME_BASE && fl.base == loc
+            if base_uses || mf[m].val_local == loc {
+                let (na, nd) = mssa_kill_act_bit(act, dse, mut scope, bit)
+                act = na; dse = nd
             }
         }
     }
+    (act, dse)
 }
 
-priv fn invalidate_mem_on_store(mut mf: Vec<MemFact>, base_is_c0: bool, base_loc: u32, off: u32, w: u32) {
-    let s1 = off.to_u64()
-    let e1 = s1 + w.to_u64()
-    for i in 0..mf.len() {
-        if mf[i].active {
-            let same_base = mf[i].base_is_const0 == base_is_c0 && (base_is_c0 || mf[i].base_local == base_loc)
-            if same_base {
-                let s2 = mf[i].offset.to_u64()
-                let e2 = s2 + mf[i].width.to_u64()
-                // Provably disjoint on exact same base (64-bit unsigned memarg arithmetic)!
-                if e1 <= s2 || e2 <= s1 {
-                    continue
-                }
+priv fn mssa_kill_store(mf: Vec<MemFact>, act_in: u32, dse_in: u32, mut scope: Vec<u32>, st_loc: MemLoc, tnh: bool) -> (u32, u32) {
+    let act = act_in
+    let dse = dse_in
+    let union_m = act | dse
+    if union_m == 0 { return (act, dse) }
+    for m in 0..mf.len() {
+        let bit = 1u32 << m.to_u32()
+        if (union_m & bit) != 0 {
+            if mem_locs_may_alias(mf[m].loc, st_loc) {
+                let (na, nd) = mssa_kill_act_bit(act, dse, mut scope, bit)
+                act = na; dse = nd
+            } else if !tnh && (dse & bit) != 0 {
+                // Non-aliasing store might trap OOB under sound semantics -> clear DSE on prior stores!
+                dse = mssa_kill_dse_mask(dse, mut scope, bit)
             }
-            mf[i].active = false
         }
     }
+    (act, dse)
 }
 
-priv fn insert_mem_fact(mut mf: Vec<MemFact>, fact: MemFact) {
-    // Reuse inactive slot or evict slot 0 if full (bounded to 16 entries -> O(1)!)
-    for i in 0..mf.len() {
-        if !mf[i].active {
-            mf[i] = fact
-            return ()
+priv fn mssa_kill_call(mf: Vec<MemFact>, act_in: u32, dse_in: u32, mut scope: Vec<u32>, ceff: u32, tnh: bool) -> (u32, u32) {
+    let act = act_in
+    let dse = dse_in
+    let union_m = act | dse
+    if union_m == 0 { return (act, dse) }
+    let reads_or_writes = (ceff & (EFF_READS_MEM | EFF_WRITES_MEM | EFF_CALLS_IMP)) != 0
+    let can_trap = !tnh && (ceff & EFF_TRAPS) != 0
+    for m in 0..mf.len() {
+        let bit = 1u32 << m.to_u32()
+        if (union_m & bit) != 0 {
+            if !mem_loc_survives_call(mf[m].loc, ceff) {
+                let (na, nd) = mssa_kill_act_bit(act, dse, mut scope, bit)
+                act = na; dse = nd
+            } else if (dse & bit) != 0 && (can_trap || (reads_or_writes && mf[m].loc.kind != ALIAS_STACK_SLOT)) {
+                dse = mssa_kill_dse_mask(dse, mut scope, bit)
+            }
+        }
+    }
+    (act, dse)
+}
+
+priv fn mssa_insert_fact(mut mf: Vec<MemFact>, act_in: u32, dse_in: u32, pinned: u32, fact: MemFact, can_dse: bool) -> (u32, u32) {
+    let act = act_in
+    let dse = dse_in
+    let busy = act | dse | pinned
+    for m in 0..mf.len() {
+        let bit = 1u32 << m.to_u32()
+        if (busy & bit) == 0 {
+            mf[m] = fact
+            act = act | bit
+            if can_dse { dse = dse | bit }
+            return (act, dse)
         }
     }
     if mf.len() < 16 {
+        let bit = 1u32 << mf.len().to_u32()
         mf.push(fact)
-    } else {
-        mf[0] = fact
+        act = act | bit
+        if can_dse { dse = dse | bit }
     }
+    (act, dse)
 }
 
 priv fn is_expr_leaf(op: Instr) -> bool {
     (op is Instr.LocalGet { .. }) || (op is Instr.I32Const { .. }) || (op is Instr.I64Const { .. })
 }
 
-priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
+priv fn rle_dse_gvn_func(
+    mut func: FuncBody,
+    num_params: u32,
+    sp_idx: u32,
+    eff_mask: Vec<u32>,
+    size_mode: bool,
+    tnh: bool,
+) -> bool {
     let code = func.code
     let n = code.len()
     if n < 5 {
         return false
     }
 
+    let (frame_l, frame_sz) = detect_non_escaping_frame(func, sp_idx, num_params)
+    let bmap = compute_block_map(code)
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
     let mem_facts: Vec<MemFact> = []
+    let scope: Vec<u32> = []
+    let act: u32 = 0
+    let dse: u32 = 0
+    let pinned: u32 = 0
     let changed = false
     let bb_out_start: u64 = 0
 
@@ -285,13 +364,94 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
     while i < n {
         let op = code[i]
 
-        // Control-flow boundaries: forward into Block/If/BrIf preserves facts (only DSE flags cleared
-        // since inner block or branch may observe memory); Loop/Else/End/Br/Return/Unreachable clears all!
+        // Structured-CFG Dominator MemorySSA-Lite scoping!
         if is_gvn_ctrl(op) {
-            if (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. }) {
-                clear_dse_flags(mut mem_facts)
-            } else {
-                clear_mem_facts(mut mem_facts)
+            match op {
+                Instr.Block { .. } => {
+                    // `br` inside Block could jump past outer post-block stores -> kill outer DSE on `Block` entry
+                    dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+                    scope.push(0u32); scope.push(act); scope.push(0u32); scope.push(0u32); scope.push(0u32)
+                    pinned = pinned | act
+                }
+                Instr.If { .. } => {
+                    scope.push(1u32); scope.push(act); scope.push(0u32); scope.push(dse); scope.push(0u32)
+                    pinned = pinned | act | dse
+                }
+                Instr.Else => {
+                    if scope.len() >= 5 {
+                        let base = scope.len() - 5
+                        act = scope[base + 1]
+                        dse = scope[base + 3]
+                    } else {
+                        act = 0; dse = 0
+                    }
+                }
+                Instr.Loop { .. } => {
+                    dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+                    // Pre-scan loop body `[i+1..le)` so loop-invariant memory facts survive into & past Loop!
+                    let ep = bmap.match_end[i]
+                    if act != 0 && ep != NO_INDEX {
+                        let le = ep.to_u64()
+                        let p = i + 1
+                        while p < le && act != 0 {
+                            let lop = code[p]
+                            if lop is Instr.LocalSet { idx } {
+                                let (na, nd) = mssa_kill_local(mem_facts, act, dse, mut scope, idx)
+                                act = na; dse = nd
+                            } else if lop is Instr.LocalTee { idx } {
+                                let (na, nd) = mssa_kill_local(mem_facts, act, dse, mut scope, idx)
+                                act = na; dse = nd
+                            } else if lop is Instr.Call { func_idx } {
+                                let ceff = callee_eff_of(eff_mask, func_idx)
+                                let (na, nd) = mssa_kill_call(mem_facts, act, dse, mut scope, ceff, tnh)
+                                act = na; dse = nd
+                            } else if (lop is Instr.CallIndirect { .. }) || (lop is Instr.ReturnCall { .. }) || (lop is Instr.ReturnCallIndirect { .. }) {
+                                let (na, nd) = mssa_kill_call(mem_facts, act, dse, mut scope, EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS, tnh)
+                                act = na; dse = nd
+                            } else if mem_store_info(lop) is .Some((sw, soff)) {
+                                // Only classify base when 3-op leaf store; else conservative Unknown
+                                let st_loc = if p >= i + 3 && is_mem_base_leaf(code[p - 2]) && is_pure_leaf(code[p - 1]) {
+                                    classify_mem_loc(code[p - 2], soff, sw, frame_l, frame_sz)
+                                } else {
+                                    mem_loc_unknown()
+                                }
+                                let (na, nd) = mssa_kill_store(mem_facts, act, dse, mut scope, st_loc, tnh)
+                                act = na; dse = nd
+                            } else if instr_writes_memory(lop) {
+                                let (na, nd) = mssa_kill_store(mem_facts, act, dse, mut scope, mem_loc_unknown(), tnh)
+                                act = na; dse = nd
+                            }
+                            p += 1
+                        }
+                    } else if act != 0 {
+                        act = 0
+                    }
+                    scope.push(2u32); scope.push(act); scope.push(0u32); scope.push(0u32); scope.push(0u32)
+                    pinned = pinned | act
+                }
+                Instr.End => {
+                    if scope.len() >= 5 {
+                        let base = scope.len() - 5
+                        let pre_a = scope[base + 1]
+                        let kill_a = scope[base + 2]
+                        let pre_d = scope[base + 3]
+                        let kill_d = scope[base + 4]
+                        for _ in 0..5 { let _ = scope.pop() catch { NotFound {} => 0u32 } }
+                        act = pre_a & (0xFFFFu32 ^ kill_a)
+                        dse = pre_d & (0xFFFFu32 ^ kill_d)
+                        pinned = mssa_pinned_mask(scope)
+                    } else {
+                        act = 0; dse = 0; pinned = 0
+                    }
+                }
+                Instr.BrIf { .. } => {
+                    dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+                }
+                _ => {
+                    // Br / BrTable / Return / ReturnCall / Unreachable: may exit before post-block store!
+                    dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+                    act = 0
+                }
             }
             out.push(op)
             bb_out_start = out.len()
@@ -301,66 +461,73 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
 
         let avail = out.len() - bb_out_start
         // ------------------------------------------------------------------
-        // 1. Sound RLE: Load-after-Store forwarding & Load-after-Load reuse
-        //    (Dominator integer GVN/CSE is strictly subsumed by `fn_aegraph.blood`!)
+        // 1. Dominator-Scoped STLF & RLE (with Disjoint Alias Analysis!)
         // ------------------------------------------------------------------
         if load_full_info(op) is .Some((w, off, vt)) {
-            clear_dse_flags(mut mem_facts)
-            if avail >= 1 {
+            if avail >= 1 && is_mem_base_leaf(out[out.len() - 1]) {
                 let base_op = out[out.len() - 1]
-                let has_base = (base_op is Instr.LocalGet { .. }) || base_op == (Instr.I32Const { v: 0 })
-                if has_base {
-                    let base_c0 = base_op == (Instr.I32Const { v: 0 })
-                    let base_loc = leaf_local_idx(base_op)
-                    // Lookup exact `(base, off, w, vt)` in `mem_facts`
-                    let hit_idx: u64 = NO_INDEX.to_u64()
+                let ld_loc = classify_mem_loc(base_op, off, w, frame_l, frame_sz)
+                // Lookup exact `(loc, vt)` in active dominator facts!
+                let hit_idx: u64 = NO_INDEX.to_u64()
+                if act != 0 {
                     for m in 0..mem_facts.len() {
-                        if mem_facts[m].active
-                            && mem_facts[m].base_is_const0 == base_c0
-                            && (base_c0 || mem_facts[m].base_local == base_loc)
-                            && mem_facts[m].offset == off
-                            && mem_facts[m].width == w
+                        if (act & (1u32 << m.to_u32())) != 0
+                            && mem_facts[m].loc == ld_loc
                             && mem_facts[m].vt == vt
                         {
                             hit_idx = m
                             break
                         }
                     }
-                    if hit_idx != NO_INDEX.to_u64() {
-                        out[out.len() - 1] = mem_facts[hit_idx].val_op
-                        changed = true
-                        i += 1
-                        continue
-                    }
-                    // Not a hit: if immediately saved to `LocalSet`/`LocalTee $dst` (with `dst != base_loc`),
-                    // record load fact so subsequent identical loads reuse `$dst`!
-                    if i + 1 < n {
-                        let dst_loc: u32 = match code[i + 1] {
-                            Instr.LocalSet { idx } => idx
-                            Instr.LocalTee { idx } => idx
-                            _ => NO_INDEX
-                        }
-                        if dst_loc != NO_INDEX && (base_c0 || dst_loc != base_loc) {
-                            out.push(op)
-                            out.push(code[i + 1])
-                            invalidate_mem_on_local(mut mem_facts, dst_loc)
-                            insert_mem_fact(mut mem_facts, MemFact {
-                                active: true
-                                base_is_const0: base_c0
-                                base_local: base_loc
-                                offset: off
-                                width: w
-                                vt
-                                val_op: Instr.LocalGet { idx: dst_loc }
-                                val_local: dst_loc
-                                store_out_idx: NO_INDEX.to_u64()
-                                can_dse: false
-                            })
-                            i += 2
-                            continue
+                }
+                if hit_idx != NO_INDEX.to_u64() {
+                    // Dominated identical load CANNOT trap (Wasm memory never shrinks!) -> 100% sound!
+                    out[out.len() - 1] = mem_facts[hit_idx].val_op
+                    changed = true
+                    i += 1
+                    continue
+                }
+                // Not a hit: kill DSE on any potentially aliased prior store (or all if !tnh)
+                if dse != 0 {
+                    if !tnh {
+                        dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+                    } else {
+                        for m in 0..mem_facts.len() {
+                            let bit = 1u32 << m.to_u32()
+                            if (dse & bit) != 0 && mem_locs_may_alias(mem_facts[m].loc, ld_loc) {
+                                dse = mssa_kill_dse_mask(dse, mut scope, bit)
+                            }
                         }
                     }
                 }
+                // If immediately saved to `LocalSet`/`LocalTee $dst` (with `dst != base_loc`),
+                // record load fact so subsequent dominated loads reuse `$dst`!
+                if i + 1 < n {
+                    let dst_loc: u32 = match code[i + 1] {
+                        Instr.LocalSet { idx } => idx
+                        Instr.LocalTee { idx } => idx
+                        _ => NO_INDEX
+                    }
+                    let base_loc = leaf_local_idx(base_op)
+                    if dst_loc != NO_INDEX && (base_loc == NO_INDEX || dst_loc != base_loc) {
+                        out.push(op)
+                        out.push(code[i + 1])
+                        let (na, nd) = mssa_kill_local(mem_facts, act, dse, mut scope, dst_loc)
+                        let (na2, nd2) = mssa_insert_fact(mut mem_facts, na, nd, pinned, MemFact {
+                            loc: ld_loc
+                            vt
+                            val_op: Instr.LocalGet { idx: dst_loc }
+                            val_local: dst_loc
+                            store_out_idx: NO_INDEX.to_u64()
+                            store_depth: scope.len().to_u32()
+                        }, false)
+                        act = na2; dse = nd2
+                        i += 2
+                        continue
+                    }
+                }
+            } else {
+                dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
             }
             out.push(op)
             i += 1
@@ -368,27 +535,22 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
         }
 
         // ------------------------------------------------------------------
-        // 3. Sound Store Tracking + Sound DSE
+        // 2. Alias-Aware Store Tracking + Cross-Block Sound DSE
         // ------------------------------------------------------------------
         if store_full_info(op) is .Some((w, off, vt)) {
-            if avail >= 2 {
+            if avail >= 2 && is_mem_base_leaf(out[out.len() - 2]) {
                 let val_op = out[out.len() - 1]
                 let base_op = out[out.len() - 2]
-                let has_base = (base_op is Instr.LocalGet { .. }) || base_op == (Instr.I32Const { v: 0 })
+                let st_loc = classify_mem_loc(base_op, off, w, frame_l, frame_sz)
                 let is_leaf_val = is_pure_leaf(val_op)
-                if has_base {
-                    let base_c0 = base_op == (Instr.I32Const { v: 0 })
-                    let base_loc = leaf_local_idx(base_op)
-                    // Check Sound DSE: an earlier 3-op leaf store to the EXACT same `(base, off, w)`
-                    // with `can_dse == true` (no intervening load/call/trap!) can be replaced with Nop!
+                // Cross-Block Sound DSE: earlier 3-op leaf store to exact same `st_loc` still in `dse`!
+                if dse != 0 {
                     for m in 0..mem_facts.len() {
-                        if mem_facts[m].active
-                            && mem_facts[m].can_dse
+                        let bit = 1u32 << m.to_u32()
+                        if (dse & bit) != 0
                             && mem_facts[m].store_out_idx != NO_INDEX.to_u64()
-                            && mem_facts[m].base_is_const0 == base_c0
-                            && (base_c0 || mem_facts[m].base_local == base_loc)
-                            && mem_facts[m].offset == off
-                            && mem_facts[m].width == w
+                            && mem_facts[m].store_depth == scope.len().to_u32()
+                            && mem_facts[m].loc == st_loc
                         {
                             let si = mem_facts[m].store_out_idx
                             if si + 2 < out.len() {
@@ -397,52 +559,91 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
                                 out[si + 2] = Instr.Nop
                                 changed = true
                             }
-                            mem_facts[m].active = false
+                            let (na, nd) = mssa_kill_act_bit(act, dse, mut scope, bit)
+                            act = na; dse = nd
                             break
                         }
                     }
-                    // This store itself can trap on OOB -> clear DSE on any OTHER prior stores!
-                    clear_dse_flags(mut mem_facts)
-                    invalidate_mem_on_store(mut mem_facts, base_c0, base_loc, off, w)
-                    let store_start = if is_leaf_val { out.len() - 2 } else { NO_INDEX.to_u64() }
-                    if is_safe_fwd_val(val_op, size_mode) {
-                        insert_mem_fact(mut mem_facts, MemFact {
-                            active: true
-                            base_is_const0: base_c0
-                            base_local: base_loc
-                            offset: off
-                            width: w
-                            vt
-                            val_op
-                            val_local: leaf_local_idx(val_op)
-                            store_out_idx: store_start
-                            can_dse: is_leaf_val
-                        })
-                    }
-                    out.push(op)
-                    i += 1
-                    continue
                 }
+                let (na, nd) = mssa_kill_store(mem_facts, act, dse, mut scope, st_loc, tnh)
+                act = na; dse = nd
+                let store_start = if is_leaf_val { out.len() - 2 } else { NO_INDEX.to_u64() }
+                if is_safe_fwd_val(val_op, size_mode) {
+                    let (na2, nd2) = mssa_insert_fact(mut mem_facts, act, dse, pinned, MemFact {
+                        loc: st_loc
+                        vt
+                        val_op
+                        val_local: leaf_local_idx(val_op)
+                        store_out_idx: store_start
+                        store_depth: scope.len().to_u32()
+                    }, is_leaf_val)
+                    act = na2; dse = nd2
+                }
+                out.push(op)
+                i += 1
+                continue
             }
-            clear_mem_facts(mut mem_facts)
+            let (na, nd) = mssa_kill_store(mem_facts, act, dse, mut scope, mem_loc_unknown(), tnh)
+            act = na; dse = nd
+            out.push(op)
+            i += 1
+            continue
+        }
+
+        // Sub-word stores (`store8`/`store16`/`i64.store32`) use alias analysis instead of wiping everything!
+        if mem_store_info(op) is .Some((sw, soff)) {
+            let st_loc = if avail >= 2 && is_mem_base_leaf(out[out.len() - 2]) && is_pure_leaf(out[out.len() - 1]) {
+                classify_mem_loc(out[out.len() - 2], soff, sw, frame_l, frame_sz)
+            } else {
+                mem_loc_unknown()
+            }
+            let (na, nd) = mssa_kill_store(mem_facts, act, dse, mut scope, st_loc, tnh)
+            act = na; dse = nd
             out.push(op)
             i += 1
             continue
         }
 
         // ------------------------------------------------------------------
-        // 4. Other memory writes / calls / traps / local writes
+        // 3. GlobalEffects-Aware Calls, Bulk Memory Writes, Sub-word Loads & Local Writes
         // ------------------------------------------------------------------
-        if instr_writes_memory(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. }) {
-            clear_mem_facts(mut mem_facts)
-        } else if instr_reads_memory(op) || instr_can_trap(op) {
-            clear_dse_flags(mut mem_facts)
+        if op is Instr.Call { func_idx } {
+            let ceff = callee_eff_of(eff_mask, func_idx)
+            let (na, nd) = mssa_kill_call(mem_facts, act, dse, mut scope, ceff, tnh)
+            act = na; dse = nd
+        } else if (op is Instr.CallIndirect { .. }) {
+            let (na, nd) = mssa_kill_call(mem_facts, act, dse, mut scope, EFF_READS_MEM | EFF_WRITES_MEM | EFF_TRAPS, tnh)
+            act = na; dse = nd
+        } else if instr_writes_memory(op) {
+            let (na, nd) = mssa_kill_store(mem_facts, act, dse, mut scope, mem_loc_unknown(), tnh)
+            act = na; dse = nd
+        } else if instr_reads_memory(op) {
+            if !tnh {
+                dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+            } else if mem_load_info(op) is .Some((lw, loff)) && avail >= 1 && is_mem_base_leaf(out[out.len() - 1]) {
+                let ld_loc = classify_mem_loc(out[out.len() - 1], loff, lw, frame_l, frame_sz)
+                for m in 0..mem_facts.len() {
+                    let bit = 1u32 << m.to_u32()
+                    if (dse & bit) != 0 && mem_locs_may_alias(mem_facts[m].loc, ld_loc) {
+                        dse = mssa_kill_dse_mask(dse, mut scope, bit)
+                    }
+                }
+            } else {
+                dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
+            }
+        } else if !tnh && (instr_can_trap(op)
+            || (op is Instr.GlobalSet { .. }) || (op is Instr.TableSet { .. })
+            || (op is Instr.TableGrow { .. }) || (op is Instr.MemoryGrow { .. }))
+        {
+            dse = mssa_kill_dse_mask(dse, mut scope, 0xFFFFu32)
         }
 
         if op is Instr.LocalSet { idx } {
-            invalidate_mem_on_local(mut mem_facts, idx)
+            let (na, nd) = mssa_kill_local(mem_facts, act, dse, mut scope, idx)
+            act = na; dse = nd
         } else if op is Instr.LocalTee { idx } {
-            invalidate_mem_on_local(mut mem_facts, idx)
+            let (na, nd) = mssa_kill_local(mem_facts, act, dse, mut scope, idx)
+            act = na; dse = nd
         }
 
         out.push(op)
@@ -450,7 +651,6 @@ priv fn rle_dse_gvn_func(mut func: FuncBody, size_mode: bool) -> bool {
     }
 
     if changed {
-        // Compact any Nops inserted by DSE
         let clean: Vec<Instr> = Vec.with_capacity<Instr>(out.len())
         for k in 0..out.len() {
             if out[k] != Instr.Nop {
@@ -676,34 +876,33 @@ priv struct FieldCand {
     reg_l: u32
 }
 
-// Helper: find `LocalGet { idx: base_l }` immediately below the value operand of a store at `st_pc`
-// by walking backward up to 8 pure/non-ctrl ops tracking exact stack height.
-priv fn store_direct_base_local(out: Vec<Instr>, bb_start: u64, at: ArityTables) -> u32 {
-    let len = out.len()
-    if len < bb_start + 2 { return NO_INDEX }
-    let scan_min = if len > bb_start + 9 { len - 9 } else { bb_start }
-    // Need to pop 1 value (`val`), leaving `base` directly below it!
+priv fn store_direct_base_pos(buf: Vec<Instr>, end_excl: u64, bb_start: u64, at: ArityTables) -> u64 {
+    if end_excl < bb_start + 2 { return NO_INDEX.to_u64() }
+    let scan_min = if end_excl > bb_start + 13 { end_excl - 13 } else { bb_start }
     let need: i32 = 1
-    let k = len
+    let k = end_excl
     while k > scan_min && need > 0 {
         k -= 1
-        if fast_stack_delta(out[k], at) is .Some((pops, pushes)) {
+        if fast_stack_delta(buf[k], at) is .Some((pops, pushes)) {
             let pu = pushes.to_i32()
-            if need < pu { return NO_INDEX }
+            if need < pu { return NO_INDEX.to_u64() }
             need = need - pu + pops.to_i32()
         } else {
-            return NO_INDEX
+            return NO_INDEX.to_u64()
         }
     }
-    if need == 0 && k > bb_start {
-        if out[k - 1] is Instr.LocalGet { idx } {
-            return idx
-        }
+    if need == 0 && k > bb_start && is_mem_base_leaf(buf[k - 1]) {
+        return k - 1
     }
-    NO_INDEX
+    NO_INDEX.to_u64()
 }
 
-priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+priv fn store_direct_base_local(out: Vec<Instr>, bb_start: u64, at: ArityTables) -> u32 {
+    let bp = store_direct_base_pos(out, out.len(), bb_start, at)
+    if bp != NO_INDEX.to_u64() { leaf_local_idx(out[bp]) } else { NO_INDEX }
+}
+
+priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, eff_mask: Vec<u32>, at: ArityTables) -> bool {
     let total_locals = num_params + func.locals.len().to_u32()
     if total_locals >= 56 || func.code.len() < 60 {
         return false
@@ -841,7 +1040,11 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
     let total_calls_or_writes: u32 = 0
     for p in (ls + 1)..le {
         let op = code[p]
-        if (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+        if op is Instr.Call { func_idx } {
+            if (callee_eff_of(eff_mask, func_idx) & EFF_WRITES_MEM) != 0 {
+                total_calls_or_writes += 1
+            }
+        } else if (op is Instr.CallIndirect { .. })
             || (op is Instr.MemoryCopy { .. }) || (op is Instr.MemoryFill { .. }) || (op is Instr.MemoryInit { .. })
         {
             total_calls_or_writes += 1
@@ -1009,8 +1212,20 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
                 idx += 1
                 continue
             }
-            // Calls inside `L` -> emit call & reload all promoted fields
-            if (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. }) {
+            // Calls inside `L` -> emit call & reload ONLY when callee may write memory!
+            if op is Instr.Call { func_idx } {
+                out.push(op)
+                if (callee_eff_of(eff_mask, func_idx) & EFF_WRITES_MEM) != 0 {
+                    for k in 0..picked.len() {
+                        push_lget(mut out, picked[k].base_l)
+                        out.push(picked[k].load_op)
+                        push_lset(mut out, picked[k].reg_l)
+                    }
+                }
+                idx += 1
+                continue
+            }
+            if op is Instr.CallIndirect { .. } {
                 out.push(op)
                 for k in 0..picked.len() {
                     push_lget(mut out, picked[k].base_l)
@@ -1029,7 +1244,370 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, at: ArityT
     true
 }
 
-pub fn pass_gvn_rle_dse_licm(mut m: Module, level: OptLevel) -> bool {
+// ============================================================================
+// Sub-pass 5 (Overdrive v11.0, `-O2`/`-O3`): LICM-Mem2Reg
+//   1. Loop-Invariant Load Hoisting: hoists trap-safe unmodified `(base, off, w)`
+//      loads out of innermost loops to a preheader local!
+//   2. Loop-Invariant RMW Accumulator Promotion: promotes hot single-exit
+//      loop-invariant `load (base, off) ... store (base, off)` accumulators into
+//      a Wasm local `$acc` with 1 preheader load + 1 clean post-loop writeback!
+//   Strictly gated by `jit_cost.blood` (`est_live_pressure < 28`, `total_locals < 44`)!
+// ============================================================================
+priv struct LicmMemCand {
+    loc: MemLoc
+    base_op: Instr
+    load_op: Instr
+    vt: ValType
+    flags: u8 // bit 0=entry_uncond, bit 1=bad, bit 2=is_rmw
+    stores: u32
+    reg_l: u32
+}
+
+priv fn matching_store_for_load(ld: Instr) -> Instr {
+    match ld {
+        Instr.I32Load { align, offset } => Instr.I32Store { align, offset }
+        Instr.I64Load { align, offset } => Instr.I64Store { align, offset }
+        Instr.F32Load { align, offset } => Instr.F32Store { align, offset }
+        Instr.F64Load { align, offset } => Instr.F64Store { align, offset }
+        _ => Instr.Nop
+    }
+}
+
+priv fn licm_mem2reg_func(
+    mut func: FuncBody,
+    num_params: u32,
+    sp_idx: u32,
+    eff_mask: Vec<u32>,
+    tnh: bool,
+    at: ArityTables,
+) -> bool {
+    let n = func.code.len()
+    if n < 10 || n > 4000 { return false }
+    let jp = analyze_func_jit(func, num_params)
+    if jp.max_loop_depth == 0 || jp.est_live_pressure >= 28 || jp.total_locals >= 44 {
+        return false
+    }
+
+    let code = func.code
+    let (frame_l, frame_sz) = detect_non_escaping_frame(func, sp_idx, num_params)
+    let bmap = compute_block_map(code)
+    let total_locals = jp.total_locals
+    let tl = total_locals.to_u64()
+    let written: Vec<bool> = Vec.with_capacity<bool>(tl)
+    for _ in 0..tl { written.push(false) }
+
+    let cands: Vec<LicmMemCand> = []
+    let target_ls: u64 = NO_INDEX.to_u64()
+    let target_le: u64 = 0
+
+    let i: u64 = 0
+    while i < n {
+        if code[i] == (Instr.Loop { bt: BlockType.Empty }) && bmap.match_end[i] != NO_INDEX {
+            let le = bmap.match_end[i].to_u64()
+            if le > i + 6 && le - i <= 180 {
+                // Verify innermost (no inner Loop) and inspect exits/calls/writes
+                let has_inner_loop = false
+                let has_escaping_exit = false
+                let has_call_reads = false
+                let has_call_writes = false
+                let nd: u32 = 0
+                for u in 0..tl { written[u] = false }
+                for p in (i + 1)..le {
+                    let op = code[p]
+                    match op {
+                        Instr.Loop { .. } => { has_inner_loop = true; break }
+                        Instr.Block { .. } | Instr.If { .. } => { nd += 1 }
+                        Instr.End => { if nd > 0 { nd -= 1 } }
+                        Instr.Br { depth } | Instr.BrIf { depth } => {
+                            if depth > nd { has_escaping_exit = true }
+                        }
+                        Instr.BrTable { table_idx, default_depth } => {
+                            if default_depth > nd { has_escaping_exit = true }
+                            let tbl = func.br_tables[table_idx.to_u64()]
+                            for j in 0..tbl.len() { if tbl[j] > nd { has_escaping_exit = true } }
+                        }
+                        Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } | Instr.Unreachable => {
+                            has_escaping_exit = true
+                        }
+                        Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                            if idx.to_u64() < tl { written[idx.to_u64()] = true }
+                        }
+                        Instr.Call { func_idx } => {
+                            let ce = callee_eff_of(eff_mask, func_idx)
+                            if (ce & EFF_WRITES_MEM) != 0 { has_call_writes = true }
+                            if (ce & (EFF_READS_MEM | EFF_WRITES_MEM | EFF_CALLS_IMP)) != 0 { has_call_reads = true }
+                        }
+                        Instr.CallIndirect { .. } => { has_call_writes = true; has_call_reads = true }
+                        _ => ()
+                    }
+                }
+                if !has_inner_loop {
+                    cands.clear()
+                    // Pass A: collect all invariant-base full-width load candidates & straight-line entry safety
+                    let in_entry_prefix = true
+                    let p = i + 1
+                    while p < le {
+                        let op = code[p]
+                        if load_full_info(op) is .Some((w, off, vt))
+                            && p > i + 1 && is_mem_base_leaf(code[p - 1])
+                        {
+                            let bop = code[p - 1]
+                            let bl = leaf_local_idx(bop)
+                            let base_inv = bl == NO_INDEX || (bl.to_u64() < tl && !written[bl.to_u64()])
+                            if base_inv {
+                                let loc = classify_mem_loc(bop, off, w, frame_l, frame_sz)
+                                let found: u32 = NO_INDEX
+                                for c in 0..cands.len() {
+                                    if cands[c].loc == loc && cands[c].vt == vt && cands[c].load_op == op {
+                                        found = c.to_u32()
+                                        break
+                                    }
+                                }
+                                if found != NO_INDEX {
+                                    if in_entry_prefix { cands[found.to_u64()].flags = cands[found.to_u64()].flags | 1u8 }
+                                } else if cands.len() < 8 {
+                                    cands.push(LicmMemCand {
+                                        loc, base_op: bop, load_op: op,
+                                        vt, flags: if in_entry_prefix { 1u8 } else { 0u8 },
+                                        stores: 0, reg_l: NO_INDEX
+                                    })
+                                }
+                            }
+                        }
+                        // Entry prefix stops at any control op, write, call, global.set, or trapping op!
+                        if in_entry_prefix && (is_gvn_ctrl(op) || instr_writes_memory(op)
+                            || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+                            || (op is Instr.GlobalSet { .. }) || instr_can_trap(op))
+                        {
+                            in_entry_prefix = false
+                        }
+                        p += 1
+                    }
+
+                    // Pass B: verify aliasing stores/loads & RMW store base recoverability & other traps!
+                    if !cands.is_empty() {
+                        let bb_s = i + 1
+                        let other_traps = false
+                        let p2 = i + 1
+                        while p2 < le {
+                            let op = code[p2]
+                            if is_gvn_ctrl(op) { bb_s = p2 + 1; p2 += 1; continue }
+                            if mem_store_info(op) is .Some((sw, soff)) {
+                                let bp = store_direct_base_pos(code, p2, bb_s, at)
+                                let st_loc = if bp != NO_INDEX.to_u64() {
+                                    classify_mem_loc(code[bp], soff, sw, frame_l, frame_sz)
+                                } else {
+                                    mem_loc_unknown()
+                                }
+                                let matched_exact_any = false
+                                for c in 0..cands.len() {
+                                    if (cands[c].flags & 2u8) != 0 { continue }
+                                    if !mem_locs_may_alias(cands[c].loc, st_loc) { continue }
+                                    if bp != NO_INDEX.to_u64()
+                                        && cands[c].loc == st_loc
+                                        && cands[c].base_op == code[bp]
+                                        && store_full_info(op) is .Some((_, _, svt))
+                                        && svt == cands[c].vt
+                                    {
+                                        cands[c].stores += 1
+                                        matched_exact_any = true
+                                    } else {
+                                        cands[c].flags = cands[c].flags | 2u8
+                                    }
+                                }
+                                if !matched_exact_any { other_traps = true }
+                            } else if instr_writes_memory(op) {
+                                for c in 0..cands.len() { cands[c].flags = cands[c].flags | 2u8 }
+                                other_traps = true
+                            } else if mem_load_info(op) is .Some((lw, loff)) {
+                                let ld_loc = if p2 > bb_s && is_mem_base_leaf(code[p2 - 1]) {
+                                    classify_mem_loc(code[p2 - 1], loff, lw, frame_l, frame_sz)
+                                } else {
+                                    mem_loc_unknown()
+                                }
+                                let matched_exact_any = false
+                                for c in 0..cands.len() {
+                                    if (cands[c].flags & 2u8) != 0 { continue }
+                                    if cands[c].loc == ld_loc && cands[c].load_op == op && p2 > bb_s && cands[c].base_op == code[p2 - 1] {
+                                        matched_exact_any = true
+                                    } else if mem_locs_may_alias(cands[c].loc, ld_loc) && cands[c].stores > 0 {
+                                        // Overlapping different-width read observes RMW store!
+                                        cands[c].flags = cands[c].flags | 2u8
+                                    }
+                                }
+                                if !matched_exact_any { other_traps = true }
+                            } else if instr_can_trap(op) {
+                                other_traps = true
+                            }
+                            p2 += 1
+                        }
+                        // Second check: any overlapping different-width load appearing BEFORE first store!
+                        for p3 in (i + 1)..le {
+                            if mem_load_info(code[p3]) is .Some((lw, loff)) {
+                                let ld_loc = if p3 > i + 1 && is_mem_base_leaf(code[p3 - 1]) {
+                                    classify_mem_loc(code[p3 - 1], loff, lw, frame_l, frame_sz)
+                                } else {
+                                    mem_loc_unknown()
+                                }
+                                for c in 0..cands.len() {
+                                    if (cands[c].flags & 2u8) != 0 || cands[c].stores == 0 { continue }
+                                    if !(cands[c].loc == ld_loc && cands[c].load_op == code[p3] && p3 > i + 1 && cands[c].base_op == code[p3 - 1])
+                                        && mem_locs_may_alias(cands[c].loc, ld_loc)
+                                    {
+                                        cands[c].flags = cands[c].flags | 2u8
+                                    }
+                                }
+                            }
+                        }
+
+                        // Select up to 2 profitable JIT-budgeted candidates!
+                        let picked_cnt: u32 = 0
+                        let next_loc = total_locals
+                        for c in 0..cands.len() {
+                            if picked_cnt >= 2 || next_loc >= 44 || jp.est_live_pressure + picked_cnt >= 28 { break }
+                            if (cands[c].flags & 2u8) != 0 { continue }
+                            let trap_safe_hoist = (cands[c].flags & 1u8) != 0 || tnh
+                            if !trap_safe_hoist { continue }
+                            if cands[c].stores == 0 {
+                                // Mode 1: Pure loop-invariant load hoisting!
+                                if cands[c].loc.kind == ALIAS_STACK_SLOT || !has_call_writes {
+                                    cands[c].reg_l = next_loc
+                                    next_loc += 1
+                                    picked_cnt += 1
+                                }
+                            } else {
+                                // Mode 2: Loop-invariant RMW accumulator promotion!
+                                let call_ok = cands[c].loc.kind == ALIAS_STACK_SLOT || !has_call_reads
+                                if !has_escaping_exit && call_ok && (!other_traps || tnh) {
+                                    cands[c].reg_l = next_loc
+                                    cands[c].flags = cands[c].flags | 4u8
+                                    next_loc += 1
+                                    picked_cnt += 1
+                                }
+                            }
+                        }
+                        if picked_cnt > 0 {
+                            target_ls = i
+                            target_le = le
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    if target_ls == NO_INDEX.to_u64() { return false }
+
+    // Allocate locals for picked candidates
+    for c in 0..cands.len() {
+        if cands[c].reg_l != NO_INDEX {
+            func.locals.push(cands[c].vt)
+        }
+    }
+
+    // Rewrite loop: preheader loads + in-loop local.get/local.set + post-loop RMW writebacks!
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 24)
+    let bb_s: u64 = 0
+    let p: u64 = 0
+    while p < n {
+        if p == target_ls {
+            for c in 0..cands.len() {
+                if cands[c].reg_l != NO_INDEX {
+                    out.push(cands[c].base_op)
+                    out.push(cands[c].load_op)
+                    push_lset(mut out, cands[c].reg_l)
+                }
+            }
+            out.push(code[p])
+            bb_s = out.len()
+            p += 1
+            continue
+        }
+        if p == target_le {
+            out.push(code[p])
+            for c in 0..cands.len() {
+                if cands[c].reg_l != NO_INDEX && (cands[c].flags & 4u8) != 0 {
+                    out.push(cands[c].base_op)
+                    push_lget(mut out, cands[c].reg_l)
+                    out.push(matching_store_for_load(cands[c].load_op))
+                }
+            }
+            bb_s = out.len()
+            p += 1
+            continue
+        }
+        let op = code[p]
+        if p > target_ls && p < target_le {
+            if is_gvn_ctrl(op) {
+                out.push(op)
+                bb_s = out.len()
+                p += 1
+                continue
+            }
+            // Replace promoted `<base_op>; <load_op>` -> `local.get $reg`
+            if out.len() > bb_s && is_mem_base_leaf(out[out.len() - 1]) {
+                let hit_c: u32 = NO_INDEX
+                for c in 0..cands.len() {
+                    if cands[c].reg_l != NO_INDEX
+                        && cands[c].load_op == op
+                        && cands[c].base_op == out[out.len() - 1]
+                    {
+                        hit_c = c.to_u32()
+                        break
+                    }
+                }
+                if hit_c != NO_INDEX {
+                    out[out.len() - 1] = Instr.LocalGet { idx: cands[hit_c.to_u64()].reg_l }
+                    p += 1
+                    continue
+                }
+            }
+            // Replace promoted RMW `<base_op>; <val>; <store_op>` -> `<val>; local.set $reg`!
+            if store_full_info(op) is .Some((sw, soff, svt)) {
+                let bp = store_direct_base_pos(out, out.len(), bb_s, at)
+                if bp != NO_INDEX.to_u64() {
+                    let st_loc = classify_mem_loc(out[bp], soff, sw, frame_l, frame_sz)
+                    let hit_c: u32 = NO_INDEX
+                    for c in 0..cands.len() {
+                        if cands[c].reg_l != NO_INDEX && (cands[c].flags & 4u8) != 0
+                            && cands[c].loc == st_loc
+                            && cands[c].base_op == out[bp]
+                            && cands[c].vt == svt
+                        {
+                            hit_c = c.to_u32()
+                            break
+                        }
+                    }
+                    if hit_c != NO_INDEX {
+                        out[bp] = Instr.Nop
+                        push_lset(mut out, cands[hit_c.to_u64()].reg_l)
+                        p += 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(op)
+        p += 1
+    }
+
+    let clean: Vec<Instr> = Vec.with_capacity<Instr>(out.len())
+    for k in 0..out.len() {
+        if out[k] != Instr.Nop { clean.push(out[k]) }
+    }
+    func.code = move clean
+    true
+}
+
+pub fn run_gvn_rle_dse_licm_ctx(
+    mut m: Module,
+    level: OptLevel,
+    sp_idx: u32,
+    eff_mask: Vec<u32>,
+    tnh: bool,
+) -> bool {
     let size_mode = level == OptLevel.Os || level == OptLevel.Oz
     let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let is_o3 = level == OptLevel.O3
@@ -1043,14 +1621,22 @@ pub fn pass_gvn_rle_dse_licm(mut m: Module, level: OptLevel) -> bool {
     let idx: u64 = 0
     for f in mut m.funcs {
         let fc = false
+        let np = param_counts[idx]
         if fold_range_checks_func(mut f) { fc = true }
-        if rle_dse_gvn_func(mut f, size_mode) { fc = true }
-        if speed_mode && promote_loop_fields_func(mut f, param_counts[idx], at) { fc = true }
-        if licm_func(mut f, param_counts[idx], is_o3) { fc = true }
+        if rle_dse_gvn_func(mut f, np, sp_idx, eff_mask, size_mode, tnh) { fc = true }
+        if speed_mode && licm_mem2reg_func(mut f, np, sp_idx, eff_mask, tnh, at) { fc = true }
+        if speed_mode && promote_loop_fields_func(mut f, np, eff_mask, at) { fc = true }
+        if licm_func(mut f, np, is_o3) { fc = true }
         if fc {
             any_changed = true
         }
         idx += 1
     }
     any_changed
+}
+
+pub fn pass_gvn_rle_dse_licm(mut m: Module, level: OptLevel) -> bool {
+    let sp_idx = detect_shadow_sp_global(m)
+    let eff_mask = compute_global_effects_mask(m)
+    run_gvn_rle_dse_licm_ctx(mut m, level, sp_idx, eff_mask, false)
 }

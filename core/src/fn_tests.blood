@@ -2709,3 +2709,173 @@ test "overdrive_v10_jit_cost_and_loop_liveness" {
     ])
     assert !pass_souper_dataflow(mut m_hi_scev, OptLevel.O3)
 }
+
+test "overdrive_v11_alias_memoryssa_licm" {
+    // 1. Disjoint Base+Offset Alias Analysis unit checks
+    assert !mem_locs_may_alias(mem_loc_same_base(0, 0, 4), mem_loc_same_base(0, 4, 4))
+    assert mem_locs_may_alias(mem_loc_same_base(0, 0, 4), mem_loc_same_base(0, 2, 4))
+    assert mem_locs_may_alias(mem_loc_same_base(0, 0, 4), mem_loc_same_base(1, 4, 4))
+    assert !mem_locs_may_alias(mem_loc_stack(0, 4), mem_loc_same_base(0, 0, 4))
+    assert !mem_locs_may_alias(mem_loc_stack(0, 4), mem_loc_unknown())
+    assert !mem_locs_may_alias(mem_loc_stack(0, 4), mem_loc_stack(4, 4))
+    assert mem_locs_may_alias(mem_loc_stack(0, 8), mem_loc_stack(4, 4))
+    assert !mem_locs_may_alias(mem_loc_const(100, 4), mem_loc_const(104, 4))
+    assert mem_locs_may_alias(mem_loc_const(100, 4), mem_loc_const(102, 4))
+    assert !mem_locs_may_alias(mem_loc_rodata(64, 4), mem_loc_unknown())
+    assert mem_loc_survives_call(mem_loc_same_base(0, 0, 4), EFF_READS_MEM)
+    assert !mem_loc_survives_call(mem_loc_same_base(0, 0, 4), EFF_WRITES_MEM)
+    assert mem_loc_survives_call(mem_loc_stack(0, 4), EFF_WRITES_MEM)
+
+    // 2. Cross-Block Dominator MemorySSA STLF across `If/Else/End` diamond with disjoint store & read-only call!
+    let m_dia = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 42 },
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 99 },
+        Instr.I32Store { align: 2, offset: 4 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 },
+        Instr.Call { func_idx: 1 },
+        Instr.Drop,
+        Instr.End,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.End,
+    ])
+    m_dia.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m_dia.funcs.push(FuncBody {
+        type_idx: 1, locals: [],
+        code: [Instr.LocalGet { idx: 0 }, Instr.I32Load { align: 2, offset: 4 }, Instr.End],
+        br_tables: [], v128_consts: [], simd_mem: [], select_types: []
+    })
+    let eff_dia = compute_global_effects_mask(m_dia)
+    assert (eff_dia[1] & EFF_WRITES_MEM) == 0u32
+    assert pass_gvn_rle_dse_licm_with_ctx(mut m_dia, OptLevel.O3, NO_INDEX, eff_dia, false)
+    let has_load0 = for op in m_dia.funcs[0].code {
+        if op == (Instr.I32Load { align: 2, offset: 0 }) { break true }
+    } else { false }
+    assert !has_load0
+
+    // 3. Soundness (Negative): Unknown pointer `$q` store inside `If` MUST kill `(p, 0)` after `End`,
+    //    while `Else` arm STILL sees pre-`If` value `7`!
+    let m_alias = make_test_module([ValType.I32, ValType.I32, ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 7 },
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 2 },
+        Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Const { v: 88 },
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.LocalSet { idx: 3 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 3 },
+        Instr.I32Add,
+        Instr.End,
+    ])
+    assert pass_gvn_rle_dse_licm_with_ctx(mut m_alias, OptLevel.O3, NO_INDEX, [], false)
+    let loads_left: u32 = 0
+    for op in m_alias.funcs[0].code {
+        if op == (Instr.I32Load { align: 2, offset: 0 }) { loads_left += 1 }
+    }
+    // `Else` load forwarded to `7`; post-`End` load MUST remain (`loads_left == 1`)!
+    assert loads_left == 1
+
+    // 4. Cross-Block Sound DSE:
+    //    (a) Positive: store (p,0)=1; if (c) { local.set 2 = 5 } end; store (p,0)=2 -> deletes store 1!
+    let m_dse_ok = make_test_module([ValType.I32, ValType.I32], [], [ValType.I32], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.If { bt: BlockType.Empty },
+        Instr.I32Const { v: 5 }, Instr.LocalSet { idx: 2 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 2 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.End,
+    ])
+    assert pass_gvn_rle_dse_licm_with_ctx(mut m_dse_ok, OptLevel.O3, NO_INDEX, [], false)
+    let st_ok_cnt: u32 = 0
+    for op in m_dse_ok.funcs[0].code {
+        if op is Instr.I32Store { .. } { st_ok_cnt += 1 }
+    }
+    assert st_ok_cnt == 1
+
+    //    (b) Negative: conditional store inside `If` MUST NOT DSE outer store!
+    let m_dse_no = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 2 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    let _ = pass_gvn_rle_dse_licm_with_ctx(mut m_dse_no, OptLevel.O3, NO_INDEX, [], false)
+    let st_no_cnt: u32 = 0
+    for op in m_dse_no.funcs[0].code {
+        if op is Instr.I32Store { .. } { st_no_cnt += 1 }
+    }
+    assert st_no_cnt == 2
+
+    // 5. LICM-Mem2Reg: Loop-Invariant RMW Accumulator Promotion (`*p += i`, single-exit loop)!
+    let m_rmw = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Add,
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Const { v: -1 },
+        Instr.I32Add,
+        Instr.LocalTee { idx: 1 },
+        Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_gvn_rle_dse_licm_with_ctx(mut m_rmw, OptLevel.O3, NO_INDEX, [], false)
+    // Preheader has `i32.load 0` BEFORE `Loop`, loop body has 0 loads & 0 stores, post-loop has `i32.store 0`!
+    let lp_pos: u64 = 0
+    let end_pos: u64 = 0
+    for k in 0..m_rmw.funcs[0].code.len() {
+        if m_rmw.funcs[0].code[k] is Instr.Loop { .. } { lp_pos = k }
+        else if m_rmw.funcs[0].code[k] == Instr.End && lp_pos > 0 && end_pos == 0 { end_pos = k }
+    }
+    assert lp_pos >= 3 && end_pos > lp_pos
+    let mem_in_loop: u32 = 0
+    for k in (lp_pos + 1)..end_pos {
+        if (m_rmw.funcs[0].code[k] is Instr.I32Load { .. }) || (m_rmw.funcs[0].code[k] is Instr.I32Store { .. }) {
+            mem_in_loop += 1
+        }
+    }
+    assert mem_in_loop == 0
+    // Idempotency: second call returns false!
+    assert !pass_gvn_rle_dse_licm_with_ctx(mut m_rmw, OptLevel.O3, NO_INDEX, [], false)
+
+    // 6. LICM-Mem2Reg Negative Soundness: aliasing store to unknown `$q` inside loop MUST block promotion!
+    let m_rmw_no = make_test_module([ValType.I32, ValType.I32, ValType.I32], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 2 },
+        Instr.I32Add,
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Const { v: 1 },
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 2 },
+        Instr.I32Const { v: -1 },
+        Instr.I32Add,
+        Instr.LocalTee { idx: 2 },
+        Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert !pass_gvn_rle_dse_licm_with_ctx(mut m_rmw_no, OptLevel.O3, NO_INDEX, [], false)
+}

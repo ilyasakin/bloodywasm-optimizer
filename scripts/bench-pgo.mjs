@@ -437,7 +437,9 @@ function runBloodpdfDogfoodSuite(optWasmPath, workDir, tag) {
     if (headShow.status === 0 && headShow.stdout) src = headShow.stdout;
   }
   const sdkIndexUrl = pathToFileURL('/Users/ilyasakin/development/bloodpdf/sdk/js/index.mjs').href;
+  const origTestUrl = pathToFileURL(origTestPath).href;
   src = src.replace("from './index.mjs';", `from '${sdkIndexUrl}';`);
+  src = src.replaceAll('import.meta.url', JSON.stringify(origTestUrl));
   src = src.replace(
     "const repoRoot = resolve(__dirname, '..', '..');",
     "const repoRoot = '/Users/ilyasakin/development/bloodpdf';",
