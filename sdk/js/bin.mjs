@@ -6,7 +6,7 @@
  * 100% wasm-opt-compatible flags and SHA-256 bit-identical output to the native CLI.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createOptimizer, BloodyWasmOptimizerError } from './index.mjs';
+import { createOptimizer, BloodyWasmOptimizerError, unpackWire } from './index.mjs';
 
 const CLI_VERSION = '2.0.0';
 
@@ -39,6 +39,8 @@ function printUsage() {
       `                              Opt-in aggressive speed mode assuming traps never fire\n` +
       `  --pgo-instrument            Emit zero-import Auto-PGO instrumented .wasm\n` +
       `  --pgo-use <profile.bwo-pgo> Optimize using a collected .bwo-pgo runtime profile\n` +
+      `  --pack-wire                 Losslessly pack .wasm into BWASM v1 columnar wire format\n` +
+      `  --unpack-wire               Losslessly unpack BWASM v1 wire container back to .wasm\n` +
       `  --enable-simd, --enable-bulk-memory, --enable-sign-ext,\n` +
       `  --enable-nontrapping-float-to-int, --enable-multivalue,\n` +
       `  --enable-reference-types, --enable-mutable-globals, --all-features\n` +
@@ -67,6 +69,9 @@ function parseArgs(argv) {
     trapsNeverHappen: false,
     pgoInstrument: false,
     pgoUsePath: null,
+    packWire: false,
+    unpackWire: false,
+    hasExplicitOpt: false,
     printPasses: false,
     showStats: false,
     jsonOutput: false,
@@ -86,41 +91,62 @@ function parseArgs(argv) {
       return opts;
     } else if (a === '-O0') {
       opts.level = 'O0';
+      opts.hasExplicitOpt = true;
     } else if (a === '-O1') {
       opts.level = 'O1';
+      opts.hasExplicitOpt = true;
     } else if (a === '-O2' || a === '-O') {
       opts.level = 'O2';
+      opts.hasExplicitOpt = true;
     } else if (a === '-O3') {
       opts.level = 'O3';
+      opts.hasExplicitOpt = true;
     } else if (a === '-Os') {
       opts.level = 'Os';
+      opts.hasExplicitOpt = true;
     } else if (a === '-Oz') {
       opts.level = 'Oz';
+      opts.hasExplicitOpt = true;
     } else if (a === '--converge') {
       opts.converge = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--strip-debug' || a === '-g0') {
       opts.stripDebug = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--keep-debug' || a === '-g') {
       opts.stripDebug = false;
+      opts.hasExplicitOpt = true;
     } else if (a === '--strip-producers') {
       opts.stripProducers = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--strip-target-features') {
       opts.stripTargetFeatures = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--optimize-for-wire') {
       opts.optimizeForWire = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--enable-tail-call') {
       opts.enableTailCall = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--traps-never-happen' || a === '--assume-no-traps') {
       opts.trapsNeverHappen = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--pgo-instrument') {
       opts.pgoInstrument = true;
+      opts.hasExplicitOpt = true;
     } else if (a === '--pgo-use') {
       if (i + 1 >= argv.length) {
         throw new Error(`missing profile path after '${a}'`);
       }
       opts.pgoUsePath = argv[++i];
+      opts.hasExplicitOpt = true;
     } else if (a.startsWith('--pgo-use=')) {
       opts.pgoUsePath = a.slice('--pgo-use='.length);
+      opts.hasExplicitOpt = true;
+    } else if (a === '--pack-wire') {
+      opts.packWire = true;
+    } else if (a === '--unpack-wire') {
+      opts.unpackWire = true;
     } else if (a === '--print-passes') {
       opts.printPasses = true;
     } else if (a === '--stats') {
@@ -237,6 +263,13 @@ async function main() {
     process.exit(0);
   }
 
+  if (cli.packWire && cli.unpackWire) {
+    process.stderr.write(
+      `bloodywasm-optimizer: error: cannot combine '--pack-wire' and '--unpack-wire'\n`
+    );
+    process.exit(2);
+  }
+
   if (!cli.inputPath) {
     process.stderr.write(
       `bloodywasm-optimizer: error: missing <input.wasm> (or '-' for stdin)\n`
@@ -257,6 +290,24 @@ async function main() {
   if (inputBytes.byteLength === 0) {
     process.stderr.write(`bloodywasm-optimizer: error: input Wasm is empty\n`);
     process.exit(1);
+  }
+
+  if (cli.unpackWire) {
+    const unpacked = unpackWire(inputBytes);
+    if (cli.outputPath !== null) {
+      if (cli.outputPath === '-') {
+        process.stdout.write(unpacked);
+      } else {
+        writeFileSync(cli.outputPath, unpacked);
+      }
+    }
+    if (cli.showStats) {
+      const out = cli.outputPath === '-' ? process.stderr : process.stdout;
+      out.write(
+        `bloodywasm-optimizer --unpack-wire: ${inputBytes.byteLength} B -> ${unpacked.byteLength} B\n`
+      );
+    }
+    return;
   }
 
   let pgoProfileBytes;
@@ -284,6 +335,24 @@ async function main() {
       return;
     }
 
+    if (cli.packWire && !cli.hasExplicitOpt) {
+      const packed = optimizer.packWire(inputBytes);
+      if (cli.outputPath !== null) {
+        if (cli.outputPath === '-') {
+          process.stdout.write(packed);
+        } else {
+          writeFileSync(cli.outputPath, packed);
+        }
+      }
+      if (cli.showStats) {
+        const out = cli.outputPath === '-' ? process.stderr : process.stdout;
+        out.write(
+          `bloodywasm-optimizer --pack-wire: ${inputBytes.byteLength} B -> ${packed.byteLength} B\n`
+        );
+      }
+      return;
+    }
+
     const result = optimizer.optimize(inputBytes, {
       level: cli.level,
       converge: cli.converge,
@@ -298,13 +367,15 @@ async function main() {
       emitWat: cli.emitWat,
     });
 
+    const finalBytes = cli.packWire ? optimizer.packWire(result.bytes) : result.bytes;
+
     let wroteBinaryToStdout = false;
     if (cli.outputPath !== null) {
       if (cli.outputPath === '-') {
         wroteBinaryToStdout = true;
-        process.stdout.write(result.bytes);
+        process.stdout.write(finalBytes);
       } else {
-        writeFileSync(cli.outputPath, result.bytes);
+        writeFileSync(cli.outputPath, finalBytes);
       }
     }
 

@@ -137,6 +137,7 @@ priv enum PassId {
     MemPack
     Reorder
     WireCluster
+    WireAlign
     PgoInstrument
 }
 
@@ -183,9 +184,10 @@ priv fn pass_id_name(id: PassId, is_post: bool) -> str {
         PassId.MemPack => 31
         PassId.Reorder => 32
         PassId.WireCluster => 33
-        PassId.PgoInstrument => 34
+        PassId.WireAlign => 34
+        PassId.PgoInstrument => 35
     }
-    let tbl = "strip-custom|simplify-globals|module-dce|gufa-global-effects|devirt-rodata-ipsccp|ip-souper-global-scalarize|tail-recursion-elim|sret-scalarize|traps-never-happen|vacuum-dce-tnh|escape-sra|mem2reg|vacuum-dce|souper-dataflow|aegraph|precompute-peephole|simplify-control-flow|simplify-locals|bce-fusion|loop-sroa-simd|gvn-rle-dse-licm|tree-slp-vectorize|coalesce-reorder-locals|dedup-types|dae|hot-cold-split|inlining|inlining-post-devirt|icf|cross-func-outlining|tail-call-opt|memory-packing|reorder-funcs-globals|wire-cluster|pgo-instrument"
+    let tbl = "strip-custom|simplify-globals|module-dce|gufa-global-effects|devirt-rodata-ipsccp|ip-souper-global-scalarize|tail-recursion-elim|sret-scalarize|traps-never-happen|vacuum-dce-tnh|escape-sra|mem2reg|vacuum-dce|souper-dataflow|aegraph|precompute-peephole|simplify-control-flow|simplify-locals|bce-fusion|loop-sroa-simd|gvn-rle-dse-licm|tree-slp-vectorize|coalesce-reorder-locals|dedup-types|dae|hot-cold-split|inlining|inlining-post-devirt|icf|cross-func-outlining|tail-call-opt|memory-packing|reorder-funcs-globals|wire-cluster|wire-align-canon|pgo-instrument"
     let base = pipe_token_str(tbl, idx)
     if is_post { "$base-post" } else { base }
 }
@@ -244,13 +246,14 @@ priv fn exec_pass(
         PassId.DedupTypes => pass_dedup_types(mut m)
         PassId.Dae => pass_dae(mut m)
         PassId.HotCold => pass_hot_cold_with_pgo(mut m, lvl, pgo)
-        PassId.Inline | PassId.InlinePostDevirt => pass_inlining_with_pgo(mut m, lvl, pgo)
+        PassId.Inline | PassId.InlinePostDevirt => pass_inlining_opts(mut m, opts, pgo)
         PassId.Icf => pass_icf_with_level(mut m, lvl)
-        PassId.Outline => pass_cross_func_outlining(mut m, lvl)
+        PassId.Outline => pass_cross_func_outlining_opts(mut m, opts)
         PassId.TailCall => pass_tail_call_opt(mut m, opts)
         PassId.MemPack => pass_memory_packing(mut m)
         PassId.Reorder => pass_reorder_funcs_globals(mut m)
         PassId.WireCluster => pass_wire_cluster_with_pgo(mut m, opts, pgo)
+        PassId.WireAlign => pass_canonicalize_memarg_align(mut m)
         PassId.PgoInstrument => pass_pgo_instrument(mut m)
     }
     let before = st.cur_bytes
@@ -498,9 +501,12 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
             }
         }
 
-        // Final layout passes run ONCE after convergence stabilizes:
-        //   reorder-funcs-globals + wire-cluster (BOLT HFSort/C3/HFSort+ in -O2/-O3; hybrid C3 <128 + SimHash >=128 + cold-tail in -Os/-Oz)
+        // Final layout & wire passes run ONCE after convergence stabilizes:
+        //   wire-align-canon (strictly --optimize-for-wire) + reorder-funcs-globals + wire-cluster
         let lvl = options.level
+        if options.optimize_for_wire && lvl != OptLevel.O0 {
+            let _ = exec_pass(mut m, options, pgo, mut st, PassId.WireAlign, false)
+        }
         if lvl != OptLevel.O0 && lvl != OptLevel.O1 {
             let _ = exec_pass(mut m, options, pgo, mut st, PassId.Reorder, false)
             let _ = exec_pass(mut m, options, pgo, mut st, PassId.WireCluster, false)

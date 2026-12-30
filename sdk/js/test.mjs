@@ -22,14 +22,20 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
+
 import {
   BloodyWasmOptimizer,
   BloodyWasmOptimizerError,
   OPTIMIZATION_LEVELS,
   createOptimizer,
   inspectWasm,
+  isWireWasm,
   optimizeWasm,
+  packWire,
   readPgoProfile,
+  unpackWire,
+  unpackWireWasm,
 } from './index.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -590,7 +596,9 @@ async function main() {
       help.includes('--traps-never-happen') &&
         help.includes('--optimize-for-wire') &&
         help.includes('--pgo-instrument') &&
-        help.includes('--pgo-use')
+        help.includes('--pgo-use') &&
+        help.includes('--pack-wire') &&
+        help.includes('--unpack-wire')
     );
 
     const workDir = mkdtempSync(join(tmpdir(), 'bwo-bin-test-'));
@@ -761,6 +769,110 @@ async function main() {
         sha256(pgoOpt.bytes),
         'CLI --pgo-use must be SHA-256 identical to SDK pgoProfile'
       );
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  await test('Track B BWASM v1 columnar wire codec: pure-JS unpackWire === Wasm === CLI SHA-256 bit-exact', async () => {
+    // 1. Sample Wasm roundtrip (pure-JS zero-Wasm unpackWire + Wasm unpackWireWasm)
+    assert.equal(isWireWasm(sampleWasm), false);
+    const samplePacked = await packWire(sampleWasm);
+    assert.equal(isWireWasm(samplePacked), true, 'Packed bytes must carry BWASM\\x01 header');
+    const sampleUnpackedJs = unpackWire(samplePacked);
+    const sampleUnpackedWasm = await unpackWireWasm(samplePacked);
+    assert.equal(
+      sha256(sampleUnpackedJs),
+      sha256(sampleWasm),
+      'Pure-JS unpackWire(packWire(sample)) must be SHA-256 bit-identical'
+    );
+    assert.equal(
+      sha256(sampleUnpackedWasm),
+      sha256(sampleWasm),
+      'Wasm unpackWireWasm(packWire(sample)) must be SHA-256 bit-identical'
+    );
+
+    // 2. Full self-hosted ~630KB optimizer.wasm roundtrip + real Gzip-9 & Brotli-11 savings
+    const selfPacked = opt.packWire(optimizerWasmBytes);
+    assert.equal(isWireWasm(selfPacked), true);
+    const selfUnpackedJs = unpackWire(selfPacked);
+    const selfUnpackedWasm = opt.unpackWireWasm(selfPacked);
+    assert.equal(
+      sha256(selfUnpackedJs),
+      sha256(optimizerWasmBytes),
+      'Pure-JS unpackWire(packWire(bloodywasm-optimizer.wasm)) must be SHA-256 bit-identical'
+    );
+    assert.equal(
+      sha256(selfUnpackedWasm),
+      sha256(optimizerWasmBytes),
+      'Wasm unpackWireWasm(packWire(bloodywasm-optimizer.wasm)) must be SHA-256 bit-identical'
+    );
+    const wasmGz = gzipSync(optimizerWasmBytes, { level: 9 }).byteLength;
+    const wireGz = gzipSync(selfPacked, { level: 9 }).byteLength;
+    const wasmBr = brotliCompressSync(optimizerWasmBytes, {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
+    }).byteLength;
+    const wireBr = brotliCompressSync(selfPacked, {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
+    }).byteLength;
+    assert.ok(wireGz < wasmGz, `Expected .bwasm gzip-9 (${wireGz}) < .wasm gzip-9 (${wasmGz})`);
+    assert.ok(wireBr < wasmBr, `Expected .bwasm brotli-11 (${wireBr}) < .wasm brotli-11 (${wasmBr})`);
+
+    // 3. Reject invalid BWASM containers cleanly in both pure-JS and Wasm unpackers
+    assert.throws(() => unpackWire(new Uint8Array([0, 1, 2, 3, 4, 5, 6])), /BWASM/);
+    assert.throws(
+      () => opt.unpackWireWasm(new Uint8Array([0, 1, 2, 3, 4, 5, 6])),
+      (err) => err instanceof BloodyWasmOptimizerError
+    );
+
+    // 4. npx CLI --pack-wire / --unpack-wire (standalone & combined -Oz --converge --pack-wire)
+    const workDir = mkdtempSync(join(tmpdir(), 'bwo-wire-cli-'));
+    try {
+      const inPath = join(workDir, 'sample.wasm');
+      const bwPath = join(workDir, 'sample.bwasm');
+      const unpPath = join(workDir, 'sample.unpacked.wasm');
+      const optBwPath = join(workDir, 'sample.oz.bwasm');
+      writeFileSync(inPath, sampleWasm);
+
+      execFileSync(process.execPath, [binCliPath, '--pack-wire', inPath, '-o', bwPath]);
+      const cliPacked = new Uint8Array(readFileSync(bwPath));
+      assert.equal(sha256(cliPacked), sha256(samplePacked), 'CLI --pack-wire must match SDK SHA-256');
+
+      execFileSync(process.execPath, [binCliPath, '--unpack-wire', bwPath, '-o', unpPath]);
+      const cliUnpacked = new Uint8Array(readFileSync(unpPath));
+      assert.equal(sha256(cliUnpacked), sha256(sampleWasm), 'CLI --unpack-wire must be SHA-256 exact');
+
+      execFileSync(process.execPath, [
+        binCliPath,
+        inPath,
+        '-Oz',
+        '--converge',
+        '--pack-wire',
+        '-o',
+        optBwPath,
+      ]);
+      const optBw = new Uint8Array(readFileSync(optBwPath));
+      assert.equal(isWireWasm(optBw), true);
+      const optUnpacked = unpackWire(optBw);
+      assert.ok(WebAssembly.validate(optUnpacked), 'Unpacked -Oz --pack-wire output must validate');
+
+      if (existsSync(distCliPath)) {
+        const nativeBwPath = join(workDir, 'native.oz.bwasm');
+        execFileSync(distCliPath, [
+          inPath,
+          '-Oz',
+          '--converge',
+          '--pack-wire',
+          '-o',
+          nativeBwPath,
+        ]);
+        const nativeBw = new Uint8Array(readFileSync(nativeBwPath));
+        assert.equal(
+          sha256(optBw),
+          sha256(nativeBw),
+          'npx CLI --pack-wire output must be SHA-256 bit-identical to native CLI'
+        );
+      }
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

@@ -1,203 +1,57 @@
 namespace bloodywasm_opt
 
 // ============================================================================
-// Weapon 5: SimHash + Call-Graph Brotli-11 Wire Clustering
-// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+// Overdrive v15.0: 4-Gram Jaccard Greedy TSP Wire Layout (-Os / -Oz / --optimize-for-wire)
+//                  + Meta BOLT HFSort/C3/HFSort+ Call-Chain Layout (-O2 / -O3)
+// Pure Blood (caps: []), Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
 //
-// Places structurally similar functions adjacent to one another inside
-// Brotli's LZ77 sliding window:
-//   - In `-Os`/`-Oz`: leaves hot functions at indices < 128 untouched
-//     (preserving 100% of 1-byte LEB128 raw savings!) and clusters all
-//     remaining defined functions (>= 128) by 64-bit opcode-bigram SimHash
-//     + direct call-graph locality!
-//   - Under `--optimize-for-wire`: clusters ALL defined functions for maximum
-//     compressed wire-size reduction!
+// Track A Layout Modes:
+//   - Default `-Os`/`-Oz`: freezes Band 1 (`0..127` 1-byte LEB128 hot prefix ->
+//     0 raw bytes lost!) and orders Band 2 (`128..N-1`) via 4-Gram Jaccard
+//     Greedy Nearest-Neighbor TSP backed by a flat `Vec<u32>` inverted index!
+//   - `--optimize-for-wire`: runs whole-module `0..N-1` 4-Gram Jaccard TSP for
+//     maximum Brotli-11 & Gzip-9 wire compression!
+//   - `-O2`/`-O3`: Meta BOLT HFSort/C3/HFSort+ call-chain layout + cold-tail.
 // ============================================================================
 
-priv fn wire_op_bucket(op: Instr) -> u64 {
-    let (mb, _, _) = memarg_opcode_info(op)
-    if mb != 0xFFu8 {
-        if mb <= 0x2Bu8 { return (mb - 0x28u8).to_u64() + 23 }
-        if mb <= 0x2Du8 { return 27 }
-        if mb <= 0x2Fu8 { return 28 }
-        if mb <= 0x33u8 { return 29 }
-        if mb <= 0x35u8 { return 30 }
-        if mb <= 0x39u8 { return (mb - 0x36u8).to_u64() + 31 }
-        if mb <= 0x3Bu8 { return 35 }
-        return 36
-    }
+priv const TSP_BUCKETS: u64 = 65536
+priv const TSP_MASK: u32 = 65535u32
+priv const TSP_BUCKET_CAP: u8 = 128u8
+priv const TSP_MIN_JACCARD: u32 = 500u32
+
+priv fn tsp_instr_tok(op: Instr) -> u32 {
+    let sb = simple_opcode_byte(op)
+    if sb != 0xFFu8 { return sb.to_u32() }
+    let (mb, _, offset) = memarg_opcode_info(op)
+    if mb != 0xFFu8 { return (mb.to_u32() << 16) | (offset & 0xFFFFu32) }
+    let (ub, uimm) = u32_imm_opcode_info(op)
+    if ub != 0xFFu8 { return (ub.to_u32() << 16) | (uimm & 0xFFFFu32) }
+    let (fcs, _, _, _) = fc_opcode_info(op)
+    if fcs != 0xFFu8 { return 0xFC00_0000u32 | fcs.to_u32() }
     match op {
-        Instr.Unreachable => 1
-        Instr.Nop => 2
-        Instr.Block { .. } => 3
-        Instr.Loop { .. } => 4
-        Instr.If { .. } => 5
-        Instr.Else => 6
-        Instr.End => 7
-        Instr.Br { .. } => 8
-        Instr.BrIf { .. } => 9
-        Instr.BrTable { .. } => 10
-        Instr.Return => 11
-        Instr.Call { .. } => 12
-        Instr.CallIndirect { .. } => 13
-        Instr.ReturnCall { .. } => 14
-        Instr.ReturnCallIndirect { .. } => 15
-        Instr.Drop => 16
-        Instr.Select | Instr.SelectTyped { .. } => 17
-        Instr.LocalGet { .. } => 18
-        Instr.LocalSet { .. } => 19
-        Instr.LocalTee { .. } => 20
-        Instr.GlobalGet { .. } => 21
-        Instr.GlobalSet { .. } => 22
-        Instr.I32Const { .. } => 37
-        Instr.I64Const { .. } => 38
-        Instr.F32Const { .. } => 39
-        Instr.F64Const { .. } => 40
-        Instr.I32Add => 41
-        Instr.I32Sub => 42
-        Instr.I32Mul => 43
-        Instr.I64Add => 44
-        Instr.I64Sub => 45
-        Instr.I64Mul => 46
-        Instr.F32Add | Instr.F32Mul => 47
-        Instr.F64Add | Instr.F64Mul => 48
-        Instr.SimdOp { .. } => 49
-        Instr.SimdConst { .. } => 50
-        Instr.SimdLane { .. } => 51
-        Instr.SimdMem { .. } | Instr.SimdMemLane { .. } => 52
-        Instr.MemoryCopy { .. } => 53
-        Instr.MemoryFill { .. } => 54
-        _ => 55
+        Instr.Block { .. } => 0x0200_0000u32
+        Instr.Loop { .. } => 0x0300_0000u32
+        Instr.If { .. } => 0x0400_0000u32
+        Instr.I32Const { v } => 0x4100_0000u32 | (v.to_u32() & 0xFFFFu32)
+        Instr.I64Const { v } => 0x4200_0000u32 | (v.to_u64().to_u32() & 0xFFFFu32)
+        Instr.F32Const { bits } => 0x4300_0000u32 | (bits & 0xFFFFu32)
+        Instr.F64Const { bits } => 0x4400_0000u32 | ((bits >> 48).to_u32() & 0xFFFFu32)
+        Instr.CallIndirect { type_idx, .. } => 0x1100_0000u32 | (type_idx & 0xFFFFu32)
+        Instr.SimdOp { sub } => 0xFD00_0000u32 | (sub & 0xFFFFu32)
+        Instr.SimdMem { sub, .. } => 0xFE00_0000u32 | (sub & 0xFFFFu32)
+        _ => 0xFF00_0000u32
     }
 }
 
 @overflow(wrap)
-priv fn simhash_mix_feature(mut acc: Vec<i32>, feat: u64, weight: i32) {
-    // SplitMix64 avalanche for uniform 64-bit feature projection
-    let z = feat + 0x9E37_79B9_7F4A_7C15
-    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
-    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
-    let h = z ^ (z >> 31)
-    for bit in 0..64u64 {
-        if ((h >> bit) & 1) != 0 {
-            acc[bit] = acc[bit] + weight
-        } else {
-            acc[bit] = acc[bit] - weight
-        }
-    }
+priv fn tsp_hash4(a: u32, b: u32, c: u32, d: u32) -> u32 {
+    let h: u32 = 2166136261u32
+    h = (h ^ a) * 16777619u32
+    h = (h ^ b) * 16777619u32
+    h = (h ^ c) * 16777619u32
+    h = (h ^ d) * 16777619u32
+    h ^ (h >> 16)
 }
-
-@derive(Copy)
-priv struct WireSig {
-    simhash: u64
-    callee0: u32
-    callee1: u32
-    callee2: u32
-    callee3: u32
-    size_bucket: u8
-}
-
-priv fn compute_wire_sig(f: FuncBody, num_imp: u32, n_funcs: u64) -> WireSig {
-    let acc: Vec<i32> = Vec.with_capacity<i32>(64)
-    for _ in 0..64 { acc.push(0) }
-
-    let code = f.code
-    let clen = code.len()
-    let prev: u64 = 0
-    let c0: u32 = NO_INDEX
-    let c1: u32 = NO_INDEX
-    let c2: u32 = NO_INDEX
-    let c3: u32 = NO_INDEX
-
-    // Sample up to 256 instructions per function for O(1)-bounded SimHash speed
-    let stride: u64 = if clen > 512 { clen / 256 } else { 1 }
-    let i: u64 = 0
-    while i < clen {
-        let op = code[i]
-        let b = wire_op_bucket(op)
-        let bigram = (prev << 8) | b
-        simhash_mix_feature(mut acc, bigram, 1)
-        match op {
-            Instr.Call { func_idx } => {
-                simhash_mix_feature(mut acc, 0x1000_0000u64 | func_idx.to_u64(), 4)
-                if func_idx >= num_imp {
-                    let di = func_idx - num_imp
-                    if di.to_u64() < n_funcs {
-                        if c0 == NO_INDEX { c0 = di }
-                        else if c1 == NO_INDEX && c0 != di { c1 = di }
-                        else if c2 == NO_INDEX && c0 != di && c1 != di { c2 = di }
-                        else if c3 == NO_INDEX && c0 != di && c1 != di && c2 != di { c3 = di }
-                    }
-                }
-            }
-            Instr.I32Const { v } => {
-                if v > 63 || v < -64 {
-                    simhash_mix_feature(mut acc, 0x5000_0000u64 | v.to_u32().to_u64(), 2)
-                }
-            }
-            Instr.I64Const { v } => {
-                if v > 63 || v < -64 {
-                    simhash_mix_feature(mut acc, 0x6000_0000u64 ^ v.to_u64(), 2)
-                }
-            }
-            Instr.SimdMem { aux_idx, .. } => {
-                if aux_idx.to_u64() < f.simd_mem.len() {
-                    simhash_mix_feature(mut acc, 0x3800_0000u64 | f.simd_mem[aux_idx.to_u64()].offset.to_u64(), 2)
-                }
-            }
-            _ => {
-                let (mb, _, offset) = memarg_opcode_info(op)
-                if mb != 0xFFu8 {
-                    let w: i32 = if mb <= 0x2Bu8 || (mb >= 0x36u8 && mb <= 0x39u8) { 2 } else { 1 }
-                    simhash_mix_feature(mut acc, 0x2000_0000u64 | (mb.to_u64() << 20) | offset.to_u64(), w)
-                }
-            }
-        }
-        prev = b
-        i += stride
-    }
-
-    // Mix function signature type_idx (weight 1)
-    simhash_mix_feature(mut acc, 0x4000_0000u64 | f.type_idx.to_u64(), 1)
-
-    let sig: u64 = 0
-    for bit in 0..64u64 {
-        if acc[bit] >= 0 {
-            sig = sig | (1u64 << bit)
-        }
-    }
-
-    let sb: u8 = if clen < 24 { 0 } else if clen < 80 { 1 } else if clen < 250 { 2 } else { 3 }
-    WireSig { simhash: sig, callee0: c0, callee1: c1, callee2: c2, callee3: c3, size_bucket: sb }
-}
-
-priv fn wire_distance(a: WireSig, b: WireSig, idx_a: u32, idx_b: u32) -> u32 {
-    let dist = std.u64.popcount(a.simhash ^ b.simhash).to_u32()
-    // Call-graph adjacency bonus (direct caller <-> callee share constants/types/structures)
-    let call_linked = a.callee0 == idx_b || a.callee1 == idx_b || a.callee2 == idx_b || a.callee3 == idx_b
-        || b.callee0 == idx_a || b.callee1 == idx_a || b.callee2 == idx_a || b.callee3 == idx_a
-    if call_linked {
-        if dist > 7 { dist -= 7 } else { dist = 0 }
-    }
-    if a.size_bucket == b.size_bucket && dist > 1 {
-        dist -= 1
-    }
-    dist
-}
-
-// ============================================================================
-// Weapon V6-7b: Meta BOLT HFSort/C3 Call-Chain Function Layout (-O2/-O3)
-//               + Hybrid SimHash + Cold-Tail Wire Layout (-Os/-Oz)
-//
-// Static loop-depth-weighted call graph (edge_weight = 1 << min(loop_depth, 4)):
-//   - Detects cold noreturn trap / split functions (ends in Unreachable, no Return)
-//     and parks them strictly at the module's cold tail!
-//   - In `-O2`/`-O3`: runs Meta BOLT HFSort/C3 greedy call-chain clustering
-//     (MinArcProbability = 0.1, CallerDegradeFactor = 8, MaxClusterSize = 32 KiB)
-//     to pack hot caller -> callee chains adjacent for L1 I-cache locality!
-//   - In `-Os`/`-Oz`: preserves < 128 1-byte LEB128 hot prefix, clusters >= 128
-//     with boundary-only SimHash, and groups cold tail functions together!
-// ============================================================================
 
 priv fn wire_detect_cold_funcs(m: Module) -> Vec<bool> {
     let n = m.funcs.len()
@@ -252,7 +106,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
     let is_cold = wire_detect_cold_funcs(m)
     let has_pgo = !pgo.func_counts.is_empty()
 
-    // Static loop-depth-weighted call graph (upgraded to BOLT HFSort+ with real PGO counts!)
     let sizes: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let samples: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let best_pred: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
@@ -269,7 +122,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
                 is_cold[di] = true
                 samples.push(0)
             } else {
-                // Clamp PGO count to avoid u64 overflow in density arithmetic
                 let capped = if fc > 1_000_000_000u64 { 1_000_000_000u64 } else { fc }
                 samples.push(capped)
             }
@@ -281,7 +133,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
         best_pred_w.push(0)
     }
 
-    // Per-caller weighted edge aggregation (small temporary map per caller)
     let loop_stk: Vec<bool> = []
     let cal_dsts: Vec<u32> = []
     let cal_wts: Vec<u64> = []
@@ -294,8 +145,7 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
         let ld: u32 = 0
         for pc in 0..code.len() {
             match code[pc] {
-                Instr.Block { .. } => loop_stk.push(false)
-                Instr.If { .. } => loop_stk.push(false)
+                Instr.Block { .. } | Instr.If { .. } => loop_stk.push(false)
                 Instr.Loop { .. } => { loop_stk.push(true); ld += 1 }
                 Instr.End => {
                     if !loop_stk.is_empty() {
@@ -344,7 +194,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
         }
     }
 
-    // Collect active (non-cold) functions and sort descending by density = (samples * 4096) / size
     let active_ids: Vec<u32> = []
     let active_dens: Vec<u64> = []
     let cold_ids: Vec<u32> = []
@@ -359,7 +208,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
 
     let sorted_ord = sort_indices_desc_u64(active_dens)
 
-    // Initialize 1 cluster per active function using flat intrusive linked lists (zero Vec<Vec>!)
     let c_owner: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
     let c_samples: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let c_size: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
@@ -375,7 +223,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
         c_next.push(NO_INDEX)
     }
 
-    // BOLT HFSort/C3 merge loop: MinArcProbability = 0.1, CallerDegradeFactor = 8, MaxClusterSize = 32768
     for oi in 0..sorted_ord.len() {
         let fid = active_ids[sorted_ord[oi].to_u64()].to_u64()
         let pred = best_pred[fid]
@@ -390,12 +237,8 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
         let new_sz = c_size[pid] + c_size[cid]
         if new_sz > 32768u64 { continue }
         let new_samp = c_samples[pid] + c_samples[cid]
-        // Check CallerDegradeFactor = 8: (pred_s / pred_sz) <= 8 * (new_s / new_sz)
-        if c_samples[pid] * new_sz > new_samp * c_size[pid] * 8u64 {
-            continue
-        }
+        if c_samples[pid] * new_sz > new_samp * c_size[pid] * 8u64 { continue }
 
-        // Splice cluster `cid` onto the tail of `pid` in-place!
         c_next[c_tail[pid].to_u64()] = cid.to_u32()
         c_tail[pid] = c_tail[cid]
         let cur = cid.to_u32()
@@ -408,7 +251,6 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
         c_alive[cid] = false
     }
 
-    // Sort surviving clusters descending by cluster density, then append cold tail!
     let live_cids: Vec<u32> = []
     let live_dens: Vec<u64> = []
     for di in 0..n_funcs {
@@ -434,113 +276,8 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
     apply_def_func_permutation(mut m, perm)
 }
 
-priv fn wire_cluster_range(
-    m: Module,
-    num_imp: u32,
-    n_funcs: u64,
-    range_start: u64,
-    range_end: u64,
-    is_cold: Vec<bool>,
-    sim_thresh: u32,
-    boundary_min: u32,
-    mut perm: Vec<u32>,
-) {
-    let m_len = range_end - range_start
-    if m_len <= 2 {
-        for i in range_start..range_end { perm.push(i.to_u32()) }
-        return ()
-    }
-
-    let warm_rel: Vec<u64> = []
-    let cold_rel: Vec<u64> = []
-    for i in 0..m_len {
-        if is_cold[range_start + i] { cold_rel.push(i) } else { warm_rel.push(i) }
-    }
-
-    let w_len = warm_rel.len()
-    if w_len > 0 {
-        let sig_h: Vec<u64> = Vec.with_capacity<u64>(w_len)
-        let sig_c: Vec<u32> = Vec.with_capacity<u32>(w_len * 4)
-        let sig_sb: Vec<u8> = Vec.with_capacity<u8>(w_len)
-        for i in 0..w_len {
-            let ws = compute_wire_sig(m.funcs[range_start + warm_rel[i]], num_imp, n_funcs)
-            sig_h.push(ws.simhash)
-            sig_c.push(ws.callee0)
-            sig_c.push(ws.callee1)
-            sig_c.push(ws.callee2)
-            sig_c.push(ws.callee3)
-            sig_sb.push(ws.size_bucket)
-        }
-        let visited: Vec<bool> = Vec.with_capacity<bool>(w_len)
-        for _ in 0..w_len { visited.push(false) }
-
-        let cur: u64 = 0
-        visited[0] = true
-        perm.push((range_start + warm_rel[0]).to_u32())
-        let next_unvisited: u64 = 1
-
-        for _ in 1..w_len {
-            while next_unvisited < w_len && visited[next_unvisited] {
-                next_unvisited += 1
-            }
-            if next_unvisited >= w_len { break }
-
-            let cur_sig = WireSig {
-                simhash: sig_h[cur]
-                callee0: sig_c[cur * 4]
-                callee1: sig_c[cur * 4 + 1]
-                callee2: sig_c[cur * 4 + 2]
-                callee3: sig_c[cur * 4 + 3]
-                size_bucket: sig_sb[cur]
-            }
-            let cur_def = (range_start + warm_rel[cur]).to_u32()
-            let nu_sig = WireSig {
-                simhash: sig_h[next_unvisited]
-                callee0: sig_c[next_unvisited * 4]
-                callee1: sig_c[next_unvisited * 4 + 1]
-                callee2: sig_c[next_unvisited * 4 + 2]
-                callee3: sig_c[next_unvisited * 4 + 3]
-                size_bucket: sig_sb[next_unvisited]
-            }
-            let nat_dist = wire_distance(cur_sig, nu_sig, cur_def, (range_start + warm_rel[next_unvisited]).to_u32())
-            let best_i = next_unvisited
-            let best_dist = nat_dist
-
-            if nat_dist >= boundary_min {
-                for cand in next_unvisited..w_len {
-                    if visited[cand] { continue }
-                    let csig = WireSig {
-                        simhash: sig_h[cand]
-                        callee0: sig_c[cand * 4]
-                        callee1: sig_c[cand * 4 + 1]
-                        callee2: sig_c[cand * 4 + 2]
-                        callee3: sig_c[cand * 4 + 3]
-                        size_bucket: sig_sb[cand]
-                    }
-                    let d = wire_distance(cur_sig, csig, cur_def, (range_start + warm_rel[cand]).to_u32())
-                    if d <= sim_thresh && d < best_dist {
-                        best_dist = d
-                        best_i = cand
-                        if d == 0 { break }
-                    }
-                }
-            }
-            visited[best_i] = true
-            perm.push((range_start + warm_rel[best_i]).to_u32())
-            cur = best_i
-        }
-    }
-    for ci in 0..cold_rel.len() {
-        perm.push((range_start + cold_rel[ci]).to_u32())
-    }
-}
-
-// Overdrive v14.0: Zero-raw-cost Band 2 (>= 128) Log-Size + Type-Run + Prologue-Prefix Layout!
-// Every index in `[range_start..range_end)` is >= 128 (2-byte LEB128), so reordering costs 0 raw bytes.
-// Sorting by `(log2(code_len), type_idx, locals_len, first_6_opcode_buckets)` simultaneously:
-//   1. Turns Section 3 (`func` type indices) into long monotonic runs (massive Brotli-11 compression!).
-//   2. Stratifies functions by log2 size while placing identical-ABI + identical-prologue bodies adjacent!
-priv fn wire_band2_key(f: FuncBody) -> u64 {
+// Monotonic log-size + type_idx + locals_len + 6-op prologue key for TSP component seeds
+priv fn wire_seed_key(f: FuncBody) -> u64 {
     let clen = f.code.len()
     let lb: u64 = 0
     let v = clen
@@ -549,13 +286,17 @@ priv fn wire_band2_key(f: FuncBody) -> u64 {
     let pref: u64 = 0
     let lim = if clen < 6 { clen } else { 6 }
     for k in 0..lim {
-        pref = (pref << 6) | (wire_op_bucket(f.code[k]) & 0x3Fu64)
+        let tok = tsp_instr_tok(f.code[k])
+        let b6 = ((tok ^ (tok >> 16)) & 0x3Fu32).to_u64()
+        pref = (pref << 6) | b6
     }
     if lim < 6 { pref = pref << ((6 - lim) * 6) }
     (lb << 60) | ((f.type_idx.to_u64() & 0xFFFFu64) << 44) | ((f.locals.len() & 0xFFu64) << 36) | pref
 }
 
-priv fn wire_cluster_band2(
+// Flat-Vec 4-Gram Jaccard Greedy Nearest-Neighbor TSP over `[range_start..range_end)`.
+// Preserves Band 1 / Band 2 boundaries cleanly; O(N * deg) with 64-entry stop-word cap.
+priv fn wire_cluster_tsp(
     m: Module,
     range_start: u64,
     range_end: u64,
@@ -573,22 +314,287 @@ priv fn wire_cluster_band2(
     let cold_di: Vec<u32> = []
     let cold_key: Vec<u64> = []
     for i in range_start..range_end {
-        let key = wire_band2_key(m.funcs[i])
+        let key = wire_seed_key(m.funcs[i])
         if is_cold[i] { cold_di.push(i.to_u32()); cold_key.push(key) }
         else { warm_di.push(i.to_u32()); warm_key.push(key) }
     }
-    if !warm_di.is_empty() {
-        let w_ord = sort_indices_asc_u64(warm_key)
-        for i in 0..w_ord.len() { perm.push(warm_di[w_ord[i].to_u64()]) }
+
+    let w_len = warm_di.len()
+    if w_len > 2 {
+        // Pre-sort warm functions by (log2_len, type_idx, locals_len, clen) so component seeds stay ordered!
+        let s_ord = sort_indices_asc_u64(warm_key)
+        let sorted_di: Vec<u32> = Vec.with_capacity<u32>(w_len)
+        let sorted_ty: Vec<u32> = Vec.with_capacity<u32>(w_len)
+        for i in 0..w_len {
+            let di = warm_di[s_ord[i].to_u64()]
+            sorted_di.push(di)
+            sorted_ty.push(m.funcs[di.to_u64()].type_idx)
+        }
+
+        // Flat intrusive linked-list inverted index over 16,384 4-gram buckets
+        let head: Vec<u32> = Vec.with_capacity<u32>(TSP_BUCKETS)
+        let b_cnt: Vec<u8> = Vec.with_capacity<u8>(TSP_BUCKETS)
+        let seen_stamp: Vec<u32> = Vec.with_capacity<u32>(TSP_BUCKETS)
+        for _ in 0..TSP_BUCKETS {
+            head.push(NO_INDEX)
+            b_cnt.push(0u8)
+            seen_stamp.push(0u32)
+        }
+        let ent_fn: Vec<u32> = Vec.with_capacity<u32>(w_len * 32)
+        let ent_next: Vec<u32> = Vec.with_capacity<u32>(w_len * 32)
+        let fn_g_off: Vec<u32> = Vec.with_capacity<u32>(w_len)
+        let fn_g_len: Vec<u32> = Vec.with_capacity<u32>(w_len)
+        let all_grams: Vec<u32> = Vec.with_capacity<u32>(w_len * 32)
+
+        for i in 0..w_len {
+            let f = m.funcs[sorted_di[i].to_u64()]
+            let code = f.code
+            let clen = code.len()
+            let stamp = (i + 1).to_u32()
+            let g_start = all_grams.len().to_u32()
+            let g_cnt: u32 = 0u32
+
+            if clen >= 4 {
+                let n_win = clen - 3
+                // Shift-invariant subsampling only for huge bodies (> 1024 ops): never stride!
+                let fmask: u32 = if n_win > 4096 { 3u32 } else if n_win > 1536 { 1u32 } else { 0u32 }
+                for k in 0..n_win {
+                    let h = tsp_hash4(
+                        tsp_instr_tok(code[k]),
+                        tsp_instr_tok(code[k + 1]),
+                        tsp_instr_tok(code[k + 2]),
+                        tsp_instr_tok(code[k + 3]),
+                    )
+                    if fmask != 0u32 && ((h >> 16) & fmask) != 0u32 { continue }
+                    let b = (h & TSP_MASK).to_u64()
+                    if seen_stamp[b] != stamp {
+                        seen_stamp[b] = stamp
+                        all_grams.push(b.to_u32())
+                        g_cnt += 1u32
+                        if b_cnt[b] < TSP_BUCKET_CAP {
+                            b_cnt[b] = b_cnt[b] + 1u8
+                            let eid = ent_fn.len().to_u32()
+                            ent_fn.push(i.to_u32())
+                            ent_next.push(head[b])
+                            head[b] = eid
+                        } else {
+                            b_cnt[b] = TSP_BUCKET_CAP + 1u8
+                        }
+                    }
+                }
+            } else {
+                let t0 = if clen > 0 { tsp_instr_tok(code[0]) } else { 0u32 }
+                let t1 = if clen > 1 { tsp_instr_tok(code[1]) } else { 0u32 }
+                let t2 = if clen > 2 { tsp_instr_tok(code[2]) } else { 0u32 }
+                let b = (tsp_hash4(f.type_idx, t0, t1, t2) & TSP_MASK).to_u64()
+                all_grams.push(b.to_u32())
+                g_cnt = 1u32
+                if b_cnt[b] < TSP_BUCKET_CAP {
+                    b_cnt[b] = b_cnt[b] + 1u8
+                    let eid = ent_fn.len().to_u32()
+                    ent_fn.push(i.to_u32())
+                    ent_next.push(head[b])
+                    head[b] = eid
+                } else {
+                    b_cnt[b] = TSP_BUCKET_CAP + 1u8
+                }
+            }
+            fn_g_off.push(g_start)
+            fn_g_len.push(g_cnt)
+        }
+
+        // Greedy Nearest-Neighbor Jaccard TSP walk
+        let visited: Vec<bool> = Vec.with_capacity<bool>(w_len)
+        let ov_cnt: Vec<u32> = Vec.with_capacity<u32>(w_len)
+        for _ in 0..w_len { visited.push(false); ov_cnt.push(0u32) }
+        let touched: Vec<u32> = []
+
+        let cur: u64 = 0
+        visited[0] = true
+        perm.push(sorted_di[0])
+        let next_unvisited: u64 = 1
+
+        for _ in 1..w_len {
+            while next_unvisited < w_len && visited[next_unvisited] { next_unvisited += 1 }
+            if next_unvisited >= w_len { break }
+
+            let g0 = fn_g_off[cur].to_u64()
+            let gl = fn_g_len[cur].to_u64()
+            for gi in 0..gl {
+                let b = all_grams[g0 + gi].to_u64()
+                if b_cnt[b] > TSP_BUCKET_CAP { continue }
+                let e = head[b]
+                while e != NO_INDEX {
+                    let cand = ent_fn[e.to_u64()]
+                    let cu = cand.to_u64()
+                    if !visited[cu] {
+                        if ov_cnt[cu] == 0u32 { touched.push(cand) }
+                        ov_cnt[cu] = ov_cnt[cu] + 1u32
+                    }
+                    e = ent_next[e.to_u64()]
+                }
+            }
+
+            let best_i = next_unvisited
+            if !touched.is_empty() {
+                let cur_gl = fn_g_len[cur]
+                let cur_ty = sorted_ty[cur]
+                let best_score: u32 = 0u32
+                let best_cand: u32 = NO_INDEX
+                for ti in 0..touched.len() {
+                    let cand = touched[ti]
+                    let cu = cand.to_u64()
+                    let inter = ov_cnt[cu]
+                    ov_cnt[cu] = 0u32
+                    let uni = cur_gl + fn_g_len[cu] - inter
+                    let raw_j: u32 = if uni > 0u32 { (inter * 10000u32) / uni } else { 0u32 }
+                    let sc = raw_j + (if sorted_ty[cu] == cur_ty { 250u32 } else { 0u32 })
+                    if sc < TSP_MIN_JACCARD { continue }
+                    if sc > best_score || (sc == best_score && cand < best_cand) {
+                        best_score = sc
+                        best_cand = cand
+                    }
+                }
+                touched.clear()
+                if best_cand != NO_INDEX { best_i = best_cand.to_u64() }
+            }
+
+            visited[best_i] = true
+            perm.push(sorted_di[best_i])
+            cur = best_i
+        }
+    } else {
+        for i in 0..w_len { perm.push(warm_di[i]) }
     }
+
     if !cold_di.is_empty() {
         let c_ord = sort_indices_asc_u64(cold_key)
         for i in 0..c_ord.len() { perm.push(cold_di[c_ord[i].to_u64()]) }
     }
 }
 
+// Cross-Function Adjacent Local-Index Alignment (0 raw bytes, 0 runtime cost):
+// Aligns non-param locals (< 128, same ValType) of F_i to F_{i-1} when exact
+// `(prev_tok, local_op, next_tok)` context matches strictly improve!
+priv fn local_op_info(op: Instr) -> (u8, u32) {
+    match op {
+        Instr.LocalGet { idx } => (1u8, idx)
+        Instr.LocalSet { idx } => (2u8, idx)
+        Instr.LocalTee { idx } => (3u8, idx)
+        _ => (0u8, 0u32)
+    }
+}
+
+priv fn align_adjacent_locals(mut m: Module) -> bool {
+    let n_funcs = m.funcs.len()
+    if n_funcs < 2 { return false }
+    let any_ch = false
+    let prev_h: Vec<u32> = Vec.with_capacity<u32>(128)
+    let prev_idx: Vec<u32> = Vec.with_capacity<u32>(128)
+    let score: Vec<u32> = Vec.with_capacity<u32>(576)
+    let perm: Vec<u32> = Vec.with_capacity<u32>(24)
+
+    for di in 1..n_funcs {
+        let cur_nloc = m.funcs[di].locals.len()
+        if cur_nloc < 2 || cur_nloc > 24 { continue }
+        let cur_np = m.func_param_count(di)
+        if cur_np.to_u64() + cur_nloc >= 128 { continue }
+        let pcode = m.funcs[di - 1].code
+        let ccode = m.funcs[di].code
+        if pcode.len() < 4 || ccode.len() < 4 { continue }
+
+        prev_h.clear()
+        prev_idx.clear()
+        let plen = pcode.len()
+        for pc in 0..plen {
+            let (kind, lidx) = local_op_info(pcode[pc])
+            if kind == 0u8 || lidx < cur_np || lidx >= cur_np + cur_nloc.to_u32() { continue }
+            if prev_h.len() >= 128 { break }
+            let pt = if pc > 0 { tsp_instr_tok(pcode[pc - 1]) } else { 0u32 }
+            let nt = if pc + 1 < plen { tsp_instr_tok(pcode[pc + 1]) } else { 0u32 }
+            prev_h.push(tsp_hash4(kind.to_u32(), pt, nt, 0x9E37_79B9u32))
+            prev_idx.push(lidx - cur_np)
+        }
+        if prev_h.is_empty() { continue }
+
+        score.clear()
+        for _ in 0..(cur_nloc * cur_nloc) { score.push(0u32) }
+        let clen = ccode.len()
+        let ph_len = prev_h.len()
+        let clocs = m.funcs[di].locals
+        for pc in 0..clen {
+            let (kind, lidx) = local_op_info(ccode[pc])
+            if kind == 0u8 || lidx < cur_np || lidx >= cur_np + cur_nloc.to_u32() { continue }
+            let u = (lidx - cur_np).to_u64()
+            let pt = if pc > 0 { tsp_instr_tok(ccode[pc - 1]) } else { 0u32 }
+            let nt = if pc + 1 < clen { tsp_instr_tok(ccode[pc + 1]) } else { 0u32 }
+            let h = tsp_hash4(kind.to_u32(), pt, nt, 0x9E37_79B9u32)
+            for j in 0..ph_len {
+                if prev_h[j] == h {
+                    let dst = prev_idx[j].to_u64()
+                    if clocs[u] == clocs[dst] {
+                        let cell = u * cur_nloc + dst
+                        score[cell] = score[cell] + 1u32
+                    }
+                }
+            }
+        }
+
+        // Greedy identity-preserving pairwise swaps that strictly gain >= 2 adjacent context matches
+        perm.clear()
+        for u in 0..cur_nloc { perm.push(u.to_u32()) }
+        let changed = false
+        for u in 0..cur_nloc {
+            let best_v = u
+            let best_gain: i64 = 1
+            for v in (u + 1)..cur_nloc {
+                if clocs[u] != clocs[v] { continue }
+                let pu = perm[u].to_u64()
+                let pv = perm[v].to_u64()
+                let cur_s = (score[u * cur_nloc + pu] + score[v * cur_nloc + pv]).to_i64()
+                let swp_s = (score[u * cur_nloc + pv] + score[v * cur_nloc + pu]).to_i64()
+                if swp_s - cur_s > best_gain {
+                    best_gain = swp_s - cur_s
+                    best_v = v
+                }
+            }
+            if best_v != u {
+                let tmp = perm[u]
+                perm[u] = perm[best_v]
+                perm[best_v] = tmp
+                changed = true
+            }
+        }
+        if !changed { continue }
+
+        let new_code = ccode.clone()
+        for pc in 0..new_code.len() {
+            match new_code[pc] {
+                Instr.LocalGet { idx } => {
+                    if idx >= cur_np && idx < cur_np + cur_nloc.to_u32() {
+                        new_code[pc] = Instr.LocalGet { idx: cur_np + perm[(idx - cur_np).to_u64()] }
+                    }
+                }
+                Instr.LocalSet { idx } => {
+                    if idx >= cur_np && idx < cur_np + cur_nloc.to_u32() {
+                        new_code[pc] = Instr.LocalSet { idx: cur_np + perm[(idx - cur_np).to_u64()] }
+                    }
+                }
+                Instr.LocalTee { idx } => {
+                    if idx >= cur_np && idx < cur_np + cur_nloc.to_u32() {
+                        new_code[pc] = Instr.LocalTee { idx: cur_np + perm[(idx - cur_np).to_u64()] }
+                    }
+                }
+                _ => ()
+            }
+        }
+        m.funcs[di].code = move new_code
+        any_ch = true
+    }
+    any_ch
+}
+
 pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
-    // Speed levels (-O2 / -O3): Meta BOLT HFSort/C3 call-chain layout + cold-tail placement!
     if (opts.level == OptLevel.O2 || opts.level == OptLevel.O3) && !opts.optimize_for_wire {
         return run_hfsort_c3_layout_pgo(mut m, empty_pgo_profile())
     }
@@ -604,28 +610,29 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     }
     let num_imp = m.num_imported_funcs()
     let is_cold = wire_detect_cold_funcs(m)
-    let sim_thresh: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 8 } else { 6 }
-    let boundary_min: u32 = if opts.optimize_for_wire || opts.level == OptLevel.Oz { 18 } else { 16 }
     let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
 
     if opts.optimize_for_wire {
-        wire_cluster_range(m, num_imp, n_funcs, 0, n_funcs, is_cold, sim_thresh, boundary_min, mut perm)
+        // Whole-module 0..N-1 4-Gram Jaccard Greedy TSP for maximum Brotli-11 / Gzip-9 wire savings!
+        wire_cluster_tsp(m, 0, n_funcs, is_cold, mut perm)
     } else {
         // Two-band 0-raw-cost wire clustering:
-        //   Band 1: [0..band1_end) keeps ALL 1-byte LEB128 hot functions strictly inside < 128!
-        //   Band 2: [band1_end..n_funcs) size-stratified SimHash clustering (0 raw byte cost!)
+        //   Band 1: [0..band1_end) frozen in frequency order (keeps ALL 1-byte LEB128 hot calls skewed!)
+        //   Band 2: [band1_end..n_funcs) 4-Gram Jaccard Greedy TSP (0 raw byte cost!)
         let band1_end: u64 = if num_imp < 128 {
             let cap = (128u32 - num_imp).to_u64()
             if cap < n_funcs { cap } else { n_funcs }
         } else {
             0
         }
-        if band1_end > 0 {
-            wire_cluster_range(m, num_imp, n_funcs, 0, band1_end, is_cold, sim_thresh, boundary_min, mut perm)
+        for i in 0..band1_end {
+            perm.push(i.to_u32())
         }
         if band1_end < n_funcs {
-            wire_cluster_band2(m, band1_end, n_funcs, is_cold, mut perm)
+            wire_cluster_tsp(m, band1_end, n_funcs, is_cold, mut perm)
         }
     }
-    apply_def_func_permutation(mut m, perm)
+    let ch1 = apply_def_func_permutation(mut m, perm)
+    let ch2 = align_adjacent_locals(mut m)
+    ch1 || ch2
 }

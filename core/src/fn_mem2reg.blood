@@ -308,14 +308,9 @@ priv fn unalias_frame_pointers(mut func: FuncBody, fl: u32, frame_size: u32, num
         return false
     }
 
-    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let set_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let set_op: Vec<Instr> = Vec.with_capacity<Instr>(n)
-    for _ in 0..n {
-        del_pc.push(false)
-        set_pc.push(false)
-        set_op.push(Instr.Nop)
-    }
+    let del_pc = vec_bool(n, false)
+    let set_pc = vec_bool(n, false)
+    let set_op = vec_instr(n, Instr.Nop)
 
     for u in 0..tl {
         if alias_ok[u] && has_reads[u] {
@@ -1177,14 +1172,9 @@ priv fn mem2reg_func(
     }
 
     // Mark edits on `code`
-    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let rep_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let rep_op: Vec<Instr> = Vec.with_capacity<Instr>(n)
-    for _ in 0..n {
-        del_pc.push(false)
-        rep_pc.push(false)
-        rep_op.push(Instr.Nop)
-    }
+    let del_pc = vec_bool(n, false)
+    let rep_pc = vec_bool(n, false)
+    let rep_op = vec_instr(n, Instr.Nop)
 
     for a in 0..accesses.len() {
         let s = slots[acc_slot[a].to_u64()]

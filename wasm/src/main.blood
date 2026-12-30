@@ -320,6 +320,58 @@ pub fn clear_pgo_profile(handle: u64) -> i32 {
     set_pgo_profile(handle, empty.view_of())
 }
 
+priv fn wire_codec_op(handle: u64, input: [u8], mode: u32) -> i32 {
+    if handle == 0 {
+        return -1
+    }
+    let .Some(st) = std.hot.try_box_take<WasmState>(handle) else {
+        return -1
+    }
+    st.last_output = []
+    st.last_report_json = ""
+    st.last_wat = ""
+    st.last_error = ""
+
+    let rc: i32 = if input.len() == 0 {
+        st.last_error = "empty input"
+        -2
+    } else {
+        let in_vec = copy_input_bytes(input)
+        try {
+            let out_bytes = if mode == 0 {
+                bloodywasm_opt.pack_wire_wasm(in_vec)?
+            } else {
+                bloodywasm_opt.unpack_wire_wasm(in_vec)?
+            }
+            let n = out_bytes.len().to_i32()
+            st.last_output = out_bytes
+            n
+        } catch {
+            bloodywasm_opt.DecodeError { message } => {
+                st.last_error = message
+                -3
+            }
+        }
+    }
+
+    std.hot.box_put(handle, move st)
+    rc
+}
+
+/// Losslessly packs a valid `.wasm` binary into the `BWASM\x01` columnar split-stream wire container.
+/// Returns >= 0 (byte length in `last_output`), or < 0 on error (-1 handle, -2 empty, -3 codec error).
+@export("pack_wire_wasm")
+pub fn pack_wire_wasm(handle: u64, input: [u8]) -> i32 {
+    wire_codec_op(handle, input, 0)
+}
+
+/// Losslessly unpacks a `BWASM\x01` wire container back into the exact bit-identical `.wasm` binary.
+/// Returns >= 0 (byte length in `last_output`), or < 0 on error (-1 handle, -2 empty, -3 codec error).
+@export("unpack_wire_wasm")
+pub fn unpack_wire_wasm(handle: u64, input: [u8]) -> i32 {
+    wire_codec_op(handle, input, 1)
+}
+
 test "wasm abi optimize and inspect roundtrip" {
     // Minimal valid empty Wasm module: \0asm + version 1
     let minimal: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
@@ -367,6 +419,20 @@ test "wasm abi optimize and inspect roundtrip" {
     assert clear_pgo_profile(h) == 0
     let rc4 = optimize_wasm(h, minimal.view_of(), 0x1000)
     assert rc4 >= 8
+
+    // v15.0 Track B: pack_wire_wasm / unpack_wire_wasm lossless BWASM\x01 roundtrip
+    let prc = pack_wire_wasm(h, minimal.view_of())
+    assert prc > 6
+    let packed = Vec.filled<u8>(prc.to_u64(), 0)
+    assert copy_output(h, mut packed.view_of_mut()) == prc
+    assert packed[0] == 0x42 && packed[1] == 0x57 && packed[2] == 0x41 && packed[3] == 0x53 && packed[4] == 0x4D && packed[5] == 0x01
+    let urc = unpack_wire_wasm(h, packed.view_of())
+    assert urc == 8
+    let unpacked = Vec.filled<u8>(8, 0)
+    assert copy_output(h, mut unpacked.view_of_mut()) == 8
+    assert unpacked[0] == 0x00 && unpacked[1] == 0x61 && unpacked[2] == 0x73 && unpacked[3] == 0x6D
+    assert unpack_wire_wasm(h, bad.view_of()) == -3
+    assert last_error_len(h) > 0
 
     assert free_output(h) == 0
     assert last_output_len(h) == 0

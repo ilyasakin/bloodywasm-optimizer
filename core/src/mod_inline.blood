@@ -340,6 +340,7 @@ priv fn inline_eligibility_tier(
     helper_round: bool,
     large_module: bool,
     small_module: bool,
+    skip_multi_caller: bool,
     level: OptLevel,
 ) -> u8 {
     if info.calls_self || call_count == 0 {
@@ -408,6 +409,9 @@ priv fn inline_eligibility_tier(
     }
 
     // Multi-caller or pinned callee:
+    if skip_multi_caller {
+        return 0
+    }
     let call_bytes = 1u64 + leb_u32_size(callee_idx).to_u64()
     let eff_body_bytes = if info.direct_stack_params {
         let saved = info.n_params.to_u64() * 2
@@ -714,10 +718,12 @@ priv fn inline_call_into_buf(
     }
 }
 
-pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
+pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> bool {
+    let level = opts.level
     if level == OptLevel.O0 || level == OptLevel.O1 {
         return false
     }
+    let skip_multi_caller = opts.optimize_for_wire && (level == OptLevel.Os || level == OptLevel.Oz)
     let any_changed = false
     let num_imp = m.num_imported_funcs()
     let has_pgo = !pgo.func_counts.is_empty()
@@ -783,7 +789,7 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
         for di in 0..n_funcs {
             let info = analyze_callee(m, di, num_imp, is_trap_func)
             let f_idx = num_imp + di.to_u32()
-            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, large_module, small_module, level)
+            let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, large_module, small_module, skip_multi_caller, level)
             if tier != 0 { any_eligible = true }
             infos.push(info)
             elig_tier.push(tier)
@@ -1047,6 +1053,10 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
     }
 
     any_changed
+}
+
+pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
+    pass_inlining_opts(mut m, OptOptions.for_level(level), pgo)
 }
 
 pub fn pass_inlining(mut m: Module, level: OptLevel) -> bool {

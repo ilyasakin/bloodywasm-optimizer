@@ -51,6 +51,11 @@ pub fn vec_u8(n: u64, v: u8) -> Vec<u8> {
     for _ in 0..n { out.push(v) }
     out
 }
+pub fn vec_instr(n: u64, v: Instr) -> Vec<Instr> {
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    for _ in 0..n { out.push(v) }
+    out
+}
 pub fn push_br_table_copy(
     mut out: Vec<Instr>,
     mut new_br_tables: Vec<Vec<u32>>,

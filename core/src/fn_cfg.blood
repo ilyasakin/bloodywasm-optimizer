@@ -1331,16 +1331,10 @@ priv fn cfg_promote_block_results(mut func: FuncBody, param_types: Vec<ValType>)
     }
 
     // Select non-conflicting promoted blocks and mark edits
-    let delete_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let replace_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let replace_op: Vec<Instr> = Vec.with_capacity<Instr>(n)
-    let insert_set_after_end: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        delete_pc.push(false)
-        replace_pc.push(false)
-        replace_op.push(Instr.Nop)
-        insert_set_after_end.push(NO_INDEX)
-    }
+    let delete_pc = vec_bool(n, false)
+    let replace_pc = vec_bool(n, false)
+    let replace_op = vec_instr(n, Instr.Nop)
+    let insert_set_after_end = vec_u32(n, NO_INDEX)
 
     let promoted = vec_bool(n, false)
 

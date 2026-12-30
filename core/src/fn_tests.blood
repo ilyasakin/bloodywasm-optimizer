@@ -3294,3 +3294,28 @@ test "overdrive_v14_brif_copy_prop_and_stackify" {
     }
     assert tee_cnt == 2
 }
+
+test "overdrive_v15_canonicalize_memarg_align" {
+    let m = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load { align: 2, offset: 8 },
+        Instr.I32Store { align: 2, offset: 16 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I64Load { align: 3, offset: 24 },
+        Instr.Drop,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Load8U { align: 0, offset: 4 },
+        Instr.End,
+    ])
+    // Also attach a SIMD memarg (`align: 4, offset: 32`)
+    m.funcs[0].simd_mem.push(SimdMemArg { align: 4, offset: 32, lane: 0 })
+    assert pass_canonicalize_memarg_align(mut m)
+    assert m.funcs[0].code[2] == (Instr.I32Load { align: 0, offset: 8 })
+    assert m.funcs[0].code[3] == (Instr.I32Store { align: 0, offset: 16 })
+    assert m.funcs[0].code[5] == (Instr.I64Load { align: 0, offset: 24 })
+    assert m.funcs[0].code[8] == (Instr.I32Load8U { align: 0, offset: 4 })
+    assert m.funcs[0].simd_mem[0].align == 0 && m.funcs[0].simd_mem[0].offset == 32
+    // Idempotent on second call!
+    assert !pass_canonicalize_memarg_align(mut m)
+}

@@ -8,7 +8,11 @@
  * caching and automatic Wasm trap recovery.
  */
 
+import { isWireWasm, unpackWire } from './unpack.mjs';
+
 const textDecoder = new TextDecoder();
+
+export { isWireWasm, unpackWire };
 
 export const OPTIMIZATION_LEVELS = Object.freeze(['O0', 'O1', 'O2', 'O3', 'Os', 'Oz']);
 
@@ -914,6 +918,86 @@ export class BloodyWasmOptimizer {
       }
     }
   }
+
+  /**
+   * Losslessly pack a valid `.wasm` binary into the `BWASM\x01` 16-stream columnar wire
+   * container (for dramatically smaller Brotli/Gzip transfer size; unpack via pure-JS `unpackWire()`).
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} input
+   * @returns {Uint8Array}
+   */
+  packWire(input) {
+    this._ensureActive();
+    if (typeof this._e.pack_wire_wasm !== 'function') {
+      throw new BloodyWasmOptimizerError(
+        'bloodywasm-optimizer.wasm does not export pack_wire_wasm (v15.0+ ABI required)'
+      );
+    }
+    const bytes = toUint8Array(input);
+    let inSlice = { ptr: 0, len: 0 };
+    let trapped = false;
+    try {
+      inSlice = this._writeBytes(bytes);
+      const rc = Number(this._e.pack_wire_wasm(this._handle, inSlice.ptr, inSlice.len));
+      if (rc < 0) {
+        const msg = this._readLastError() || `pack_wire_wasm failed with code ${rc}`;
+        this._freeOutput();
+        throw new BloodyWasmOptimizerError(msg, { code: rc });
+      }
+      const outBytes = this._readOutputBytes(rc > 0 ? rc : undefined);
+      this._freeOutput();
+      return outBytes;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+        this._recoverFromTrap(err);
+      }
+      throw err;
+    } finally {
+      if (!trapped) {
+        this._dealloc(inSlice.ptr, inSlice.len);
+      }
+    }
+  }
+
+  /**
+   * Losslessly unpack a `BWASM\x01` wire container back into the exact bit-identical `.wasm`
+   * using the compiled Wasm codec (for zero-Wasm browser decoding, use `unpackWire()` instead).
+   * @param {Uint8Array | ArrayBuffer | ArrayBufferView} input
+   * @returns {Uint8Array}
+   */
+  unpackWireWasm(input) {
+    this._ensureActive();
+    if (typeof this._e.unpack_wire_wasm !== 'function') {
+      throw new BloodyWasmOptimizerError(
+        'bloodywasm-optimizer.wasm does not export unpack_wire_wasm (v15.0+ ABI required)'
+      );
+    }
+    const bytes = toUint8Array(input);
+    let inSlice = { ptr: 0, len: 0 };
+    let trapped = false;
+    try {
+      inSlice = this._writeBytes(bytes);
+      const rc = Number(this._e.unpack_wire_wasm(this._handle, inSlice.ptr, inSlice.len));
+      if (rc < 0) {
+        const msg = this._readLastError() || `unpack_wire_wasm failed with code ${rc}`;
+        this._freeOutput();
+        throw new BloodyWasmOptimizerError(msg, { code: rc });
+      }
+      const outBytes = this._readOutputBytes(rc > 0 ? rc : undefined);
+      this._freeOutput();
+      return outBytes;
+    } catch (err) {
+      if (err instanceof WebAssembly.RuntimeError) {
+        trapped = true;
+        this._recoverFromTrap(err);
+      }
+      throw err;
+    } finally {
+      if (!trapped) {
+        this._dealloc(inSlice.ptr, inSlice.len);
+      }
+    }
+  }
 }
 
 /**
@@ -1061,10 +1145,37 @@ export function readPgoProfile(instanceOrExports) {
   return new Uint8Array(memory.buffer, ptr, len).slice();
 }
 
+/**
+ * One-shot helper: losslessly pack `.wasm` bytes into a `BWASM\x01` columnar wire container.
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+ * @param {{ wasmSource?: import('./index.d.ts').WasmSource }} [options]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function packWire(bytes, options = {}) {
+  const optimizer = await getDefaultOptimizer(options?.wasmSource);
+  return optimizer.packWire(bytes);
+}
+
+/**
+ * One-shot helper: losslessly unpack `BWASM\x01` bytes via the compiled Wasm codec.
+ * For zero-Wasm browser runtime decoding, import `unpackWire` directly (or `bloodywasm-optimizer/unpack`).
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
+ * @param {{ wasmSource?: import('./index.d.ts').WasmSource }} [options]
+ * @returns {Promise<Uint8Array>}
+ */
+export async function unpackWireWasm(bytes, options = {}) {
+  const optimizer = await getDefaultOptimizer(options?.wasmSource);
+  return optimizer.unpackWireWasm(bytes);
+}
+
 export default {
   createOptimizer,
   optimizeWasm,
   inspectWasm,
+  packWire,
+  unpackWire,
+  unpackWireWasm,
+  isWireWasm,
   readPgoProfile,
   BloodyWasmOptimizer,
   BloodyWasmOptimizerError,

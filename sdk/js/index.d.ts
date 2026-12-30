@@ -182,6 +182,16 @@ export class BloodyWasmOptimizer {
   inspect(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, options?: Pick<InspectOptions, 'emitWat'>): InspectResult;
 
   /**
+   * Losslessly pack a valid `.wasm` binary into a `BWASM\x01` 16-stream columnar wire container.
+   */
+  packWire(bytes: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array;
+
+  /**
+   * Losslessly unpack a `BWASM\x01` wire container back into the exact bit-identical `.wasm` via Wasm.
+   */
+  unpackWireWasm(bytes: Uint8Array | ArrayBuffer | ArrayBufferView): Uint8Array;
+
+  /**
    * Explicitly replace the underlying Wasm instance with a fresh clean instance from the cached module.
    */
   reset(): void;
@@ -215,6 +225,37 @@ export function inspectWasm(
 ): Promise<InspectResult>;
 
 /**
+ * O(1) check whether a buffer starts with the 6-byte `BWASM\x01` columnar wire header.
+ */
+export function isWireWasm(
+  bytes: Uint8Array | ArrayBuffer | ArrayBufferView
+): boolean;
+
+/**
+ * Losslessly unpack a `BWASM\x01` columnar wire container back into the exact
+ * bit-identical WebAssembly binary (`.wasm`) in pure JavaScript (zero Wasm, zero deps).
+ */
+export function unpackWire(
+  bwasm: Uint8Array | ArrayBuffer | ArrayBufferView
+): Uint8Array;
+
+/**
+ * One-shot helper: losslessly pack `.wasm` bytes into a `BWASM\x01` columnar wire container.
+ */
+export function packWire(
+  bytes: Uint8Array | ArrayBuffer | ArrayBufferView,
+  options?: { wasmSource?: WasmSource }
+): Promise<Uint8Array>;
+
+/**
+ * One-shot helper: losslessly unpack `BWASM\x01` bytes via the compiled Wasm codec.
+ */
+export function unpackWireWasm(
+  bytes: Uint8Array | ArrayBuffer | ArrayBufferView,
+  options?: { wasmSource?: WasmSource }
+): Promise<Uint8Array>;
+
+/**
  * Extract the collected zero-import Auto-PGO `.bwo-pgo` profile buffer from an executed
  * WebAssembly instance instrumented with `{ pgoInstrument: true }`.
  */
@@ -226,6 +267,10 @@ declare const _default: {
   createOptimizer: typeof createOptimizer;
   optimizeWasm: typeof optimizeWasm;
   inspectWasm: typeof inspectWasm;
+  packWire: typeof packWire;
+  unpackWire: typeof unpackWire;
+  unpackWireWasm: typeof unpackWireWasm;
+  isWireWasm: typeof isWireWasm;
   readPgoProfile: typeof readPgoProfile;
   BloodyWasmOptimizer: typeof BloodyWasmOptimizer;
   BloodyWasmOptimizerError: typeof BloodyWasmOptimizerError;

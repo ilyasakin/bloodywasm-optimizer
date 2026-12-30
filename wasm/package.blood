@@ -20,6 +20,8 @@ Package {
             "last_error"
             "set_pgo_profile"
             "clear_pgo_profile"
+            "pack_wire_wasm"
+            "unpack_wire_wasm"
         ]
     }
     deps: [

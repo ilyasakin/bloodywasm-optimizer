@@ -1557,14 +1557,23 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
     true
 }
 
-pub fn pass_cross_func_outlining(mut m: Module, level: OptLevel) -> bool {
-    if level != OptLevel.Os && level != OptLevel.Oz {
+pub fn pass_cross_func_outlining_opts(mut m: Module, opts: OptOptions) -> bool {
+    if opts.level != OptLevel.Os && opts.level != OptLevel.Oz {
         return false
     }
     let ch1 = run_trap_guard_outline(mut m)
+    // Under `--optimize-for-wire`, skip `>= 128` general/SA-LCP outlined gadgets that fragment
+    // Brotli-11 / Gzip-9 LZ77 windows (keep cold trap-guard dedup which always shrinks wire!).
+    if opts.optimize_for_wire && m.num_imported_funcs().to_u64() + m.funcs.len() >= 128 {
+        return ch1
+    }
     // Single unified SA+LCP pass captures BOTH exact (0-const) AND 1..2 const-wildcard arbitrary-length
     // repeats (including mixed straight-line + closed Block/If subtrees) in ONE O(N log N) build!
     let ch2 = run_sa_lcp_mode(mut m)
     let ch3 = run_outline_round(mut m)
     ch1 || ch2 || ch3
+}
+
+pub fn pass_cross_func_outlining(mut m: Module, level: OptLevel) -> bool {
+    pass_cross_func_outlining_opts(mut m, OptOptions.for_level(level))
 }

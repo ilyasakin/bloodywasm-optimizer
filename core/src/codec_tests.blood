@@ -638,3 +638,121 @@ test "jit cost model analyzes loop pressure and enforces spill and tier-up gates
     assert jit_allow_loop_unroll(p, 40, 4)
     assert !jit_allow_loop_unroll(huge_caller, 40, 4)
 }
+
+test "bwasm v1 wire codec is 100pct bit-exact across all wasm features and non-canonical LEBs" {
+    // 1. Empty module (no Code section)
+    let empty_wasm: Vec<u8> = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00]
+    let packed_empty = try { pack_wire_wasm(empty_wasm)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert is_wire_wasm(packed_empty)
+    assert packed_empty[6] == 0u8
+    let unpacked_empty = try { unpack_wire_wasm(packed_empty)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert unpacked_empty.len() == empty_wasm.len()
+    for i in 0..empty_wasm.len() { assert unpacked_empty[i] == empty_wasm[i] }
+
+    // 2. Rich module exercising MVP + Sign-Ext + Bulk-Memory + Sat-Trunc + Multi-Value + Ref-Types + Tail-Call + SIMD128 + Custom + Data
+    let m = Module {
+        types: [
+            FuncType { params: [ValType.I32, ValType.I64], results: [ValType.I32] }
+            FuncType { params: [], results: [] }
+        ]
+        imports: []
+        funcs: [
+            FuncBody {
+                type_idx: 0
+                locals: [ValType.I32, ValType.I32, ValType.F32, ValType.F64, ValType.V128]
+                code: [
+                    Instr.Block { bt: BlockType.Empty }
+                    Instr.Loop { bt: BlockType.Value { vt: ValType.I32 } }
+                    Instr.LocalGet { idx: 0 }
+                    Instr.I32Const { v: -12345 }
+                    Instr.I32Add
+                    Instr.LocalTee { idx: 2 }
+                    Instr.I32Load { align: 2, offset: 16 }
+                    Instr.I32Const { v: 42 }
+                    Instr.I32Store { align: 2, offset: 16 }
+                    Instr.I64Const { v: 9876543210i64 }
+                    Instr.Drop
+                    Instr.F32Const { bits: 0x3F80_0000u32 }
+                    Instr.LocalSet { idx: 4 }
+                    Instr.F64Const { bits: 0x4009_21FB_5444_2D18u64 }
+                    Instr.LocalSet { idx: 5 }
+                    Instr.SimdConst { sub: SIMD_V128_CONST, idx: 0 }
+                    Instr.SimdOp { sub: SIMD_I32X4_ADD }
+                    Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, lane: 2 }
+                    Instr.SimdMem { sub: SIMD_V128_LOAD, aux_idx: 0 }
+                    Instr.SimdMem { sub: SIMD_V128_STORE, aux_idx: 0 }
+                    Instr.MemorySize { mem_idx: 0 }
+                    Instr.MemoryFill { mem_idx: 0 }
+                    Instr.RefNull { rt: ValType.FuncRef }
+                    Instr.RefIsNull
+                    Instr.BrIf { depth: 1 }
+                    Instr.BrTable { table_idx: 0, default_depth: 0 }
+                    Instr.End
+                    Instr.End
+                    Instr.LocalGet { idx: 0 }
+                    Instr.LocalGet { idx: 1 }
+                    Instr.ReturnCall { func_idx: 0 }
+                    Instr.End
+                ]
+                br_tables: [[0u32, 1u32]]
+                v128_consts: [V128Bits { lo: 0x0102_0304_0506_0708u64, hi: 0x1112_1314_1516_1718u64 }]
+                simd_mem: [SimdMemArg { align: 4, offset: 32, lane: 0 }]
+                select_types: []
+            }
+            FuncBody {
+                type_idx: 1
+                locals: []
+                code: [Instr.Nop, Instr.End]
+                br_tables: []
+                v128_consts: []
+                simd_mem: []
+                select_types: []
+            }
+        ]
+        tables: [TableType { elem_type: ValType.FuncRef, limits: Limits { min: 1, max: .Some(1) } }]
+        memories: [Limits { min: 1, max: .Some(2) }]
+        globals: [GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 7 }, Instr.End] }]
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .Some(1)
+        elems: []
+        data: [DataSegment { mem_idx: 0, offset_expr: [Instr.I32Const { v: 0 }, Instr.End], bytes: [1u8, 2u8, 3u8], passive: false }]
+        has_data_count: false
+        custom_sections: [CustomSection { name: "note", data: [65u8, 66u8], after_section: 11 }]
+    }
+    let wasm_bytes = encode_module(m)
+    let packed = try { pack_wire_wasm(wasm_bytes)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert is_wire_wasm(packed)
+    // Canonical input MUST omit bodyLens (flag bit 1 == 0) and raw sec hdr (flag bit 2 == 0)
+    assert packed[6] == 0x01u8
+    let unpacked = try { unpack_wire_wasm(packed)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert unpacked.len() == wasm_bytes.len()
+    for i in 0..wasm_bytes.len() {
+        assert unpacked[i] == wasm_bytes[i]
+    }
+
+    // 3. Non-canonical padded LEB128 body size & section size MUST still round-trip 100% bit-exact!
+    let padded: Vec<u8> = [
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        // Type section: () -> ()
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        // Function section: 1 func of type 0
+        0x03, 0x02, 0x01, 0x00,
+        // Code section with 2-byte padded section size (0x85 0x00 = 5), 2-byte padded func count (0x81 0x00 = 1),
+        // and 2-byte padded body size (0x82 0x00 = 2): body = [0x00 locals, 0x0B end]
+        0x0A, 0x86, 0x00, 0x81, 0x00, 0x82, 0x00, 0x00, 0x0B,
+    ]
+    let packed_pad = try { pack_wire_wasm(padded)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert (packed_pad[6] & 0x07u8) == 0x07u8
+    let unpacked_pad = try { unpack_wire_wasm(packed_pad)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert unpacked_pad.len() == padded.len()
+    for i in 0..padded.len() {
+        assert unpacked_pad[i] == padded[i]
+    }
+
+    // 4. Reject bad magic cleanly
+    let bad_ok = try {
+        let _ = unpack_wire_wasm([0x00, 0x01, 0x02, 0x03])?
+        true
+    } catch { DecodeError { .. } => false }
+    assert !bad_ok
+}

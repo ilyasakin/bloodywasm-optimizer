@@ -297,16 +297,10 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let code = func.code
         let n = code.len()
         let tl = total_locals.to_u64()
-        let state_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let state_kind: Vec<u8> = Vec.with_capacity<u8>(tl) // 0=none, 1=copy(src), 2=const(instr)
-        let state_copy: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let state_const: Vec<Instr> = Vec.with_capacity<Instr>(tl)
-        for _ in 0..tl {
-            state_gen.push(0)
-            state_kind.push(0)
-            state_copy.push(NO_INDEX)
-            state_const.push(Instr.Nop)
-        }
+        let state_gen = vec_u32(tl, 0)
+        let state_kind = vec_u8(tl, 0)
+        let state_copy = vec_u32(tl, NO_INDEX)
+        let state_const = vec_instr(tl, Instr.Nop)
         let active_copies: Vec<u32> = [] // indices currently holding a Copy alias
         let cur_gen: u32 = 1
 

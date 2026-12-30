@@ -1,0 +1,609 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v15.0 Track B: `.bwasm` v1 Columnar Split-Stream Wire Codec
+// Pure Blood (`caps: []`, 0 `unsafe`, 0 host imports, zero deep recursion).
+// Lossless 100% SHA-256 bit-exact: `unpack_wire_wasm(pack_wire_wasm(w)) == w`
+// for every valid Wasm binary (MVP + Sign-Ext + Bulk-Memory + Sat-Trunc +
+// Multi-Value + Ref-Types + Tail-Call + SIMD128 + Multi-Memory + Custom).
+//
+// Binary Wire Format `BWASM\x01`:
+//   [0..6]  magic+ver : 0x42 0x57 0x41 0x53 0x4D 0x01 ("BWASM\x01")
+//   [6]     flags     : u8
+//                       bit 0 (0x01) HAS_CODE_SECTION
+//                       bit 1 (0x02) HAS_RAW_BODY_LENS (0 => s[15] empty, recomputed)
+//                       bit 2 (0x04) HAS_RAW_SEC_HDR   (0 => canonical 0x0A + LEBs)
+//   [...]   prefix_len: u32 LEB128, prefix_bytes[prefix_len]
+//   [...]   suffix_len: u32 LEB128, suffix_bytes[suffix_len]
+//   [if flags & 0x01]:
+//     num_funcs: u32 LEB128
+//     [if flags & 0x04]:
+//       raw_sec_size_leb (until byte < 0x80)
+//       raw_func_cnt_leb (until byte < 0x80)
+//     stream_len[0..16]: 16 × u32 LEB128
+//     stream_data[0..16]: s[0] || s[1] || ... || s[15]
+//
+// 16 Columnar Streams:
+//   s[0]  localDecls   s[1]  opcodes     s[2]  subops      s[3]  blockTypes
+//   s[4]  branchDepths s[5]  callIdxs    s[6]  localIdxs   s[7]  globalIdxs
+//   s[8]  memAligns    s[9]  memOffs     s[10] i32Consts   s[11] i64Consts
+//   s[12] fConsts      s[13] v128Imms    s[14] miscImms    s[15] bodyLens (opt)
+// ============================================================================
+
+priv const BWASM_FLAG_HAS_CODE: u8 = 0x01
+priv const BWASM_FLAG_RAW_BODY_LENS: u8 = 0x02
+priv const BWASM_FLAG_RAW_SEC_HDR: u8 = 0x04
+priv const NUM_WIRE_STREAMS: u64 = 16
+
+pub fn is_wire_wasm(bytes: Vec<u8>) -> bool {
+    bytes.len() >= 7
+        && bytes[0] == 0x42
+        && bytes[1] == 0x57
+        && bytes[2] == 0x41
+        && bytes[3] == 0x53
+        && bytes[4] == 0x4D
+        && bytes[5] == 0x01
+}
+
+priv fn wire_read_u32_leb(data: Vec<u8>, mut pos: u64, end: u64) -> u32 fails { DecodeError } {
+    let val: u32 = 0
+    let shift: u32 = 0
+    for i in 0..5 {
+        if pos >= end {
+            fail DecodeError { message: "unexpected end in wire LEB128" }
+        }
+        let b = data[pos]
+        pos += 1
+        if i == 4 && ((b & 0x80) != 0 || (b & 0xF0) != 0) {
+            fail DecodeError { message: "invalid u32 LEB128 in wire stream" }
+        }
+        val = val | ((b & 0x7F).to_u32() << shift)
+        if b < 0x80 {
+            return val
+        }
+        shift += 7
+    }
+    fail DecodeError { message: "invalid u32 LEB128 in wire stream" }
+}
+
+// Copy a single LEB128 byte sequence verbatim from src[pos..end] into dst (0 arithmetic).
+priv fn wire_copy_leb(src: Vec<u8>, mut pos: u64, end: u64, mut dst: Vec<u8>) fails { DecodeError } {
+    for _ in 0..10 {
+        if pos >= end {
+            fail DecodeError { message: "unexpected end in wire LEB128" }
+        }
+        let b = src[pos]
+        pos += 1
+        dst.push(b)
+        if b < 0x80 {
+            return ()
+        }
+    }
+    fail DecodeError { message: "overlong LEB128 in wire stream" }
+}
+
+// Copy a u32 LEB128 byte sequence verbatim AND return its decoded u32 value.
+priv fn wire_copy_leb_u32(src: Vec<u8>, mut pos: u64, end: u64, mut dst: Vec<u8>) -> u32 fails { DecodeError } {
+    let val: u32 = 0
+    let shift: u32 = 0
+    for i in 0..5 {
+        if pos >= end {
+            fail DecodeError { message: "unexpected end in wire LEB128" }
+        }
+        let b = src[pos]
+        pos += 1
+        dst.push(b)
+        if i == 4 && ((b & 0x80) != 0 || (b & 0xF0) != 0) {
+            fail DecodeError { message: "invalid u32 LEB128 in wire stream" }
+        }
+        val = val | ((b & 0x7F).to_u32() << shift)
+        if b < 0x80 {
+            return val
+        }
+        shift += 7
+    }
+    fail DecodeError { message: "invalid u32 LEB128 in wire stream" }
+}
+
+priv fn wire_copy_fixed(src: Vec<u8>, mut pos: u64, end: u64, count: u64, mut dst: Vec<u8>) fails { DecodeError } {
+    if count > end - pos {
+        fail DecodeError { message: "unexpected end in wire bytes" }
+    }
+    let stop = pos + count
+    for i in pos..stop {
+        dst.push(src[i])
+    }
+    pos = stop
+}
+
+priv fn pack_body_into(
+    wasm: Vec<u8>,
+    mut pos: u64,
+    body_end: u64,
+    mut streams: Vec<Vec<u8>>,
+) fails { DecodeError } {
+    // s[0]: local declarations
+    let decl_cnt = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[0])?
+    for _ in 0..decl_cnt {
+        wire_copy_leb(wasm, mut pos, body_end, mut streams[0])?
+        wire_copy_fixed(wasm, mut pos, body_end, 1, mut streams[0])?
+    }
+
+    // Instruction stream until balanced final 0x0B End
+    let depth: u32 = 0
+    while pos < body_end {
+        let op = wasm[pos]
+        pos += 1
+        streams[1].push(op)
+        if op == 0x0B {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+            continue
+        }
+        if op >= 0x45 && op <= 0xC4 {
+            continue
+        }
+        if op >= 0x28 && op <= 0x3E {
+            let align = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[8])?
+            if (align & 0x40) != 0 {
+                wire_copy_leb(wasm, mut pos, body_end, mut streams[8])?
+            }
+            wire_copy_leb(wasm, mut pos, body_end, mut streams[9])?
+            continue
+        }
+        match op {
+            0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0xD1 => ()
+            0x02 | 0x03 | 0x04 => {
+                depth += 1
+                wire_copy_leb(wasm, mut pos, body_end, mut streams[3])?
+            }
+            0x0C | 0x0D => wire_copy_leb(wasm, mut pos, body_end, mut streams[4])?
+            0x0E => {
+                let n = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[4])?
+                for _ in 0..(n.to_u64() + 1) {
+                    wire_copy_leb(wasm, mut pos, body_end, mut streams[4])?
+                }
+            }
+            0x10 | 0x12 => wire_copy_leb(wasm, mut pos, body_end, mut streams[5])?
+            0x11 | 0x13 => {
+                wire_copy_leb(wasm, mut pos, body_end, mut streams[5])?
+                wire_copy_leb(wasm, mut pos, body_end, mut streams[5])?
+            }
+            0x1C => {
+                let n = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[14])?.to_u64()
+                wire_copy_fixed(wasm, mut pos, body_end, n, mut streams[14])?
+            }
+            0x20 | 0x21 | 0x22 => wire_copy_leb(wasm, mut pos, body_end, mut streams[6])?
+            0x23 | 0x24 => wire_copy_leb(wasm, mut pos, body_end, mut streams[7])?
+            0x25 | 0x26 | 0x3F | 0x40 | 0xD0 | 0xD2 => wire_copy_leb(wasm, mut pos, body_end, mut streams[14])?
+            0x41 => wire_copy_leb(wasm, mut pos, body_end, mut streams[10])?
+            0x42 => wire_copy_leb(wasm, mut pos, body_end, mut streams[11])?
+            0x43 => wire_copy_fixed(wasm, mut pos, body_end, 4, mut streams[12])?
+            0x44 => wire_copy_fixed(wasm, mut pos, body_end, 8, mut streams[12])?
+            0xFC => {
+                let sub = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[2])?
+                if sub > 17 {
+                    fail DecodeError { message: "unsupported 0xFC sub-opcode in wire pack" }
+                }
+                if sub >= 8 {
+                    wire_copy_leb(wasm, mut pos, body_end, mut streams[14])?
+                    if sub == 8 || sub == 10 || sub == 12 || sub == 14 {
+                        wire_copy_leb(wasm, mut pos, body_end, mut streams[14])?
+                    }
+                }
+            }
+            0xFD => {
+                let sub = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[2])?
+                let is_mem_lane = sub >= 84 && sub <= 91
+                if sub <= 11 || sub == 92 || sub == 93 || is_mem_lane {
+                    let align = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[8])?
+                    if (align & 0x40) != 0 {
+                        wire_copy_leb(wasm, mut pos, body_end, mut streams[8])?
+                    }
+                    wire_copy_leb(wasm, mut pos, body_end, mut streams[9])?
+                    if is_mem_lane {
+                        wire_copy_fixed(wasm, mut pos, body_end, 1, mut streams[13])?
+                    }
+                } else if sub == 12 || sub == 13 {
+                    wire_copy_fixed(wasm, mut pos, body_end, 16, mut streams[13])?
+                } else if sub >= 21 && sub <= 34 {
+                    wire_copy_fixed(wasm, mut pos, body_end, 1, mut streams[13])?
+                }
+            }
+            _ => fail DecodeError { message: "unsupported opcode in wire pack" }
+        }
+    }
+    if pos != body_end || depth != 0 {
+        fail DecodeError { message: "wire pack body boundary mismatch" }
+    }
+}
+
+pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+    let n = wasm.len()
+    if n < 8 || wasm[0] != 0x00 || wasm[1] != 0x61 || wasm[2] != 0x73 || wasm[3] != 0x6D
+        || wasm[4] != 0x01 || wasm[5] != 0x00 || wasm[6] != 0x00 || wasm[7] != 0x00
+    {
+        fail DecodeError { message: "invalid wasm magic or version" }
+    }
+
+    // Locate Section 10 (Code) boundaries while validating raw section framing
+    let pos: u64 = 8
+    let found_code = false
+    let code_sec_start: u64 = n
+    let code_payload_start: u64 = n
+    let code_sec_end: u64 = n
+    while pos < n {
+        let s_start = pos
+        let sec_id = wasm[pos]
+        pos += 1
+        let sec_size = wire_read_u32_leb(wasm, mut pos, n)?.to_u64()
+        if sec_size > n - pos {
+            fail DecodeError { message: "truncated wasm section" }
+        }
+        let s_end = pos + sec_size
+        if sec_id == 10 {
+            if found_code {
+                fail DecodeError { message: "duplicate code section" }
+            }
+            found_code = true
+            code_sec_start = s_start
+            code_payload_start = pos
+            code_sec_end = s_end
+        }
+        pos = s_end
+    }
+
+    let out = Vec.with_capacity<u8>(n + 128)
+    // Magic "BWASM\x01"
+    out.push(0x42); out.push(0x57); out.push(0x41); out.push(0x53); out.push(0x4D); out.push(0x01)
+
+    if !found_code {
+        out.push(0u8)
+        write_u32_leb(mut out, n.to_u32())
+        for i in 0..n { out.push(wasm[i]) }
+        write_u32_leb(mut out, 0u32)
+        return out
+    }
+
+    let streams: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(NUM_WIRE_STREAMS)
+    for _ in 0..NUM_WIRE_STREAMS {
+        streams.push([])
+    }
+
+    let sec_payload_len = (code_sec_end - code_payload_start).to_u32()
+    let sec_size_leb_len = code_payload_start - (code_sec_start + 1)
+    let cpos = code_payload_start
+    let num_funcs = wire_read_u32_leb(wasm, mut cpos, code_sec_end)?
+    let func_cnt_leb_len = cpos - code_payload_start
+    let raw_sec_hdr = sec_size_leb_len != leb_u32_size(sec_payload_len).to_u64()
+        || func_cnt_leb_len != leb_u32_size(num_funcs).to_u64()
+
+    let non_canon_body_len = false
+    for _ in 0..num_funcs {
+        let bl_start = cpos
+        let body_len = wire_copy_leb_u32(wasm, mut cpos, code_sec_end, mut streams[15])?
+        if (cpos - bl_start) != leb_u32_size(body_len).to_u64() {
+            non_canon_body_len = true
+        }
+        let b_len_u64 = body_len.to_u64()
+        if b_len_u64 > code_sec_end - cpos {
+            fail DecodeError { message: "truncated function body in wire pack" }
+        }
+        let b_end = cpos + b_len_u64
+        pack_body_into(wasm, mut cpos, b_end, mut streams)?
+    }
+    if cpos != code_sec_end {
+        fail DecodeError { message: "trailing bytes in code section" }
+    }
+
+    let flags: u8 = BWASM_FLAG_HAS_CODE
+    if non_canon_body_len {
+        flags = flags | BWASM_FLAG_RAW_BODY_LENS
+    } else {
+        streams[15].clear()
+    }
+    if raw_sec_hdr {
+        flags = flags | BWASM_FLAG_RAW_SEC_HDR
+    }
+
+    out.push(flags)
+    write_u32_leb(mut out, code_sec_start.to_u32())
+    for i in 0..code_sec_start { out.push(wasm[i]) }
+    let suffix_len = n - code_sec_end
+    write_u32_leb(mut out, suffix_len.to_u32())
+    for i in code_sec_end..n { out.push(wasm[i]) }
+    write_u32_leb(mut out, num_funcs)
+
+    if raw_sec_hdr {
+        for i in (code_sec_start + 1)..code_payload_start { out.push(wasm[i]) }
+        for i in code_payload_start..(code_payload_start + func_cnt_leb_len) { out.push(wasm[i]) }
+    }
+
+    for si in 0..NUM_WIRE_STREAMS {
+        write_u32_leb(mut out, streams[si].len().to_u32())
+    }
+    for si in 0..NUM_WIRE_STREAMS {
+        let st = streams[si]
+        for j in 0..st.len() { out.push(st[j]) }
+    }
+    out
+}
+
+priv fn unpack_body_into(
+    bwasm: Vec<u8>,
+    mut s_pos: Vec<u64>,
+    s_end: Vec<u64>,
+    mut body: Vec<u8>,
+) fails { DecodeError } {
+    // s[0]: local declarations
+    let p0 = s_pos[0]
+    let e0 = s_end[0]
+    let decl_cnt = wire_copy_leb_u32(bwasm, mut p0, e0, mut body)?
+    for _ in 0..decl_cnt {
+        wire_copy_leb(bwasm, mut p0, e0, mut body)?
+        wire_copy_fixed(bwasm, mut p0, e0, 1, mut body)?
+    }
+    s_pos[0] = p0
+
+    // Reconstruct instructions from streams s[1..14] until balanced final 0x0B End
+    let depth: u32 = 0
+    while s_pos[1] < s_end[1] {
+        let op = bwasm[s_pos[1]]
+        s_pos[1] = s_pos[1] + 1
+        body.push(op)
+        if op == 0x0B {
+            if depth == 0 {
+                return ()
+            }
+            depth -= 1
+            continue
+        }
+        if op >= 0x45 && op <= 0xC4 {
+            continue
+        }
+        if op >= 0x28 && op <= 0x3E {
+            let p8 = s_pos[8]
+            let align = wire_copy_leb_u32(bwasm, mut p8, s_end[8], mut body)?
+            if (align & 0x40) != 0 {
+                wire_copy_leb(bwasm, mut p8, s_end[8], mut body)?
+            }
+            s_pos[8] = p8
+            let p9 = s_pos[9]
+            wire_copy_leb(bwasm, mut p9, s_end[9], mut body)?
+            s_pos[9] = p9
+            continue
+        }
+        match op {
+            0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0xD1 => ()
+            0x02 | 0x03 | 0x04 => {
+                depth += 1
+                let p3 = s_pos[3]
+                wire_copy_leb(bwasm, mut p3, s_end[3], mut body)?
+                s_pos[3] = p3
+            }
+            0x0C | 0x0D => {
+                let p4 = s_pos[4]
+                wire_copy_leb(bwasm, mut p4, s_end[4], mut body)?
+                s_pos[4] = p4
+            }
+            0x0E => {
+                let p4 = s_pos[4]
+                let n = wire_copy_leb_u32(bwasm, mut p4, s_end[4], mut body)?
+                for _ in 0..(n.to_u64() + 1) {
+                    wire_copy_leb(bwasm, mut p4, s_end[4], mut body)?
+                }
+                s_pos[4] = p4
+            }
+            0x10 | 0x12 => {
+                let p5 = s_pos[5]
+                wire_copy_leb(bwasm, mut p5, s_end[5], mut body)?
+                s_pos[5] = p5
+            }
+            0x11 | 0x13 => {
+                let p5 = s_pos[5]
+                wire_copy_leb(bwasm, mut p5, s_end[5], mut body)?
+                wire_copy_leb(bwasm, mut p5, s_end[5], mut body)?
+                s_pos[5] = p5
+            }
+            0x1C => {
+                let p14 = s_pos[14]
+                let n = wire_copy_leb_u32(bwasm, mut p14, s_end[14], mut body)?.to_u64()
+                wire_copy_fixed(bwasm, mut p14, s_end[14], n, mut body)?
+                s_pos[14] = p14
+            }
+            0x20 | 0x21 | 0x22 => {
+                let p6 = s_pos[6]
+                wire_copy_leb(bwasm, mut p6, s_end[6], mut body)?
+                s_pos[6] = p6
+            }
+            0x23 | 0x24 => {
+                let p7 = s_pos[7]
+                wire_copy_leb(bwasm, mut p7, s_end[7], mut body)?
+                s_pos[7] = p7
+            }
+            0x25 | 0x26 | 0x3F | 0x40 | 0xD0 | 0xD2 => {
+                let p14 = s_pos[14]
+                wire_copy_leb(bwasm, mut p14, s_end[14], mut body)?
+                s_pos[14] = p14
+            }
+            0x41 => {
+                let p10 = s_pos[10]
+                wire_copy_leb(bwasm, mut p10, s_end[10], mut body)?
+                s_pos[10] = p10
+            }
+            0x42 => {
+                let p11 = s_pos[11]
+                wire_copy_leb(bwasm, mut p11, s_end[11], mut body)?
+                s_pos[11] = p11
+            }
+            0x43 | 0x44 => {
+                let p12 = s_pos[12]
+                let cnt = if op == 0x43 { 4u64 } else { 8u64 }
+                wire_copy_fixed(bwasm, mut p12, s_end[12], cnt, mut body)?
+                s_pos[12] = p12
+            }
+            0xFC => {
+                let p2 = s_pos[2]
+                let sub = wire_copy_leb_u32(bwasm, mut p2, s_end[2], mut body)?
+                s_pos[2] = p2
+                if sub > 17 {
+                    fail DecodeError { message: "unsupported 0xFC sub-opcode in wire unpack" }
+                }
+                if sub >= 8 {
+                    let p14 = s_pos[14]
+                    wire_copy_leb(bwasm, mut p14, s_end[14], mut body)?
+                    if sub == 8 || sub == 10 || sub == 12 || sub == 14 {
+                        wire_copy_leb(bwasm, mut p14, s_end[14], mut body)?
+                    }
+                    s_pos[14] = p14
+                }
+            }
+            0xFD => {
+                let p2 = s_pos[2]
+                let sub = wire_copy_leb_u32(bwasm, mut p2, s_end[2], mut body)?
+                s_pos[2] = p2
+                let is_mem_lane = sub >= 84 && sub <= 91
+                if sub <= 11 || sub == 92 || sub == 93 || is_mem_lane {
+                    let p8 = s_pos[8]
+                    let align = wire_copy_leb_u32(bwasm, mut p8, s_end[8], mut body)?
+                    if (align & 0x40) != 0 {
+                        wire_copy_leb(bwasm, mut p8, s_end[8], mut body)?
+                    }
+                    s_pos[8] = p8
+                    let p9 = s_pos[9]
+                    wire_copy_leb(bwasm, mut p9, s_end[9], mut body)?
+                    s_pos[9] = p9
+                    if is_mem_lane {
+                        let p13 = s_pos[13]
+                        wire_copy_fixed(bwasm, mut p13, s_end[13], 1, mut body)?
+                        s_pos[13] = p13
+                    }
+                } else if sub == 12 || sub == 13 {
+                    let p13 = s_pos[13]
+                    wire_copy_fixed(bwasm, mut p13, s_end[13], 16, mut body)?
+                    s_pos[13] = p13
+                } else if sub >= 21 && sub <= 34 {
+                    let p13 = s_pos[13]
+                    wire_copy_fixed(bwasm, mut p13, s_end[13], 1, mut body)?
+                    s_pos[13] = p13
+                }
+            }
+            _ => fail DecodeError { message: "unsupported opcode in wire unpack" }
+        }
+    }
+    fail DecodeError { message: "unexpected end of opcode stream in wire unpack" }
+}
+
+pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+    if !is_wire_wasm(bwasm) {
+        fail DecodeError { message: "invalid BWASM v1 header" }
+    }
+    let n = bwasm.len()
+    let flags = bwasm[6]
+    if (flags & 0xF8) != 0 {
+        fail DecodeError { message: "unsupported BWASM v1 flags" }
+    }
+    let pos: u64 = 7
+    let prefix_len = wire_read_u32_leb(bwasm, mut pos, n)?.to_u64()
+    if prefix_len > n - pos {
+        fail DecodeError { message: "truncated BWASM prefix" }
+    }
+    let prefix_start = pos
+    pos += prefix_len
+
+    let suffix_len = wire_read_u32_leb(bwasm, mut pos, n)?.to_u64()
+    if suffix_len > n - pos {
+        fail DecodeError { message: "truncated BWASM suffix" }
+    }
+    let suffix_start = pos
+    pos += suffix_len
+
+    if (flags & BWASM_FLAG_HAS_CODE) == 0 {
+        if pos != n {
+            fail DecodeError { message: "trailing bytes in BWASM container" }
+        }
+        let out = Vec.with_capacity<u8>(prefix_len)
+        for i in prefix_start..(prefix_start + prefix_len) { out.push(bwasm[i]) }
+        return out
+    }
+
+    let num_funcs = wire_read_u32_leb(bwasm, mut pos, n)?
+    let raw_sec_size_start: u64 = 0
+    let raw_sec_size_end: u64 = 0
+    let raw_fcnt_start: u64 = 0
+    let raw_fcnt_end: u64 = 0
+    let has_raw_hdr = (flags & BWASM_FLAG_RAW_SEC_HDR) != 0
+    if has_raw_hdr {
+        raw_sec_size_start = pos
+        let _ = wire_read_u32_leb(bwasm, mut pos, n)?
+        raw_sec_size_end = pos
+        raw_fcnt_start = pos
+        let _ = wire_read_u32_leb(bwasm, mut pos, n)?
+        raw_fcnt_end = pos
+    }
+
+    let s_lens: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
+    for _ in 0..NUM_WIRE_STREAMS {
+        s_lens.push(wire_read_u32_leb(bwasm, mut pos, n)?.to_u64())
+    }
+    let s_pos: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
+    let s_end: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
+    for si in 0..NUM_WIRE_STREAMS {
+        let sl = s_lens[si]
+        if sl > n - pos {
+            fail DecodeError { message: "truncated BWASM stream" }
+        }
+        s_pos.push(pos)
+        pos += sl
+        s_end.push(pos)
+    }
+    if pos != n {
+        fail DecodeError { message: "trailing bytes in BWASM container" }
+    }
+
+    // Reconstruct Section 10 payload
+    let code_payload = Vec.with_capacity<u8>(n - prefix_len - suffix_len + num_funcs.to_u64() * 2 + 32)
+    if has_raw_hdr {
+        for i in raw_fcnt_start..raw_fcnt_end { code_payload.push(bwasm[i]) }
+    } else {
+        write_u32_leb(mut code_payload, num_funcs)
+    }
+
+    let body = Vec.with_capacity<u8>(256)
+    let has_raw_bl = (flags & BWASM_FLAG_RAW_BODY_LENS) != 0
+    for _ in 0..num_funcs {
+        body.clear()
+        unpack_body_into(bwasm, mut s_pos, s_end, mut body)?
+        if has_raw_bl {
+            let p15 = s_pos[15]
+            let bl = wire_copy_leb_u32(bwasm, mut p15, s_end[15], mut code_payload)?
+            s_pos[15] = p15
+            if bl.to_u64() != body.len() {
+                fail DecodeError { message: "BWASM body length mismatch" }
+            }
+        } else {
+            write_u32_leb(mut code_payload, body.len().to_u32())
+        }
+        for j in 0..body.len() { code_payload.push(body[j]) }
+    }
+
+    for si in 0..NUM_WIRE_STREAMS {
+        if s_pos[si] != s_end[si] {
+            fail DecodeError { message: "unconsumed bytes in BWASM stream" }
+        }
+    }
+
+    let out = Vec.with_capacity<u8>(prefix_len + 8 + code_payload.len() + suffix_len)
+    for i in prefix_start..(prefix_start + prefix_len) { out.push(bwasm[i]) }
+    out.push(0x0A)
+    if has_raw_hdr {
+        for i in raw_sec_size_start..raw_sec_size_end { out.push(bwasm[i]) }
+    } else {
+        write_u32_leb(mut out, code_payload.len().to_u32())
+    }
+    for i in 0..code_payload.len() { out.push(code_payload[i]) }
+    for i in suffix_start..(suffix_start + suffix_len) { out.push(bwasm[i]) }
+    out
+}

@@ -1672,3 +1672,130 @@ test "mod v14 structured-cfg def_init allows in-loop fold without zero-init whil
     }
     assert z2 == 1
 }
+
+priv fn v15_fam_a(k: i32) -> FuncBody {
+    make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 11 }, Instr.I32Add,
+        Instr.I32Const { v: 22 }, Instr.I32Xor,
+        Instr.I32Const { v: 33 }, Instr.I32Add,
+        Instr.I32Const { v: 44 }, Instr.I32Xor,
+        Instr.I32Const { v: k }, Instr.I32Add, Instr.End
+    ])
+}
+
+priv fn v15_fam_b(k: i32) -> FuncBody {
+    make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Mul,
+        Instr.I32Const { v: 7 }, Instr.I32Sub,
+        Instr.I32Const { v: 5 }, Instr.I32Mul,
+        Instr.I32Const { v: 9 }, Instr.I32Sub,
+        Instr.I32Const { v: k }, Instr.I32Sub, Instr.End
+    ])
+}
+
+priv fn v15_wire_inline_mod() -> Module {
+    let mm = empty_test_module()
+    mm.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    mm.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Eqz, Instr.End]))
+    mm.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.Call { func_idx: 0 }, Instr.End
+    ]))
+    mm.exports.push(ExportEntry { name: "go", kind: ExportKind.Func, index: 1 })
+    mm
+}
+
+test "mod v15 4-gram jaccard tsp groups similar funcs and freezes band 1 in oz" {
+    // Part A: Whole-module `--optimize-for-wire` places structurally identical 4-gram sibling funcs adjacent!
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    // Interleave A, B, A, B so TSP must group them into A,A and B,B!
+    m.funcs.push(v15_fam_a(1))
+    m.funcs.push(v15_fam_b(2))
+    m.funcs.push(v15_fam_a(3))
+    m.funcs.push(v15_fam_b(4))
+    for i in 0..4u32 { m.exports.push(ExportEntry { name: "f", kind: ExportKind.Func, index: i }) }
+
+    let wopts = OptOptions.for_level(OptLevel.Oz)
+    wopts.optimize_for_wire = true
+    let ch = pass_wire_cluster(mut m, wopts)
+    assert ch
+    // Must pair the two A funcs adjacent and the two B funcs adjacent!
+    let a0 = m.funcs[0].code[2] == Instr.I32Add
+    let a1 = m.funcs[1].code[2] == Instr.I32Add
+    let a2 = m.funcs[2].code[2] == Instr.I32Add
+    let a3 = m.funcs[3].code[2] == Instr.I32Add
+    assert a0 == a1 && a2 == a3 && a0 != a2
+
+    // Part B: Default `-Oz` freezes Band 1 (< 128) order verbatim (0 raw bytes lost)!
+    let m2 = empty_test_module()
+    m2.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m2.funcs.push(v15_fam_a(1))
+    m2.funcs.push(v15_fam_b(2))
+    m2.funcs.push(v15_fam_a(3))
+    m2.funcs.push(v15_fam_b(4))
+    let oz_opts = OptOptions.for_level(OptLevel.Oz)
+    let _ = pass_wire_cluster(mut m2, oz_opts)
+    // Band 1 indices 0..3 stay in exact original order!
+    assert m2.funcs[0].code[2] == Instr.I32Add && m2.funcs[1].code[2] == Instr.I32Mul
+    assert m2.funcs[2].code[2] == Instr.I32Add && m2.funcs[3].code[2] == Instr.I32Mul
+}
+
+test "mod v15 adjacent local alignment aligns matching non-param locals with zero raw delta" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0: param 0; non-param locals 1, 2
+    // func 0 uses local 1 for +17/+19 and local 2 for *3/*5
+    m.funcs.push(make_func(0, [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 17 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 19 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Mul, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 5 }, Instr.I32Mul, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 2 }, Instr.I32Xor, Instr.End
+    ]))
+    // func 1 has identical pattern with non-param locals 1 & 2 swapped!
+    m.funcs.push(make_func(0, [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 17 }, Instr.I32Add, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 19 }, Instr.I32Add, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Mul, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 5 }, Instr.I32Mul, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.LocalGet { idx: 1 }, Instr.I32Xor, Instr.End
+    ]))
+    // func 2 keeps Band 1 non-trivial (>= 3 funcs so pass_wire_cluster runs)
+    m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.End]))
+
+    let before_bytes = measure_module_bytes(m)
+    let ch = pass_wire_cluster(mut m, OptOptions.for_level(OptLevel.Oz))
+    assert ch
+    // Exact 0 raw byte delta & func 1's first LocalSet is now aligned to local 1!
+    assert measure_module_bytes(m) == before_bytes
+    assert m.funcs[1].code[3] == (Instr.LocalSet { idx: 1 })
+    assert m.funcs[1].code[11] == (Instr.LocalSet { idx: 2 })
+}
+
+test "mod v15 wire-aware inline and outline opts guard multi-caller inline and >=128 outlines" {
+    // Part A: Multi-caller tiny leaf is inlined in default `-Oz`, but skipped under `--optimize-for-wire`!
+    let m_oz = v15_wire_inline_mod()
+    assert pass_inlining_opts(mut m_oz, OptOptions.for_level(OptLevel.Oz), empty_pgo_profile())
+    let m_wr = v15_wire_inline_mod()
+    let wopts = OptOptions.for_level(OptLevel.Oz)
+    wopts.optimize_for_wire = true
+    assert !pass_inlining_opts(mut m_wr, wopts, empty_pgo_profile())
+
+    // Part B: `pass_cross_func_outlining_opts` skips `>= 128` general outlines under `--optimize-for-wire`!
+    let m_out = empty_test_module()
+    m_out.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    for k in 0..130i32 {
+        let body: Vec<Instr> = if k < 5 {
+            [
+                Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 111111 }, Instr.I32Xor,
+                Instr.I32Const { v: 222222 }, Instr.I32Add, Instr.I32Const { v: 333333 }, Instr.I32Mul,
+                Instr.I32Const { v: 444444 }, Instr.I32Add, Instr.I32Const { v: 555555 }, Instr.I32Xor,
+                Instr.I32Const { v: 666666 }, Instr.I32Mul, Instr.I32Const { v: k }, Instr.I32Add, Instr.End
+            ]
+        } else {
+            [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: k }, Instr.I32Add, Instr.End]
+        }
+        m_out.funcs.push(make_func(0, [], move body))
+    }
+    assert !pass_cross_func_outlining_opts(mut m_out, wopts)
+    assert m_out.funcs.len() == 130
+}

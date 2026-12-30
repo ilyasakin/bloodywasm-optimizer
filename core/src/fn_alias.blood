@@ -105,9 +105,9 @@ pub fn mem_store_info(op: Instr) -> Option<(u32, u32)> {
     .Some((w, off))
 }
 
-// Rebuild any scalar load/store `Instr` with a new `offset` (shared by `fn_peephole` & `fn_mem2reg`).
-pub fn instr_with_memarg_offset(op: Instr, new_off: u32) -> Option<Instr> {
-    let (b, align, _) = memarg_opcode_info(op)
+// Rebuild any scalar load/store `Instr` with a new `(align, offset)` (shared by `fn_peephole`, `fn_mem2reg`, & Track A wire canonicalization).
+pub fn instr_with_memarg(op: Instr, align: u32, new_off: u32) -> Option<Instr> {
+    let (b, _, _) = memarg_opcode_info(op)
     if b == 0xFF { return .None }
     let rebuilt = match b {
         0x28u8 => Instr.I32Load { align, offset: new_off }
@@ -135,6 +135,41 @@ pub fn instr_with_memarg_offset(op: Instr, new_off: u32) -> Option<Instr> {
         _ => Instr.I64Store32 { align, offset: new_off }
     }
     .Some(rebuilt)
+}
+
+// Rebuild any scalar load/store `Instr` with a new `offset` preserving `align`.
+pub fn instr_with_memarg_offset(op: Instr, new_off: u32) -> Option<Instr> {
+    let (b, align, _) = memarg_opcode_info(op)
+    if b == 0xFF { return .None }
+    instr_with_memarg(op, align, new_off)
+}
+
+// Overdrive v15.0 Track A (`--optimize-for-wire` ONLY):
+// Canonicalize all Wasm `memarg.align` hints (`0 < align < 64`) to `0`.
+// Pure Wasm spec hint (0 semantic/trap change, 2^0 = 1 <= width is always valid).
+// Guarded by `align < 64` to remain future-safe for multi-memory bit-6 encodings.
+pub fn pass_canonicalize_memarg_align(mut m: Module) -> bool {
+    let changed = false
+    for f in mut m.funcs {
+        for i in 0..f.code.len() {
+            let op = f.code[i]
+            let (b, align, off) = memarg_opcode_info(op)
+            if b != 0xFF && align != 0 && align < 64 {
+                if instr_with_memarg(op, 0u32, off) is .Some(rep) {
+                    f.code[i] = rep
+                    changed = true
+                }
+            }
+        }
+        for s in 0..f.simd_mem.len() {
+            let sa = f.simd_mem[s].align
+            if sa != 0 && sa < 64 {
+                f.simd_mem[s].align = 0
+                changed = true
+            }
+        }
+    }
+    changed
 }
 
 // Lookup GlobalEffects bitmask for a direct `Call { func_idx }` (conservative on out-of-bounds).
