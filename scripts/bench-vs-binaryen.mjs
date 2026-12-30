@@ -475,10 +475,11 @@ function buildWasmtimeDriver(name, workDir) {
   return wasmPath;
 }
 
-function runWasmtimeBench(driverPath, targetPath, runs = 3) {
+function runWasmtimeBench(driverPath, targetPath, runs = 5) {
   const times = [];
   let checksum = '';
-  for (let i = 0; i < runs; i++) {
+  // 1 untimed warmup to eliminate macOS cold-process spawn spikes, then median of `runs` timed runs
+  for (let i = 0; i < runs + 1; i++) {
     const t0 = performance.now();
     const r = spawnSync(
       'wasmtime',
@@ -490,7 +491,7 @@ function runWasmtimeBench(driverPath, targetPath, runs = 3) {
       return { ok: false, error: (r.stderr || r.stdout).trim().slice(0, 200) };
     }
     checksum = r.stdout.trim();
-    times.push(dt);
+    if (i > 0) times.push(dt);
   }
   return { ok: true, ms: median(times), checksum };
 }
@@ -744,9 +745,9 @@ async function main() {
           if (hasWasmtime) {
             const drv = buildWasmtimeDriver(item.name, workDir);
             if (drv) {
-              const wtOrig = runWasmtimeBench(drv, item.path, 3);
-              const wtBinTnh = runWasmtimeBench(drv, binTnhPath, 3);
-              const wtBwoTnh = runWasmtimeBench(drv, bwoTnhPath, 3);
+              const wtOrig = runWasmtimeBench(drv, item.path, 5);
+              const wtBinTnh = runWasmtimeBench(drv, binTnhPath, 5);
+              const wtBwoTnh = runWasmtimeBench(drv, bwoTnhPath, 5);
               if (wtOrig.ok && wtBinTnh.ok && wtBwoTnh.ok) {
                 wasmtimeTnhRows.push({
                   name: `${item.name}.wasm`,
@@ -765,9 +766,9 @@ async function main() {
         if (hasWasmtime) {
           const drv = buildWasmtimeDriver(item.name, workDir);
           if (drv) {
-            const wtOrig = runWasmtimeBench(drv, item.path, 3);
-            const wtBin = runWasmtimeBench(drv, binO3Path, 3);
-            const wtBwo = runWasmtimeBench(drv, bwoO3Path, 3);
+            const wtOrig = runWasmtimeBench(drv, item.path, 5);
+            const wtBin = runWasmtimeBench(drv, binO3Path, 5);
+            const wtBwo = runWasmtimeBench(drv, bwoO3Path, 5);
             if (wtOrig.ok && wtBin.ok && wtBwo.ok) {
               wasmtimeRows.push({
                 name: `${item.name}.wasm`,

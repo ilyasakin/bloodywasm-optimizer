@@ -1,0 +1,274 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// JIT-Aware Register-Pressure & Tier-Up Cost Model (V8 TurboFan + Cranelift)
+// Pure Blood, Zero Unsafe, Zero Recursion, Zero Heap Allocations.
+// ============================================================================
+
+@derive(Copy, Eq)
+pub struct FuncJitProfile {
+    code_ops: u32
+    total_locals: u32
+    max_loop_depth: u32
+    loop_ops: u32
+    call_count: u32
+    br_table_count: u32
+    trap_count: u32
+    est_live_pressure: u32
+}
+
+priv fn popcount64(x: u64) -> u32 {
+    let v = x - ((x >> 1) & 0x5555_5555_5555_5555u64)
+    let v2 = (v & 0x3333_3333_3333_3333u64) + ((v >> 2) & 0x3333_3333_3333_3333u64)
+    let v3 = (v2 + (v2 >> 4)) & 0x0F0F_0F0F_0F0F_0F0Fu64
+    let v4 = v3 + (v3 >> 8)
+    let v5 = v4 + (v4 >> 16)
+    ((v5 + (v5 >> 32)) & 0x7Fu64).to_u32()
+}
+
+pub fn analyze_func_jit(f: FuncBody, num_params: u32) -> FuncJitProfile {
+    let n = f.code.len()
+    let code_ops = n.to_u32()
+    let total_locals = num_params + f.locals.len().to_u32()
+    let ctrl_depth: u32 = 0
+    let loop_mask: u64 = 0
+    let loop_depth: u32 = 0
+    let max_loop_depth: u32 = 0
+    let loop_ops: u32 = 0
+    let call_count: u32 = 0
+    let br_table_count: u32 = 0
+    let trap_count: u32 = 0
+    let loop_loc_lo: u64 = 0
+    let loop_loc_hi: u64 = 0
+    let loop_loc_over: u32 = 0
+    let any_loc_lo: u64 = 0
+    let any_loc_hi: u64 = 0
+    let any_loc_over: u32 = 0
+
+    for i in 0..n {
+        let op = f.code[i]
+        if loop_depth > 0 {
+            loop_ops += 1
+        }
+        match op {
+            Instr.Loop { .. } => {
+                if ctrl_depth < 64 {
+                    loop_mask = loop_mask | (1u64 << ctrl_depth.to_u64())
+                }
+                ctrl_depth += 1
+                loop_depth += 1
+                if loop_depth > max_loop_depth {
+                    max_loop_depth = loop_depth
+                }
+            }
+            Instr.Block { .. } | Instr.If { .. } => {
+                if ctrl_depth < 64 {
+                    loop_mask = loop_mask & (~(1u64 << ctrl_depth.to_u64()))
+                }
+                ctrl_depth += 1
+            }
+            Instr.End => {
+                if ctrl_depth > 0 {
+                    ctrl_depth -= 1
+                    if ctrl_depth < 64 {
+                        let bit = 1u64 << ctrl_depth.to_u64()
+                        if (loop_mask & bit) != 0 {
+                            loop_mask = loop_mask & (~bit)
+                            if loop_depth > 0 { loop_depth -= 1 }
+                        }
+                    } else if loop_depth > 0 {
+                        loop_depth -= 1
+                    }
+                }
+            }
+            Instr.Call { .. } | Instr.CallIndirect { .. }
+            | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => {
+                call_count += 1
+            }
+            Instr.BrTable { .. } => {
+                br_table_count += 1
+            }
+            Instr.Unreachable => {
+                trap_count += 1
+            }
+            Instr.LocalGet { idx } | Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                if idx < 64 {
+                    let b = 1u64 << idx.to_u64()
+                    any_loc_lo = any_loc_lo | b
+                    if loop_depth > 0 { loop_loc_lo = loop_loc_lo | b }
+                } else if idx < 128 {
+                    let b = 1u64 << (idx - 64).to_u64()
+                    any_loc_hi = any_loc_hi | b
+                    if loop_depth > 0 { loop_loc_hi = loop_loc_hi | b }
+                } else {
+                    any_loc_over += 1
+                    if loop_depth > 0 { loop_loc_over += 1 }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let raw_any = popcount64(any_loc_lo) + popcount64(any_loc_hi) + any_loc_over
+    let any_active = if raw_any > total_locals { total_locals } else { raw_any }
+    let est_live_pressure = if max_loop_depth > 0 {
+        let raw_loop = popcount64(loop_loc_lo) + popcount64(loop_loc_hi) + loop_loc_over
+        let loop_active = if raw_loop > total_locals { total_locals } else { raw_loop }
+        let outer = if total_locals > loop_active { (total_locals - loop_active) / 4 } else { 0u32 }
+        let p = loop_active + outer
+        if p > total_locals { total_locals } else { p }
+    } else {
+        any_active
+    }
+
+    FuncJitProfile {
+        code_ops
+        total_locals
+        max_loop_depth
+        loop_ops
+        call_count
+        br_table_count
+        trap_count
+        est_live_pressure
+    }
+}
+
+@derive(Copy, Eq)
+pub struct JitInlineFlags {
+    in_loop: bool = false
+    is_single_caller: bool = false
+    large_mod: bool = false
+    pgo_hot: bool = false
+    tnh: bool = false
+}
+
+// Enforces V8 TurboFan tier-up bytecode size budget & TurboFan/Cranelift register-spill ceilings.
+pub fn jit_allow_inline(
+    caller: FuncJitProfile,
+    callee: FuncJitProfile,
+    flags: JitInlineFlags,
+) -> bool {
+    let in_loop = flags.in_loop
+    let is_single_caller = flags.is_single_caller
+    let large_mod = flags.large_mod
+    let pgo_hot = flags.pgo_hot
+    let tnh = flags.tnh
+    if callee.code_ops <= 12 && callee.total_locals <= 4 && caller.code_ops <= 24000 {
+        return true
+    }
+
+    // Allow small hot helpers inside big VM/emulator loops in non-large modules (e.g. bloodpsx/blooddoom/bloodywasm)
+    if !large_mod && in_loop && callee.code_ops <= 140
+        && caller.code_ops <= 28000
+        && (caller.total_locals + callee.total_locals) <= 80
+    {
+        return true
+    }
+
+    let max_caller_ops: u32 = if large_mod {
+        if tnh { 4000u32 } else { 2500u32 }
+    } else if pgo_hot || in_loop {
+        if tnh { 5500u32 } else { 4200u32 }
+    } else if is_single_caller {
+        3500u32
+    } else {
+        2800u32
+    }
+
+    if caller.code_ops + callee.code_ops > max_caller_ops {
+        if !(callee.code_ops <= 24 && !large_mod && (in_loop || pgo_hot) && caller.code_ops <= 12000) {
+            return false
+        }
+    }
+
+    let proj_press = caller.est_live_pressure + callee.est_live_pressure
+    let proj_locs = caller.total_locals + callee.total_locals
+    let max_press: u32 = if in_loop {
+        if large_mod && !tnh { 30u32 } else if !tnh { 38u32 } else { 44u32 }
+    } else if large_mod && !tnh {
+        48u32
+    } else {
+        60u32
+    }
+
+    if callee.code_ops > 16 && (proj_press > max_press || proj_locs > 96) {
+        return false
+    }
+
+    if large_mod && !tnh && callee.trap_count >= 4 && (caller.trap_count + callee.trap_count) > 64 {
+        return false
+    }
+
+    true
+}
+
+pub fn jit_allow_clone(callee: FuncJitProfile, n_funcs: u32, pgo_hot: bool) -> bool {
+    if callee.code_ops < 12 || callee.code_ops > 220 {
+        return false
+    }
+    if callee.br_table_count > 0 || callee.total_locals > 24 {
+        return false
+    }
+    if n_funcs > 700 && (!pgo_hot || callee.code_ops > 120) {
+        return false
+    }
+    true
+}
+
+// Guard polymorphic call_indirect promotion (ICP): require >= 256 total hits, >= 50% top1 share,
+// and caller bytecode/register-pressure headroom so large modules don't regress TurboFan tier-up.
+pub fn jit_allow_icp(
+    caller: FuncJitProfile,
+    top1_hits: u32,
+    total_hits: u32,
+    large_mod: bool,
+) -> bool {
+    if total_hits < 256 || top1_hits.to_u64() * 2u64 < total_hits.to_u64() {
+        return false
+    }
+    let max_ops: u32 = if large_mod { 3000u32 } else { 6000u32 }
+    let max_press: u32 = if large_mod { 32u32 } else { 44u32 }
+    caller.code_ops <= max_ops && caller.est_live_pressure <= max_press && caller.total_locals <= 64
+}
+
+// Guard BOLT hot-cold splitting: avoid adding call-clobber barriers to tight/non-bloated callers.
+pub fn jit_allow_hot_cold_split(
+    caller: FuncJitProfile,
+    arm_ops: u32,
+    live_in: u32,
+    is_trapping: bool,
+    pgo_fc: u64,
+) -> bool {
+    if is_trapping {
+        return arm_ops >= 8 && live_in <= 6 && caller.code_ops >= 48
+    }
+    if arm_ops < 24 || live_in > 4 || pgo_fc < 200 {
+        return false
+    }
+    if caller.code_ops < 160 {
+        return false
+    }
+    caller.est_live_pressure <= 40 || caller.code_ops >= 400
+}
+
+// Guard br_table hot-case peeling against register spills & weak dispatch skew.
+pub fn jit_allow_br_table_peel(caller: FuncJitProfile, table_len: u32, hot_pct: u32) -> bool {
+    if table_len < 4 || caller.est_live_pressure > 36 || caller.total_locals > 48 || caller.code_ops > 4000 {
+        return false
+    }
+    if hot_pct >= 35 {
+        return true
+    }
+    hot_pct >= 25 && caller.est_live_pressure <= 24 && caller.code_ops <= 1200
+}
+
+// Guard loop unrolling / versioning against Cranelift & TurboFan inner-loop register spills.
+pub fn jit_allow_loop_unroll(caller: FuncJitProfile, loop_ops: u32, extra_locals: u32) -> bool {
+    if loop_ops == 0 || loop_ops > 120 {
+        return false
+    }
+    if caller.est_live_pressure + extra_locals > 28 || caller.total_locals + extra_locals > 44 {
+        return false
+    }
+    caller.code_ops + loop_ops <= 4000
+}

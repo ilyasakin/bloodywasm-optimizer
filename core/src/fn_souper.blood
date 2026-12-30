@@ -590,10 +590,11 @@ priv fn local_written_in_slice(code: Vec<Instr>, s: u64, e: u64, loc: u32, skip_
     false
 }
 
-priv fn souper_scev_bce_func(mut func: FuncBody) -> bool {
+priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
     let code = func.code
     let n = code.len()
     if n < 14 { return false }
+    let jp = analyze_func_jit(func, num_params)
     let bmap = compute_block_map(code)
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 64)
     let new_br_tables: Vec<Vec<u32>> = []
@@ -745,7 +746,7 @@ priv fn souper_scev_bce_func(mut func: FuncBody) -> bool {
                         }
                     }
 
-                    if exit_kind != 0 {
+                    if exit_kind != 0 && jit_allow_loop_unroll(jp, (le - i + 1).to_u32(), 0u32) {
                         // Emit pure 0-local guard proving every iteration is strictly `<_u len` with ZERO wrap!
                         // Helper: push `max_iv` expression inline (at most 4 ops!)
                         if exit_kind == 1 {
@@ -864,21 +865,24 @@ pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
         let fc = false
         if souper_demanded_bits_func(mut f) { fc = true }
         if souper_known_bits_func(mut f, param_counts[idx], at) { fc = true }
-        if speed_mode && souper_scev_bce_func(mut f) { fc = true }
+        if speed_mode && souper_scev_bce_func(mut f, param_counts[idx]) { fc = true }
         if fc { any_changed = true }
         idx += 1
     }
     any_changed
 }
 
-// Weapon V9-2b: Static 1-case sparse peeling + BPGO v2 Hot-Case `br_table` Peeling!
+// Weapon V9-2b + V10-JIT: Static 1-case sparse peeling + JIT-gated BPGO v2 Hot-Case `br_table` Peeling!
 priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfile) -> bool {
     let code = func.code
     let n = code.len()
     if func.br_tables.is_empty() || n < 3 { return false }
-    let can_pgo_peel = !pgo.brt_sites.is_empty()
-        && func.pgo_id != NO_INDEX
-        && num_params + func.locals.len().to_u32() < 36u32
+    let has_pgo = !pgo.brt_sites.is_empty() && func.pgo_id != NO_INDEX
+    let jp = if has_pgo {
+        analyze_func_jit(func, num_params)
+    } else {
+        FuncJitProfile { code_ops: 0, total_locals: 0, max_loop_depth: 0, loop_ops: 0, call_count: 0, br_table_count: 0, trap_count: 0, est_live_pressure: 0 }
+    }
     let sel_l: u32 = NO_INDEX
     let brt_ord: u32 = 0
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 16)
@@ -916,10 +920,15 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
                 && (code[i - 1] is Instr.LocalGet { .. })
                 && (code[i - 2] is Instr.BrIf { .. })
                 && code[i - 3] == Instr.I32Eq
-            if can_pgo_peel && !already_peeled && tbl.len() >= 3 {
+            if has_pgo && !already_peeled && tbl.len() >= 4 {
                 if pgo_lookup_brt(pgo, func.pgo_id, cur_ord) is .Some(site) {
                     let s1 = site.top1_slot.to_u64()
-                    if site.total_hits >= 128u64 && s1 < tbl.len() && site.top1_hits * 4u64 >= site.total_hits {
+                    let hot_pct: u32 = if site.total_hits > 0u64 {
+                        ((site.top1_hits * 100u64) / site.total_hits).to_u32()
+                    } else { 0u32 }
+                    if site.total_hits >= 128u64 && s1 < tbl.len()
+                        && jit_allow_br_table_peel(jp, tbl.len().to_u32(), hot_pct)
+                    {
                         if sel_l == NO_INDEX {
                             sel_l = num_params + func.locals.len().to_u32()
                             func.locals.push(ValType.I32)
@@ -929,7 +938,10 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
                         push_tag(mut out, 5u32)
                         push_brif(mut out, tbl[s1])
                         let s2 = site.top2_slot.to_u64()
-                        if s2 < tbl.len() && s2 != s1 && site.top2_hits * 4u64 >= site.total_hits {
+                        if s2 < tbl.len() && s2 != s1
+                            && site.top2_hits * 4u64 >= site.total_hits
+                            && jp.est_live_pressure <= 28u32
+                        {
                             push_lget(mut out, sel_l)
                             push_i32c(mut out, site.top2_slot.to_i32())
                             push_tag(mut out, 5u32)
@@ -984,7 +996,8 @@ priv fn cfg_canon_pgo_branches(mut func: FuncBody, pgo: PgoProfile) -> bool {
             if !already_inv && elp_u != NO_INDEX && ep_u != NO_INDEX {
                 if pgo_lookup_branch(pgo, func.pgo_id, cur_ord) is .Some((taken, not_taken)) {
                     let tot = taken.to_u64() + not_taken.to_u64()
-                    if tot >= 64u64 && not_taken.to_u64() > taken.to_u64() * 3u64 {
+                    let can_free_inv = !out.is_empty() && (invert_int_cmp(out[out.len() - 1]) is .Some(_))
+                    if tot >= 128u64 && not_taken.to_u64() > taken.to_u64() * 4u64 && (can_free_inv || tot >= 2048u64) {
                         // Invert condition cheaply (fold int cmp directly if possible, else push I32Eqz!)
                         if !out.is_empty() && invert_int_cmp(out[out.len() - 1]) is .Some(inv_cmp) {
                             out[out.len() - 1] = inv_cmp

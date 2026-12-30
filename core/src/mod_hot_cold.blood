@@ -19,10 +19,11 @@ priv fn pass_hot_cold_split_scan_func(
 ) {
     let code = m.funcs[fi].code
     let clen = code.len()
-    if clen < 24 { return () }
+    if clen < 48 { return () }
     let body_lim = clen - 1
+    let caller_jit = analyze_func_jit(m.funcs[fi], m.func_param_count(fi))
     let orig_pgo_id = m.funcs[fi].pgo_id
-    let can_pgo_nontrap = !pgo.branch_counts.is_empty() && orig_pgo_id != NO_INDEX && pgo_fc >= 100
+    let can_pgo_nontrap = !pgo.branch_counts.is_empty() && orig_pgo_id != NO_INDEX && pgo_fc >= 200
 
     let stk_kind: Vec<u8> = []
     let stk_pc: Vec<u64> = []
@@ -100,7 +101,9 @@ priv fn pass_hot_cold_split_scan_func(
                     true
                 }
 
-                if ok && blen > locs.len() + 4 {
+                if ok && blen > locs.len() + 4
+                    && jit_allow_hot_cold_split(caller_jit, blen.to_u32(), locs.len().to_u32(), is_trap, pgo_fc)
+                {
                     let sh: u32 = if loop_depth > 4 { 4 } else { loop_depth }
                     c_fi.push(fi.to_u32())
                     c_bs.push(bs.to_u32())

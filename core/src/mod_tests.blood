@@ -1004,10 +1004,10 @@ test "mod v7 bolt polymorphic pgo top-2 icp promotes hot targets idempotently" {
             func_idx: 3
             site_ord: 0
             top1_slot: 2
-            top1_hits: 75
+            top1_hits: 300
             top2_slot: 0
-            top2_hits: 25
-            total_hits: 100
+            top2_hits: 100
+            total_hits: 400
         }]
         branch_counts: []
     }
@@ -1135,8 +1135,11 @@ test "mod v8 pgo_id survives dae and multi-round inlining for low-entry hot loop
         Instr.LocalGet { idx: 0 }, Instr.End
     ])
     f2.pgo_id = 2
-    // func 3: dead 0-count caller (must NOT receive inlining under PGO!)
-    let f3 = make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.End])
+    // func 3: dead 0-count caller calling leaf twice (must NOT receive multi-caller duplication under PGO!)
+    let f3 = make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 },
+        Instr.Call { func_idx: 0 }, Instr.End
+    ])
     f3.pgo_id = 3
     m.funcs.push(move f0)
     m.funcs.push(move f1)
@@ -1158,13 +1161,13 @@ test "mod v8 pgo_id survives dae and multi-round inlining for low-entry hot loop
         if m.funcs[frame_idx].code[pc] is Instr.Call { .. } { frame_calls += 1 }
     }
     assert frame_calls == 0
-    // Dead 0-count caller must NOT have had func 0 inlined!
+    // Dead 0-count caller must NOT have received multi-caller duplication of func 0!
     let dead_idx = m.exports[1].index.to_u64()
     let dead_calls: u32 = 0
     for pc in 0..m.funcs[dead_idx].code.len() {
         if m.funcs[dead_idx].code[pc] is Instr.Call { .. } { dead_calls += 1 }
     }
-    assert dead_calls == 1
+    assert dead_calls == 2
 }
 
 test "mod v8 oz small-module folds large single-use helper with zero duplication" {
@@ -1295,7 +1298,7 @@ test "mod v9 bolt split v2 outlines 0-hit non-trap if-empty arm under bpgo v2" {
     m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
     m.types.push(FuncType { params: [ValType.I32], results: [] })           // 1: side-effecting cold callee
     m.funcs.push(make_func(1, [], [Instr.Nop, Instr.End]))
-    // func 1 (pgo_id=1): hot function with a 14-op NON-TRAPPING If(Empty) arm that had 0 hits!
+    // func 1 (pgo_id=1): hot function (>= 160 ops) with a >= 24-op NON-TRAPPING If(Empty) arm that had 0 hits!
     let body: Vec<Instr> = [
         Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 100 }, Instr.I32GtU,
         Instr.If { bt: BlockType.Empty },
@@ -1304,10 +1307,16 @@ test "mod v9 bolt split v2 outlines 0-hit non-trap if-empty arm under bpgo v2" {
             Instr.I32Const { v: 3 }, Instr.I32Xor,
             Instr.I32Const { v: 4 }, Instr.I32Add,
             Instr.I32Const { v: 5 }, Instr.I32Xor,
+            Instr.I32Const { v: 6 }, Instr.I32Add,
+            Instr.I32Const { v: 7 }, Instr.I32Mul,
+            Instr.I32Const { v: 8 }, Instr.I32Xor,
+            Instr.I32Const { v: 9 }, Instr.I32Add,
+            Instr.I32Const { v: 10 }, Instr.I32Xor,
+            Instr.I32Const { v: 11 }, Instr.I32Add,
             Instr.Call { func_idx: 0 },
         Instr.End
     ]
-    for _ in 0..8 {
+    for _ in 0..36 {
         body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.I32Const { v: 1 })
         body.push(Instr.I32Add); body.push(Instr.Drop)
     }
@@ -1380,4 +1389,44 @@ test "mod v9 oz in-loop single-use inline skips unprofitable zero-init bloat and
     m2.exports.push(ExportEntry { name: "b", kind: ExportKind.Func, index: 1 })
     assert !pass_inlining(mut m2, OptLevel.Oz)
     assert m2.funcs.len() == 2
+}
+
+test "mod v10 jit cost gates block weak pgo icp and allow small single-caller fold in cold pgo caller" {
+    // Part A: Weak ICP (< 256 total hits) must be blocked by jit_allow_icp!
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] })
+    for k in 1..4i32 {
+        m.funcs.push(make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: k }, Instr.I32Add, Instr.End]))
+    }
+    let d = make_func(1, [], [Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.CallIndirect { type_idx: 0, table_idx: 0 }, Instr.End])
+    d.pgo_id = 3
+    m.funcs.push(move d)
+    m.tables.push(TableType { elem_type: ValType.FuncRef, limits: Limits { min: 3, max: .Some(3) } })
+    m.elems.push(ElemSegment {
+        mode: ElemMode.Active, table_idx: 0, offset_expr: [Instr.I32Const { v: 0 }, Instr.End],
+        elem_type: ValType.FuncRef, use_exprs: false, func_idxs: [0, 1, 2], init_exprs: []
+    })
+    m.exports.push(ExportEntry { name: "disp", kind: ExportKind.Func, index: 3 })
+    let weak_pgo = PgoProfile {
+        func_counts: [5, 5, 10, 20]
+        icp_sites: [PgoIcpSite { func_idx: 3, site_ord: 0, top1_slot: 2, top1_hits: 15, top2_slot: 0, top2_hits: 5, total_hits: 20 }]
+        branch_counts: []
+        brt_sites: []
+    }
+    assert !pass_devirt_with_pgo(mut m, OptLevel.O2, weak_pgo)
+
+    // Part B: 0-count PGO caller STILL allows zero-duplication small single-caller fold (<= 48 ops)!
+    let m2 = empty_test_module()
+    m2.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    let h = make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 7 }, Instr.I32Add, Instr.End])
+    h.pgo_id = 0
+    let c = make_func(0, [], [Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.End])
+    c.pgo_id = 1
+    m2.funcs.push(move h)
+    m2.funcs.push(move c)
+    m2.exports.push(ExportEntry { name: "cold", kind: ExportKind.Func, index: 1 })
+    let cold_pgo = PgoProfile { func_counts: [0, 0], icp_sites: [], branch_counts: [], brt_sites: [] }
+    assert pass_inlining_with_pgo(mut m2, OptLevel.O3, cold_pgo)
+    assert m2.funcs.len() == 1
 }

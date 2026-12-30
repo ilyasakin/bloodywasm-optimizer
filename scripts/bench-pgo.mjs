@@ -405,10 +405,10 @@ function buildWasmtimeDriver(name, workDir) {
   return r.status === 0 ? wasmPath : null;
 }
 
-function runWasmtimeBench(driverPath, targetPath, runs = 3) {
+function runWasmtimeBench(driverPath, targetPath, runs = 5) {
   const times = [];
   let checksum = '';
-  for (let i = 0; i < runs; i++) {
+  for (let i = 0; i < runs + 1; i++) {
     const t0 = performance.now();
     const r = spawnSync(
       'wasmtime',
@@ -420,7 +420,7 @@ function runWasmtimeBench(driverPath, targetPath, runs = 3) {
       return { ok: false, error: (r.stderr || r.stdout).trim().slice(0, 200) };
     }
     checksum = r.stdout.trim();
-    times.push(dt);
+    if (i > 0) times.push(dt);
   }
   return { ok: true, ms: median(times), checksum };
 }
@@ -607,11 +607,11 @@ async function main() {
       if (hasWasmtime && (item.name === 'bloodpsx' || item.name === 'bloodquake')) {
         const drv = buildWasmtimeDriver(item.name, workDir);
         if (drv) {
-          const wOrig = runWasmtimeBench(drv, item.path, 3);
-          const wBin = runWasmtimeBench(drv, binO3Path, 3);
-          const wBwo = runWasmtimeBench(drv, bwoO3Path, 3);
-          const wPgo = runWasmtimeBench(drv, bwoPgoO3Path, 3);
-          const wPgoTnh = !opts.skipTnh ? runWasmtimeBench(drv, bwoPgoTnhPath, 3) : null;
+          const wOrig = runWasmtimeBench(drv, item.path, 5);
+          const wBin = runWasmtimeBench(drv, binO3Path, 5);
+          const wBwo = runWasmtimeBench(drv, bwoO3Path, 5);
+          const wPgo = runWasmtimeBench(drv, bwoPgoO3Path, 5);
+          const wPgoTnh = !opts.skipTnh ? runWasmtimeBench(drv, bwoPgoTnhPath, 5) : null;
           if (wOrig.ok && wBin.ok && wBwo.ok && wPgo.ok) {
             assert.equal(wBwo.checksum, wOrig.checksum, `Wasmtime checksum mismatch BWO -O3 on ${item.name}`);
             assert.equal(wPgo.checksum, wOrig.checksum, `Wasmtime checksum mismatch BWO -O3 --pgo-use on ${item.name}`);

@@ -2571,3 +2571,141 @@ test "overdrive_v9_simd_and_bpgo_v2" {
     } else { false }
     assert has_peeled_brif
 }
+
+test "overdrive_v10_jit_cost_and_loop_liveness" {
+    // 1. Fixed-point backward liveness DSE inside loops (`c-raster-dct` / `rust-lz-crc` shape):
+    //    `$tmp` (local 2) is zero-initialized inside the loop, only written-then-read inside `if`,
+    //    while `$acc` (local 3) IS genuinely live across the loop back-edge!
+    //    -> `0; local.set 2` MUST be eliminated, while `local.set 3` MUST be preserved!
+    let m_lp = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.I32Const { v: 0 },
+        Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 0 },
+        Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Const { v: 7 },
+        Instr.I32Add,
+        Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 3 },
+        Instr.LocalGet { idx: 2 },
+        Instr.I32Add,
+        Instr.LocalSet { idx: 3 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: -1 },
+        Instr.I32Add,
+        Instr.LocalTee { idx: 0 },
+        Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 3 },
+        Instr.End,
+    ])
+    assert pass_simplify_locals(mut m_lp)
+    let has_zero_init_2 = false
+    for k in 0..(m_lp.funcs[0].code.len() - 1) {
+        if m_lp.funcs[0].code[k] == (Instr.I32Const { v: 0 })
+            && m_lp.funcs[0].code[k + 1] == (Instr.LocalSet { idx: 2 })
+        {
+            has_zero_init_2 = true
+        }
+    }
+    assert !has_zero_init_2
+    let has_acc_write = for op in m_lp.funcs[0].code {
+        if op == (Instr.LocalSet { idx: 3 }) || op == (Instr.LocalTee { idx: 3 }) { break true }
+    } else { false }
+    assert has_acc_write
+
+    // 2. Soundness test: `$x` (local 1) read in `then` arm and written in `else` arm inside loop
+    //    MUST stay live across loop back-edge (`local.set 1` MUST NOT be deleted!).
+    let m_snd = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 1 },
+        Instr.I32And,
+        Instr.If { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 1 },
+        Instr.LocalGet { idx: 2 },
+        Instr.I32Add,
+        Instr.LocalSet { idx: 2 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalSet { idx: 1 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: -1 },
+        Instr.I32Add,
+        Instr.LocalTee { idx: 0 },
+        Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 2 },
+        Instr.End,
+    ])
+    let _ = pass_simplify_locals(mut m_snd)
+    let kept_x_set = for op in m_snd.funcs[0].code {
+        if op == (Instr.LocalSet { idx: 1 }) || op == (Instr.LocalTee { idx: 1 }) { break true }
+    } else { false }
+    assert kept_x_set
+
+    // 3. `jit_allow_br_table_peel` blocks peeling on high-register-pressure function (> 48 locals)!
+    let many_locs: Vec<ValType> = []
+    for _ in 0..50 { many_locs.push(ValType.I32) }
+    let m_hi_brt = make_test_module([ValType.I32], [ValType.I32], many_locs, [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.BrTable { table_idx: 0, default_depth: 2 },
+        Instr.End,
+        Instr.I32Const { v: 10 }, Instr.Return,
+        Instr.End,
+        Instr.I32Const { v: 20 }, Instr.Return,
+        Instr.End,
+        Instr.I32Const { v: 30 },
+        Instr.End,
+    ])
+    m_hi_brt.funcs[0].pgo_id = 0u32
+    m_hi_brt.funcs[0].br_tables.push([0u32, 1u32, 0u32, 1u32])
+    let pgo_hi = PgoProfile {
+        func_counts: [500u64]
+        icp_sites: []
+        branch_counts: []
+        brt_sites: [PgoIcpSite {
+            func_idx: 0u32, site_ord: 0u32,
+            top1_slot: 1u32, top1_hits: 400u64,
+            top2_slot: 0u32, top2_hits: 50u64,
+            total_hits: 500u64
+        }]
+    }
+    let _ = pass_cfg_with_pgo(mut m_hi_brt, OptLevel.O3, pgo_hi)
+    let peeled_hi = for op in m_hi_brt.funcs[0].code {
+        if op is Instr.BrIf { .. } { break true }
+    } else { false }
+    assert !peeled_hi
+
+    // 4. `jit_allow_loop_unroll` blocks SCEV loop versioning on high-local function (> 44 locals)!
+    let many_locs2: Vec<ValType> = []
+    for _ in 0..45 { many_locs2.push(ValType.I32) }
+    let m_hi_scev = make_test_module([ValType.I64, ValType.I64, ValType.I64], [ValType.I64], many_locs2, [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I64Add,
+        Instr.LocalGet { idx: 2 },
+        Instr.I64GeU,
+        Instr.BrIf { depth: 1 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I64Const { v: 1 },
+        Instr.I64Add,
+        Instr.LocalTee { idx: 1 },
+        Instr.I64Const { v: 127 },
+        Instr.I64Ne,
+        Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+        Instr.LocalGet { idx: 1 },
+        Instr.End,
+    ])
+    assert !pass_souper_dataflow(mut m_hi_scev, OptLevel.O3)
+}

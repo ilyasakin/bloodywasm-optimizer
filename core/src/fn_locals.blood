@@ -589,11 +589,11 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
     }
 
     // ----------------------------------------------------------------------
-    // Step 2c: Exact Single-Pass O(N) 128-bit Backward Local Liveness DSE!
-    // Replaces any dead `LocalSet $x` (where `$x` cannot be read before exit
-    // or overwrite along ANY path) with `Drop`, deletes dead `LocalTee $x`,
-    // and records `dead_after_get[pc]` for Step 3 single-def sinking even on
-    // coalesced / reused locals and parameters!
+    // Step 2c: Exact Iterative Fixed-Point 128-bit Backward Local Liveness DSE!
+    // Computes exact minimal `loop_live_in` across loops (1 pass for loop-free
+    // funcs, <=6 passes for nested loops with sound `all_ones` fallback), so
+    // dead inlined zero-inits (`i32.const 0; local.set $x`) inside loops are
+    // 100% eliminated and `dead_after_get[pc]` is exact for Step 3 sinking!
     // ----------------------------------------------------------------------
     let dead_after_get: Vec<bool> = []
     let has_dead_after = false
@@ -604,166 +604,190 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
             let end_to_open: Vec<u32> = Vec.with_capacity<u32>(n)
             let open_has_else: Vec<bool> = Vec.with_capacity<bool>(n)
-            let loop_r: Vec<u64> = Vec.with_capacity<u64>(n * 2)
             let dag: Vec<bool> = Vec.with_capacity<bool>(n)
             for _ in 0..n {
-                end_to_open.push(NO_INDEX); open_has_else.push(false)
-                loop_r.push(0); loop_r.push(0); dag.push(false)
+                end_to_open.push(NO_INDEX); open_has_else.push(false); dag.push(false)
             }
             let open_pcs: Vec<u32> = []
-            let open_is_lp: Vec<bool> = []
-            let open_lps: Vec<u64> = []
+            let has_any_loop = false
             for i in 0..(n - 1) {
                 match code[i] {
-                    Instr.Block { .. } | Instr.If { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(false) }
-                    Instr.Loop { .. } => { open_pcs.push(i.to_u32()); open_is_lp.push(true); open_lps.push(i) }
+                    Instr.Block { .. } | Instr.If { .. } => { open_pcs.push(i.to_u32()) }
+                    Instr.Loop { .. } => { open_pcs.push(i.to_u32()); has_any_loop = true }
                     Instr.Else => {
                         if !open_pcs.is_empty() { open_has_else[open_pcs[open_pcs.len() - 1].to_u64()] = true }
                     }
                     Instr.End => {
                         if !open_pcs.is_empty() {
-                            let opc = pop_u32_l(mut open_pcs)
-                            end_to_open[i] = opc
-                            if pop_bool_l(mut open_is_lp) && !open_lps.is_empty() {
-                                let cb = pop_u64_l(mut open_lps) * 2
-                                if !open_lps.is_empty() {
-                                    let pb = open_lps[open_lps.len() - 1] * 2
-                                    loop_r[pb] = loop_r[pb] | loop_r[cb]
-                                    loop_r[pb + 1] = loop_r[pb + 1] | loop_r[cb + 1]
-                                }
-                            }
-                        }
-                    }
-                    Instr.LocalGet { idx } => {
-                        if !open_lps.is_empty() && idx < 128 {
-                            let cb = open_lps[open_lps.len() - 1] * 2 + (idx.to_u64() >> 6)
-                            loop_r[cb] = loop_r[cb] | bit_u64(idx.to_u64() & 63)
+                            end_to_open[i] = pop_u32_l(mut open_pcs)
                         }
                     }
                     _ => ()
                 }
             }
 
+            let loop_in: Vec<u64> = []
+            if has_any_loop {
+                loop_in = Vec.with_capacity<u64>(n * 2)
+                for _ in 0..(n * 2) { loop_in.push(0) }
+            }
+
             let action: Vec<u8> = Vec.with_capacity<u8>(n)
             for _ in 0..n { action.push(0) }
             let any_dead = false
 
-            // `b_st` flat stride 9: [flags(kind|(he<<2)), end_lo, end_hi, else_lo, else_hi, tgt_lo, tgt_hi, uni_lo, uni_hi]
-            let live_lo: u64 = 0
-            let live_hi: u64 = 0
+            // `b_st` flat stride 7: [flags(kind|(he<<2)), end_lo, end_hi, else_lo, else_hi, tgt_lo, tgt_hi]
             let b_st: Vec<u64> = []
+            let max_fp: u32 = if !has_any_loop { 0u32 } else if n <= 4000 { 6u32 } else { 3u32 }
+            let fp_iter: u32 = 0
+            let fp_converged = !has_any_loop
+            let done_liveness = false
 
-            let rev = n - 1
-            while rev > 0 {
-                rev -= 1
-                let op = code[rev]
-                match op {
-                    Instr.End => {
-                        let opc = end_to_open[rev]
-                        let pu_lo = if b_st.len() >= 9 { b_st[b_st.len() - 2] } else { 0u64 }
-                        let pu_hi = if b_st.len() >= 9 { b_st[b_st.len() - 1] } else { 0u64 }
-                        let fl: u64 = 0
-                        let t_lo = live_lo
-                        let t_hi = live_hi
-                        if opc != NO_INDEX {
-                            let ou = opc.to_u64()
-                            if open_has_else[ou] { fl = fl | 4u64 }
-                            match code[ou] {
-                                Instr.Loop { .. } => {
-                                    fl = fl | 1u64
-                                    t_lo = pu_lo | live_lo | loop_r[ou * 2]
-                                    t_hi = pu_hi | live_hi | loop_r[ou * 2 + 1]
+            while !done_liveness {
+                let record_pass = fp_converged
+                if record_pass { done_liveness = true }
+                let fp_changed = false
+                let live_lo: u64 = 0
+                let live_hi: u64 = 0
+                b_st.clear()
+
+                let rev = n - 1
+                while rev > 0 {
+                    rev -= 1
+                    let op = code[rev]
+                    match op {
+                        Instr.End => {
+                            let opc = end_to_open[rev]
+                            let fl: u64 = 0
+                            let t_lo = live_lo
+                            let t_hi = live_hi
+                            if opc != NO_INDEX {
+                                let ou = opc.to_u64()
+                                if open_has_else[ou] { fl = fl | 4u64 }
+                                match code[ou] {
+                                    Instr.Loop { .. } => {
+                                        fl = fl | 1u64
+                                        t_lo = loop_in[ou * 2]
+                                        t_hi = loop_in[ou * 2 + 1]
+                                    }
+                                    Instr.If { .. } => { fl = fl | 2u64 }
+                                    _ => ()
                                 }
-                                Instr.If { .. } => { fl = fl | 2u64 }
-                                _ => ()
+                            }
+                            b_st.push(fl); b_st.push(live_lo); b_st.push(live_hi)
+                            b_st.push(live_lo); b_st.push(live_hi); b_st.push(t_lo); b_st.push(t_hi)
+                        }
+                        Instr.Else => {
+                            if b_st.len() >= 7 {
+                                let base = b_st.len() - 7
+                                b_st[base + 3] = live_lo; b_st[base + 4] = live_hi
+                                live_lo = b_st[base + 1]; live_hi = b_st[base + 2]
                             }
                         }
-                        b_st.push(fl); b_st.push(live_lo); b_st.push(live_hi)
-                        b_st.push(live_lo); b_st.push(live_hi); b_st.push(t_lo); b_st.push(t_hi)
-                        b_st.push(pu_lo | t_lo); b_st.push(pu_hi | t_hi)
-                    }
-                    Instr.Else => {
-                        if b_st.len() >= 9 {
-                            let base = b_st.len() - 9
-                            b_st[base + 3] = live_lo; b_st[base + 4] = live_hi
-                            live_lo = b_st[base + 1]; live_hi = b_st[base + 2]
+                        Instr.Block { .. } => {
+                            if b_st.len() >= 7 { pop_n_u64(mut b_st, 7) }
                         }
-                    }
-                    Instr.Block { .. } | Instr.Loop { .. } => {
-                        if b_st.len() >= 9 { pop_n_u64(mut b_st, 9) }
-                    }
-                    Instr.If { .. } => {
-                        if b_st.len() >= 9 {
-                            let base = b_st.len() - 9
-                            if (b_st[base] & 4u64) != 0u64 {
-                                live_lo = live_lo | b_st[base + 3]; live_hi = live_hi | b_st[base + 4]
-                            } else {
-                                live_lo = live_lo | b_st[base + 1]; live_hi = live_hi | b_st[base + 2]
+                        Instr.Loop { .. } => {
+                            if b_st.len() >= 7 { pop_n_u64(mut b_st, 7) }
+                            if !record_pass {
+                                let b = rev * 2
+                                let n0 = loop_in[b] | live_lo
+                                let n1 = loop_in[b + 1] | live_hi
+                                if n0 != loop_in[b] || n1 != loop_in[b + 1] {
+                                    loop_in[b] = n0
+                                    loop_in[b + 1] = n1
+                                    fp_changed = true
+                                }
                             }
-                            pop_n_u64(mut b_st, 9)
                         }
-                    }
-                    Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } | Instr.Unreachable => {
-                        live_lo = 0; live_hi = 0
-                    }
-                    Instr.Br { depth } => {
-                        let k = b_st.len() / 9
-                        if depth.to_u64() < k {
-                            let base = (k - 1 - depth.to_u64()) * 9
-                            live_lo = b_st[base + 5]; live_hi = b_st[base + 6]
-                        } else {
+                        Instr.If { .. } => {
+                            if b_st.len() >= 7 {
+                                let base = b_st.len() - 7
+                                if (b_st[base] & 4u64) != 0u64 {
+                                    live_lo = live_lo | b_st[base + 3]; live_hi = live_hi | b_st[base + 4]
+                                } else {
+                                    live_lo = live_lo | b_st[base + 1]; live_hi = live_hi | b_st[base + 2]
+                                }
+                                pop_n_u64(mut b_st, 7)
+                            }
+                        }
+                        Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } | Instr.Unreachable => {
                             live_lo = 0; live_hi = 0
                         }
-                    }
-                    Instr.BrIf { depth } => {
-                        let k = b_st.len() / 9
-                        if depth.to_u64() < k {
-                            let base = (k - 1 - depth.to_u64()) * 9
-                            live_lo = live_lo | b_st[base + 5]; live_hi = live_hi | b_st[base + 6]
+                        Instr.Br { depth } => {
+                            let k = b_st.len() / 7
+                            if depth.to_u64() < k {
+                                let base = (k - 1 - depth.to_u64()) * 7
+                                live_lo = b_st[base + 5]; live_hi = b_st[base + 6]
+                            } else {
+                                live_lo = 0; live_hi = 0
+                            }
                         }
-                    }
-                    Instr.BrTable { table_idx, default_depth } => {
-                        let k = b_st.len() / 9
-                        let nlo: u64 = 0
-                        let nhi: u64 = 0
-                        if default_depth.to_u64() < k {
-                            let base = (k - 1 - default_depth.to_u64()) * 9
-                            nlo = nlo | b_st[base + 5]; nhi = nhi | b_st[base + 6]
+                        Instr.BrIf { depth } => {
+                            let k = b_st.len() / 7
+                            if depth.to_u64() < k {
+                                let base = (k - 1 - depth.to_u64()) * 7
+                                live_lo = live_lo | b_st[base + 5]; live_hi = live_hi | b_st[base + 6]
+                            }
                         }
-                        let ti = table_idx.to_u64()
-                        if ti < func.br_tables.len() {
-                            let tbl = func.br_tables[ti]
-                            for j in 0..tbl.len() {
-                                let d = tbl[j]
-                                if d.to_u64() < k {
-                                    let base = (k - 1 - d.to_u64()) * 9
-                                    nlo = nlo | b_st[base + 5]; nhi = nhi | b_st[base + 6]
+                        Instr.BrTable { table_idx, default_depth } => {
+                            let k = b_st.len() / 7
+                            let nlo: u64 = 0
+                            let nhi: u64 = 0
+                            if default_depth.to_u64() < k {
+                                let base = (k - 1 - default_depth.to_u64()) * 7
+                                nlo = nlo | b_st[base + 5]; nhi = nhi | b_st[base + 6]
+                            }
+                            let ti = table_idx.to_u64()
+                            if ti < func.br_tables.len() {
+                                let tbl = func.br_tables[ti]
+                                for j in 0..tbl.len() {
+                                    let d = tbl[j]
+                                    if d.to_u64() < k {
+                                        let base = (k - 1 - d.to_u64()) * 7
+                                        nlo = nlo | b_st[base + 5]; nhi = nhi | b_st[base + 6]
+                                    }
                                 }
                             }
+                            live_lo = nlo; live_hi = nhi
                         }
-                        live_lo = nlo; live_hi = nhi
-                    }
-                    Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
-                        if idx < 128 {
-                            let bit = bit_u64(idx.to_u64() & 63)
-                            let is_live = if idx < 64 { (live_lo & bit) != 0 } else { (live_hi & bit) != 0 }
-                            if !is_live {
-                                action[rev] = if op is Instr.LocalTee { .. } { 2 } else { 1 }
-                                any_dead = true
+                        Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                            if idx < 128 {
+                                let bit = bit_u64(idx.to_u64() & 63)
+                                if record_pass {
+                                    let is_live = if idx < 64 { (live_lo & bit) != 0 } else { (live_hi & bit) != 0 }
+                                    if !is_live {
+                                        action[rev] = if op is Instr.LocalTee { .. } { 2 } else { 1 }
+                                        any_dead = true
+                                    }
+                                }
+                                if idx < 64 { live_lo = live_lo & (all_ones ^ bit) }
+                                else { live_hi = live_hi & (all_ones ^ bit) }
                             }
-                            if idx < 64 { live_lo = live_lo & (all_ones ^ bit) }
-                            else { live_hi = live_hi & (all_ones ^ bit) }
                         }
-                    }
-                    Instr.LocalGet { idx } => {
-                        if idx < 128 {
-                            let bit = bit_u64(idx.to_u64() & 63)
-                            let is_live_after = if idx < 64 { (live_lo & bit) != 0 } else { (live_hi & bit) != 0 }
-                            if !is_live_after { dag[rev] = true }
-                            if idx < 64 { live_lo = live_lo | bit } else { live_hi = live_hi | bit }
+                        Instr.LocalGet { idx } => {
+                            if idx < 128 {
+                                let bit = bit_u64(idx.to_u64() & 63)
+                                if record_pass {
+                                    let is_live_after = if idx < 64 { (live_lo & bit) != 0 } else { (live_hi & bit) != 0 }
+                                    if !is_live_after { dag[rev] = true }
+                                }
+                                if idx < 64 { live_lo = live_lo | bit } else { live_hi = live_hi | bit }
+                            }
                         }
+                        _ => ()
                     }
-                    _ => ()
+                }
+
+                if !record_pass {
+                    fp_iter += 1
+                    if !fp_changed {
+                        fp_converged = true
+                    } else if fp_iter >= max_fp {
+                        // Sound fallback if >max_fp nested loop chain hasn't converged
+                        for k in 0..loop_in.len() { loop_in[k] = all_ones }
+                        fp_converged = true
+                    }
                 }
             }
 

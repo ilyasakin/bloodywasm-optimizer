@@ -550,3 +550,91 @@ test "compact json encoders produce valid escaped json" {
     assert j2.contains("\"saved_bytes\":-5,\"saved_percent_x100\":-500")
     assert j2.contains("\"delta\":-20,\"changed\":true")
 }
+
+test "jit cost model analyzes loop pressure and enforces spill and tier-up gates" {
+    let f = FuncBody {
+        type_idx: 0
+        locals: [ValType.I32, ValType.I32, ValType.I32, ValType.I32]
+        code: [
+            Instr.LocalGet { idx: 0 }
+            Instr.LocalSet { idx: 2 }
+            Instr.Loop { bt: BlockType.Empty }
+            Instr.LocalGet { idx: 2 }
+            Instr.LocalGet { idx: 3 }
+            Instr.I32Add
+            Instr.LocalTee { idx: 2 }
+            Instr.Call { func_idx: 1 }
+            Instr.BrTable { table_idx: 0, default_depth: 0 }
+            Instr.Unreachable
+            Instr.End
+            Instr.End
+        ]
+        br_tables: [[0u32, 0u32, 0u32, 0u32]]
+        v128_consts: []
+        simd_mem: []
+        select_types: []
+    }
+    let p = analyze_func_jit(f, 2)
+    assert p.code_ops == 12
+    assert p.total_locals == 6
+    assert p.max_loop_depth == 1
+    assert p.loop_ops == 8
+    assert p.call_count == 1
+    assert p.br_table_count == 1
+    assert p.trap_count == 1
+    assert p.est_live_pressure == 3
+
+    let huge_caller = FuncJitProfile {
+        code_ops: 5000
+        total_locals: 40
+        max_loop_depth: 2
+        loop_ops: 2000
+        call_count: 20
+        br_table_count: 1
+        trap_count: 10
+        est_live_pressure: 34
+    }
+    let med_callee = FuncJitProfile {
+        code_ops: 80
+        total_locals: 12
+        max_loop_depth: 1
+        loop_ops: 40
+        call_count: 1
+        br_table_count: 0
+        trap_count: 2
+        est_live_pressure: 10
+    }
+    // Large-module Sound PGO blocks bloating huge callers past tier-up/spill cliffs
+    assert !jit_allow_inline(huge_caller, med_callee, JitInlineFlags { in_loop: true, large_mod: true, pgo_hot: true })
+    // Non-large-module VM/emulator loop allows small hot helpers into big loop callers
+    let vm_loop_caller = FuncJitProfile {
+        code_ops: 18000
+        total_locals: 42
+        max_loop_depth: 2
+        loop_ops: 15000
+        call_count: 30
+        br_table_count: 1
+        trap_count: 10
+        est_live_pressure: 34
+    }
+    assert jit_allow_inline(vm_loop_caller, med_callee, JitInlineFlags { in_loop: true, large_mod: false, pgo_hot: false })
+    assert !jit_allow_inline(vm_loop_caller, med_callee, JitInlineFlags { in_loop: true, large_mod: true, pgo_hot: true })
+    // Normal hot caller with headroom is allowed
+    assert jit_allow_inline(p, med_callee, JitInlineFlags { in_loop: true, pgo_hot: true })
+    // Clone & ICP reject weak skew or bloated callers
+    assert !jit_allow_clone(p, 100, true)
+    assert jit_allow_clone(med_callee, 100, true)
+    assert !jit_allow_clone(med_callee, 900, false)
+    assert jit_allow_icp(p, 200, 300, true)
+    assert !jit_allow_icp(p, 100, 300, true)
+    assert !jit_allow_icp(huge_caller, 250, 300, true)
+    // Hot-cold split allows trapping cold arms, requires high PGO + big caller for non-trapping
+    assert jit_allow_hot_cold_split(huge_caller, 12, 3, true, 0)
+    assert !jit_allow_hot_cold_split(p, 30, 2, false, 500)
+    assert jit_allow_hot_cold_split(huge_caller, 30, 2, false, 500)
+    // br_table peel & loop unroll enforce register-pressure ceilings
+    assert jit_allow_br_table_peel(p, 8, 40)
+    assert !jit_allow_br_table_peel(huge_caller, 8, 40)
+    assert jit_allow_loop_unroll(p, 40, 4)
+    assert !jit_allow_loop_unroll(huge_caller, 40, 4)
+}

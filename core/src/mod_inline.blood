@@ -871,13 +871,16 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
             if elig_tier[caller_di] != 0 {
                 continue
             }
-            // PGO-guided I-cache protection: ONLY skip callers explicitly proven 0-count dead!
-            // Never downgrade non-zero callers (outer frame loops have low entry count but huge loop time).
+            // PGO-guided I-cache protection:
+            //   - Never downgrade hot/warm non-zero callers (`fc > 0`).
+            //   - For 0-count callers (`fc == 0`), skip speculative/multi-caller duplication,
+            //     while still allowing zero-duplication small single-caller folds (`<= 48` ops)!
+            let caller_pgo_cold = false
+            let caller_pgo_hot = false
             if has_pgo {
                 if pgo_func_count(m.funcs[caller_di], pgo) is .Some(fc) {
-                    if fc == 0 {
-                        continue
-                    }
+                    if fc == 0 { caller_pgo_cold = true }
+                    else if fc >= 64 { caller_pgo_hot = true }
                 }
             }
             let caller = m.funcs[caller_di]
@@ -890,7 +893,9 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                     if func_idx >= num_imp {
                         let cdi = (func_idx - num_imp).to_u64()
                         if cdi < n_funcs && cdi != caller_di && elig_tier[cdi] != 0 {
-                            break true
+                            if !caller_pgo_cold || (call_counts[cdi] == 1 && !pinned[func_idx.to_u64()] && infos[cdi].instr_count <= 48) {
+                                break true
+                            }
                         }
                     }
                 }
@@ -902,6 +907,8 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
             }
 
             let caller_n_params = m.func_param_count(caller_di)
+            let cur_caller_jit = analyze_func_jit(caller, caller_n_params)
+            let is_speed_lvl = level == OptLevel.O2 || level == OptLevel.O3
             let est_code_len = clen
             let base_locals = caller_n_params.to_u64() + caller.locals.len()
             let peak_scratch: u64 = 0
@@ -952,6 +959,27 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                                     false
                                 }
                                 let site_local_cap: u64 = if tier == 4 { 92 } else { max_caller_locals }
+                                let is_single_c = call_counts[cdi] == 1 && !pinned[func_idx.to_u64()]
+                                if caller_pgo_cold && (!is_single_c || info.instr_count > 48) {
+                                    site_ok = false
+                                }
+                                // JIT-aware TurboFan/Cranelift register-pressure & tier-up cost gate in -O2/-O3
+                                // (Tier 4 single-caller mega-loop fold & tiny Round-0 non-large leaves retain bespoke gates!)
+                                if site_ok && is_speed_lvl && tier != 4
+                                    && !(helper_round && !large_module && info.instr_count <= 48)
+                                {
+                                    let callee_jit = analyze_func_jit(m.funcs[cdi], info.n_params)
+                                    let jflags = JitInlineFlags {
+                                        in_loop: loop_depth > 0
+                                        is_single_caller: is_single_c
+                                        large_mod: large_module
+                                        pgo_hot: caller_pgo_hot
+                                        tnh: false
+                                    }
+                                    if !jit_allow_inline(cur_caller_jit, callee_jit, jflags) {
+                                        site_ok = false
+                                    }
+                                }
                                 if site_ok {
                                     // Strict net-encoded-byte guard in -Os/-Oz when inlining inside a loop:
                                     // never trade a ~12 B single-use func header savings for +40..80 B of `0; local.set`!
@@ -984,6 +1012,7 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                                             let site_need = stack_params.to_u64() + info.n_locals.to_u64()
                                             if site_need > peak_scratch { peak_scratch = site_need }
                                             est_code_len += info.instr_count
+                                            cur_caller_jit.code_ops = cur_caller_jit.code_ops + info.instr_count.to_u32()
                                             sites.push(InlineSite {
                                                 call_pc: pc
                                                 callee_di: cdi

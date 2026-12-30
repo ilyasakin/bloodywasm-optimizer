@@ -1469,7 +1469,7 @@ priv fn emit_simd_cnt_tail(mut out: Vec<Instr>, code: Vec<Instr>, ls: u64, le: u
     push_ctrl(mut out, 4u32)
 }
 
-priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+priv fn vectorize_inplace_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_always_lt_4g: bool) -> bool {
     let code = func.code
     let n = code.len()
     if n < 16 { return false }
@@ -1503,7 +1503,7 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
                     || (is_f32 && (c_op is Instr.F32Const { .. }))
                 let vsub = if c_ok { scalar_to_simd_binop(code[i + 5], if is_f32 { 1u32 } else { 0u32 }) } else { 0u32 }
 
-                if vsub != 0u32 {
+                if vsub != 0u32 && jit_allow_loop_unroll(jp, blen.to_u32(), 1u32) {
                     let step_elems: i64 = 1
                     let q_l: u32 = NO_INDEX
                     let inc_pc: u64 = i + 7
@@ -1527,7 +1527,9 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
                     let cnt_l = if inc_pc + 10 == le - 1 && match_ptr_inc(code, inc_pc, stride_b) == p_l {
                         match_cnt_dec_br0(code, inc_pc + 4, le, step_elems)
                     } else { NO_INDEX }
-                    if cnt_l != NO_INDEX && cnt_l != p_l && cnt_l != q_l {
+                    if cnt_l != NO_INDEX && cnt_l != p_l && cnt_l != q_l
+                        && jit_allow_loop_unroll(jp, blen.to_u32(), 0u32)
+                    {
                         push_lget(mut out, cnt_l)
                         push_i64c(mut out, 4i64)
                         push_tag(mut out, 18u32)
@@ -1613,7 +1615,7 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) 
 //   - 3-array: `dst[i] = a[i] <op> b[i]`
 // Guarded ONCE pre-loop by bounds (`<= memory.size << 16`) + exact non-overlap!
 // ============================================================================
-priv fn vectorize_multi_array_map_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+priv fn vectorize_multi_array_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_always_lt_4g: bool) -> bool {
     let code = func.code
     let n = code.len()
     if n < 20 { return false }
@@ -1691,7 +1693,9 @@ priv fn vectorize_multi_array_map_loops(mut func: FuncBody, mem_always_lt_4g: bo
                     let cnt_pc = if is_3arr { inc_pc + 12 } else { inc_pc + 8 }
                     let cnt_l = if ptrs_ok { match_cnt_dec_br0(code, cnt_pc, le, 1i64) } else { NO_INDEX }
 
-                    if cnt_l != NO_INDEX && cnt_l != dst_l && cnt_l != a_l && cnt_l != b_l {
+                    if cnt_l != NO_INDEX && cnt_l != dst_l && cnt_l != a_l && cnt_l != b_l
+                        && jit_allow_loop_unroll(jp, blen.to_u32(), 0u32)
+                    {
                         push_lget(mut out, cnt_l)
                         push_i64c(mut out, lanes)
                         push_tag(mut out, 18u32)
@@ -1760,7 +1764,7 @@ priv fn vectorize_multi_array_map_loops(mut func: FuncBody, mem_always_lt_4g: bo
 // Associative `i32` ops (`add`, `and`, `or`, `xor`) + `acc += a[i] * b[i]`:
 // 4-lane `v128` accumulator + horizontal `i32x4.extract_lane` 0..3 + scalar tail!
 // ============================================================================
-priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, mem_always_lt_4g: bool) -> bool {
+priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: FuncJitProfile, mem_always_lt_4g: bool) -> bool {
     let code = func.code
     let n = code.len()
     if n < 16 { return false }
@@ -1831,7 +1835,7 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, mem_a
                     }
                 }
 
-                if vsub != 0u32 {
+                if vsub != 0u32 && jit_allow_loop_unroll(jp, blen.to_u32(), 1u32) {
                     if vacc_l == NO_INDEX {
                         vacc_l = num_params + func.locals.len().to_u32()
                         func.locals.push(ValType.V128)
@@ -1919,7 +1923,7 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, mem_a
 // Weapon V9-5c: 100% Sound 16-Byte `i8x16` `memcmp` Byte-Comparison Fast-Skip!
 // Prepends a zero-local page-safe `v128.load(a); v128.load(b); i8x16.ne; v128.any_true` loop!
 // ============================================================================
-priv fn vectorize_memcmp_loops(mut func: FuncBody) -> bool {
+priv fn vectorize_memcmp_loops(mut func: FuncBody, jp: FuncJitProfile) -> bool {
     let code = func.code
     let n = code.len()
     if n < 24 { return false }
@@ -1956,7 +1960,9 @@ priv fn vectorize_memcmp_loops(mut func: FuncBody) -> bool {
                     && ((code[i + 19] == (Instr.I64Const { v: -1i64 }) && code[i + 20] == Instr.I64Add)
                         || (code[i + 19] == (Instr.I64Const { v: 1i64 }) && code[i + 20] == Instr.I64Sub))
                     && code[i + 21] == (Instr.LocalSet { idx: cnt_l })
-                if cnt_dec && ((p0 == a_l && p1 == b_l) || (p0 == b_l && p1 == a_l)) {
+                if cnt_dec && ((p0 == a_l && p1 == b_l) || (p0 == b_l && p1 == a_l))
+                    && jit_allow_loop_unroll(jp, 24u32, 0u32)
+                {
                     push_ctrl(mut out, 0u32)
                     push_lget(mut out, cnt_l)
                     push_i64c(mut out, 16i64)
@@ -2102,17 +2108,20 @@ pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
         if speed_mode && has_mem0 && lower_forward_copy_loops(mut f, mem_always_lt_4g) {
             any_changed = true
         }
-        if speed_mode && has_mem0 && vectorize_inplace_map_loops(mut f, mem_always_lt_4g) {
-            any_changed = true
-        }
-        if speed_mode && has_mem0 && vectorize_multi_array_map_loops(mut f, mem_always_lt_4g) {
-            any_changed = true
-        }
-        if speed_mode && has_mem0 && vectorize_i32_reduction_loops(mut f, np, mem_always_lt_4g) {
-            any_changed = true
-        }
-        if speed_mode && has_mem0 && vectorize_memcmp_loops(mut f) {
-            any_changed = true
+        if speed_mode && has_mem0 {
+            let jp = analyze_func_jit(f, np)
+            if vectorize_inplace_map_loops(mut f, jp, mem_always_lt_4g) {
+                any_changed = true
+            }
+            if vectorize_multi_array_map_loops(mut f, jp, mem_always_lt_4g) {
+                any_changed = true
+            }
+            if vectorize_i32_reduction_loops(mut f, np, jp, mem_always_lt_4g) {
+                any_changed = true
+            }
+            if vectorize_memcmp_loops(mut f, jp) {
+                any_changed = true
+            }
         }
         if speed_mode && has_mem0 && vectorize_slp_4x_const_stores(mut f) {
             any_changed = true
