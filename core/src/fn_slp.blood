@@ -119,10 +119,7 @@ priv fn slp_parse_stmt(code: Vec<Instr>, start: u64, n: u64, at: ArityTables) ->
         if h == 1 && (slp_store_kind(op) is .Some(_)) {
             return k
         }
-        if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. })
-            || op == Instr.Else || op == Instr.End || (op is Instr.Br { .. })
-            || (op is Instr.BrIf { .. }) || (op is Instr.BrTable { .. })
-            || op == Instr.Return || op == Instr.Unreachable
+        if is_control_op(op)
             || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
             || (op is Instr.LocalSet { .. }) || (op is Instr.LocalTee { .. })
             || (op is Instr.GlobalSet { .. }) || instr_writes_memory(op)
@@ -145,13 +142,10 @@ priv fn emit_slp_page_safe(mut out: Vec<Instr>, base_l: u32, off: u32) {
     // `((base_l + off) & 65535) <=_u 65520` (exact same-64KiB-page check -> 0 partial writes on trap!)
     push_lget(mut out, base_l)
     if off != 0 {
-        push_i32c(mut out, off.to_i32())
-        push_tag(mut out, 0u32)
+        push_i32c_tag(mut out, off.to_i32(), 0u32)
     }
-    push_i32c(mut out, 65535)
-    push_tag(mut out, 2u32)
-    push_i32c(mut out, 65520)
-    push_tag(mut out, 8u32)
+    push_i32c_tag(mut out, 65535, 2u32)
+    push_i32c_tag(mut out, 65520, 8u32)
 }
 
 priv fn tree_slp_func(mut func: FuncBody, num_params: u32, sp_idx: u32, at: ArityTables) -> bool {

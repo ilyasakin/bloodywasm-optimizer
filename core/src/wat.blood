@@ -69,7 +69,7 @@ priv fn push_blocktype_wat(mut b: std.bytes.Bytes, bt: BlockType) {
     }
 }
 
-priv fn push_pipe_token(mut b: std.bytes.Bytes, table: str, idx: u32) {
+pub fn push_pipe_token(mut b: std.bytes.Bytes, table: str, idx: u32) {
     let cur: u32 = 0
     for i in 0..table.len() {
         let ch = table.byte(i)
@@ -80,6 +80,12 @@ priv fn push_pipe_token(mut b: std.bytes.Bytes, table: str, idx: u32) {
             b.push_byte(ch)
         }
     }
+}
+
+pub fn pipe_token_str(table: str, idx: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(24)
+    push_pipe_token(mut b, table, idx)
+    b.to_str() ?? ""
 }
 
 priv fn push_simple_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
@@ -117,28 +123,45 @@ priv fn push_simple_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
     false
 }
 
-priv fn u32_op_wat_info(op: Instr) -> (str, u32) {
-    match op {
-        Instr.Br { depth } => ("br ", depth)
-        Instr.BrIf { depth } => ("br_if ", depth)
-        Instr.Call { func_idx } => ("call ", func_idx)
-        Instr.ReturnCall { func_idx } => ("return_call ", func_idx)
-        Instr.LocalGet { idx } => ("local.get ", idx)
-        Instr.LocalSet { idx } => ("local.set ", idx)
-        Instr.LocalTee { idx } => ("local.tee ", idx)
-        Instr.GlobalGet { idx } => ("global.get ", idx)
-        Instr.GlobalSet { idx } => ("global.set ", idx)
-        Instr.TableGet { table_idx } => ("table.get ", table_idx)
-        Instr.TableSet { table_idx } => ("table.set ", table_idx)
-        Instr.RefFunc { func_idx } => ("ref.func ", func_idx)
-        Instr.MemoryInit { data_idx, .. } => ("memory.init ", data_idx)
-        Instr.DataDrop { data_idx } => ("data.drop ", data_idx)
-        Instr.ElemDrop { elem_idx } => ("elem.drop ", elem_idx)
-        Instr.TableGrow { table_idx } => ("table.grow ", table_idx)
-        Instr.TableSize { table_idx } => ("table.size ", table_idx)
-        Instr.TableFill { table_idx } => ("table.fill ", table_idx)
-        _ => ("", 0u32)
+priv fn push_u32_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
+    let (ub, uval) = u32_imm_opcode_info(op)
+    if ub != 0xFF {
+        let nm = match ub {
+            0x0C => "br "
+            0x0D => "br_if "
+            0x10 => "call "
+            0x12 => "return_call "
+            0x20 => "local.get "
+            0x21 => "local.set "
+            0x22 => "local.tee "
+            0x23 => "global.get "
+            0x24 => "global.set "
+            0x25 => "table.get "
+            0x26 => "table.set "
+            0xD2 => "ref.func "
+            _ => ""
+        }
+        if !nm.is_empty() {
+            b.push_str(nm)
+            b.push_u64(uval.to_u64())
+            return true
+        }
     }
+    let (fc, _, a, _) = fc_opcode_info(op)
+    if fc == 8 || fc == 9 || fc == 13 || (fc >= 15 && fc <= 17) {
+        let nm = match fc {
+            8 => "memory.init "
+            9 => "data.drop "
+            13 => "elem.drop "
+            15 => "table.grow "
+            16 => "table.size "
+            _ => "table.fill "
+        }
+        b.push_str(nm)
+        b.push_u64(a.to_u64())
+        return true
+    }
+    false
 }
 
 priv fn push_instr_wat(
@@ -149,13 +172,7 @@ priv fn push_instr_wat(
     simd_mem: Vec<SimdMemArg>,
     select_types: Vec<Vec<ValType>>,
 ) {
-    if push_simple_op_wat(mut b, op) {
-        return ()
-    }
-    let (uname, uval) = u32_op_wat_info(op)
-    if !uname.is_empty() {
-        b.push_str(uname)
-        b.push_u64(uval.to_u64())
+    if push_simple_op_wat(mut b, op) || push_u32_op_wat(mut b, op) {
         return ()
     }
     let (mb, align, offset) = memarg_opcode_info(op)
@@ -272,6 +289,14 @@ priv fn push_val_type_list_wat(mut b: std.bytes.Bytes, prefix: str, types: Vec<V
     b.push_str(")")
 }
 
+priv fn push_idx_hdr(mut b: std.bytes.Bytes, kind: str, idx: u64) {
+    b.push_str("  (")
+    b.push_str(kind)
+    b.push_str(" (;")
+    b.push_u64(idx)
+    b.push_str(";) ")
+}
+
 pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str {
     let b = std.bytes.Bytes.with_capacity(4096)
     let lines: u32 = 1
@@ -284,9 +309,8 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
     for i in 0..m.types.len() {
         if lines >= limit_lines { break }
         let ft = m.types[i]
-        b.push_str("  (type (;")
-        b.push_u64(i)
-        b.push_str(";) (func")
+        push_idx_hdr(mut b, "type", i)
+        b.push_str("(func")
         if !ft.params.is_empty() {
             push_val_type_list_wat(mut b, " (param", ft.params, 0xFFFF_FFFFu64)
         }
@@ -337,9 +361,7 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
     // Memories
     for i in 0..m.memories.len() {
         if lines >= limit_lines { break }
-        b.push_str("  (memory (;")
-        b.push_u64(i)
-        b.push_str(";) ")
+        push_idx_hdr(mut b, "memory", i)
         push_limits_wat(mut b, m.memories[i])
         b.push_str(")\n")
         lines += 1
@@ -350,9 +372,7 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
     for i in 0..m.globals.len() {
         if lines >= limit_lines { break }
         let g = m.globals[i]
-        b.push_str("  (global (;")
-        b.push_u64(num_imp_g + i)
-        b.push_str(";) ")
+        push_idx_hdr(mut b, "global", num_imp_g + i)
         push_global_type_wat(mut b, g.val_type, g.mutable)
         b.push_str(")\n")
         lines += 1
@@ -392,9 +412,8 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
         }
         shown_funcs += 1
         let f = m.funcs[i]
-        b.push_str("  (func (;")
-        b.push_u64(num_imp_f + i)
-        b.push_str(";) (type ")
+        push_idx_hdr(mut b, "func", num_imp_f + i)
+        b.push_str("(type ")
         b.push_u64(f.type_idx.to_u64())
         b.push_str(")\n")
         lines += 1

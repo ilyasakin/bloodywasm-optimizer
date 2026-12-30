@@ -19,8 +19,49 @@ pub fn push_lset(mut out: Vec<Instr>, idx: u32) { out.push(Instr.LocalSet { idx 
 pub fn push_ltee(mut out: Vec<Instr>, idx: u32) { out.push(Instr.LocalTee { idx }) }
 pub fn push_i32c(mut out: Vec<Instr>, v: i32) { out.push(Instr.I32Const { v }) }
 pub fn push_i64c(mut out: Vec<Instr>, v: i64) { out.push(Instr.I64Const { v }) }
+pub fn push_br(mut out: Vec<Instr>, depth: u32) { out.push(Instr.Br { depth }) }
 pub fn push_brif(mut out: Vec<Instr>, depth: u32) { out.push(Instr.BrIf { depth }) }
 pub fn push_simd(mut out: Vec<Instr>, sub: u32) { out.push(Instr.SimdOp { sub }) }
+pub fn push_lget2(mut out: Vec<Instr>, a: u32, b: u32) { push_lget(mut out, a); push_lget(mut out, b) }
+pub fn push_lget_tag(mut out: Vec<Instr>, a: u32, t: u32) { push_lget(mut out, a); push_tag(mut out, t) }
+pub fn push_i32c_tag(mut out: Vec<Instr>, v: i32, t: u32) { push_i32c(mut out, v); push_tag(mut out, t) }
+pub fn push_i64c_tag(mut out: Vec<Instr>, v: i64, t: u32) { push_i64c(mut out, v); push_tag(mut out, t) }
+pub fn push_lget_i32c_tag(mut out: Vec<Instr>, a: u32, v: i32, t: u32) { push_lget(mut out, a); push_i32c(mut out, v); push_tag(mut out, t) }
+pub fn push_lget_i64c_tag(mut out: Vec<Instr>, a: u32, v: i64, t: u32) { push_lget(mut out, a); push_i64c(mut out, v); push_tag(mut out, t) }
+pub fn push_tag2(mut out: Vec<Instr>, t1: u32, t2: u32) { push_tag(mut out, t1); push_tag(mut out, t2) }
+pub fn push_tag_brif(mut out: Vec<Instr>, t: u32, d: u32) { push_tag(mut out, t); push_brif(mut out, d) }
+pub fn push_ctrl2(mut out: Vec<Instr>, c1: u32, c2: u32) { push_ctrl(mut out, c1); push_ctrl(mut out, c2) }
+pub fn vec_bool(n: u64, v: bool) -> Vec<bool> {
+    let out: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { out.push(v) }
+    out
+}
+pub fn vec_u32(n: u64, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n { out.push(v) }
+    out
+}
+pub fn vec_u64(n: u64, v: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { out.push(v) }
+    out
+}
+pub fn vec_u8(n: u64, v: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { out.push(v) }
+    out
+}
+pub fn push_br_table_copy(
+    mut out: Vec<Instr>,
+    mut new_br_tables: Vec<Vec<u32>>,
+    old_br_tables: Vec<Vec<u32>>,
+    table_idx: u32,
+    default_depth: u32,
+) {
+    let nti = new_br_tables.len().to_u32()
+    new_br_tables.push(old_br_tables[table_idx.to_u64()].clone())
+    out.push(Instr.BrTable { table_idx: nti, default_depth })
+}
 pub fn push_ctrl(mut out: Vec<Instr>, kind: u32) {
     // 0 = Block(Empty), 1 = Loop(Empty), 2 = If(Empty), 3 = Else, 4 = End
     if kind == 0u32 { out.push(Instr.Block { bt: BlockType.Empty }) }
@@ -50,6 +91,14 @@ pub fn push_tag(mut out: Vec<Instr>, tag: u32) {
         16u32 => Instr.I64LtU
         17u32 => Instr.I64LeU
         18u32 => Instr.I64GeU
+        19u32 => Instr.I32GtU
+        20u32 => Instr.I64Ne
+        21u32 => Instr.I64And
+        22u32 => Instr.I32Mul
+        23u32 => Instr.I64ShrU
+        24u32 => Instr.I64Shl
+        25u32 => Instr.MemorySize { mem_idx: 0 }
+        26u32 => Instr.Return
         _ => Instr.Nop
     }
     out.push(op)
@@ -93,8 +142,7 @@ priv fn uniform_fill_byte_i64(v: i64) -> Option<i32> {
 priv fn emit_const_fill_body(mut out: Vec<Instr>, base_l: u32, base_off: i32, fill_byte: i32, end_v: i32, idx_l: u32) {
     push_lget(mut out, base_l)
     if base_off != 0 {
-        push_i32c(mut out, base_off)
-        push_tag(mut out, 0u32)
+        push_i32c_tag(mut out, base_off, 0u32)
     }
     push_i32c(mut out, fill_byte)
     push_i32c(mut out, end_v)
@@ -104,37 +152,54 @@ priv fn emit_const_fill_body(mut out: Vec<Instr>, base_l: u32, base_off: i32, fi
 }
 
 priv fn emit_scaled_cnt(mut out: Vec<Instr>, cnt_l: u32, shift: i32) {
-    push_lget(mut out, cnt_l)
-    push_tag(mut out, 11u32)
+    push_lget_tag(mut out, cnt_l, 11u32)
     if shift > 0 {
-        push_i32c(mut out, shift)
-        push_tag(mut out, 10u32)
+        push_i32c_tag(mut out, shift, 10u32)
     }
 }
 
 priv fn emit_page_safe_br(mut out: Vec<Instr>, ptr_l: u32, depth: u32) {
-    push_lget(mut out, ptr_l)
-    push_i32c(mut out, 65535)
-    push_tag(mut out, 2u32)
-    push_i32c(mut out, 65520)
-    out.push(Instr.I32GtU)
+    push_lget_i32c_tag(mut out, ptr_l, 65535, 2u32)
+    push_i32c_tag(mut out, 65520, 19u32)
     push_brif(mut out, depth)
 }
 
 priv fn emit_simd_cnt_guard(mut out: Vec<Instr>, cnt_l: u32, min_cnt: i64, max_cnt: i64, mem_always_lt_4g: bool) {
-    push_lget(mut out, cnt_l)
-    push_i64c(mut out, min_cnt)
-    push_tag(mut out, 18u32)
-    push_lget(mut out, cnt_l)
-    push_i64c(mut out, max_cnt)
-    push_tag(mut out, 17u32)
+    push_lget_i64c_tag(mut out, cnt_l, min_cnt, 18u32)
+    push_lget_i64c_tag(mut out, cnt_l, max_cnt, 17u32)
     push_tag(mut out, 2u32)
     if !mem_always_lt_4g {
-        out.push(Instr.MemorySize { mem_idx: 0 })
-        push_i32c(mut out, 65536)
-        push_tag(mut out, 7u32)
+        push_tag(mut out, 25u32)
+        push_i32c_tag(mut out, 65536, 7u32)
         push_tag(mut out, 2u32)
     }
+}
+
+priv fn emit_cnt_step_loop_end(mut out: Vec<Instr>, cnt_l: u32, lanes: i64) {
+    push_lget_i64c_tag(mut out, cnt_l, lanes, 13u32)
+    push_ltee(mut out, cnt_l)
+    push_i64c_tag(mut out, lanes, 18u32)
+    push_brif(mut out, 0)
+    push_ctrl(mut out, 4u32)
+}
+
+priv fn emit_scalar_rem_and_else(mut out: Vec<Instr>, code: Vec<Instr>, ls: u64, le: u64, cnt_l: u32) {
+    push_lget_i64c_tag(mut out, cnt_l, 0i64, 20u32)
+    push_ctrl(mut out, 2u32)
+    for p in ls..(le + 1) { out.push(code[p]) }
+    push_ctrl2(mut out, 4u32, 3u32)
+    for p in ls..(le + 1) { out.push(code[p]) }
+    push_ctrl(mut out, 4u32)
+}
+
+priv fn emit_horiz_extract4(mut out: Vec<Instr>, acc_l: u32, vacc_l: u32, red_op: Instr) {
+    push_lget(mut out, acc_l)
+    for lane in 0..4u8 {
+        push_lget(mut out, vacc_l)
+        out.push(Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, lane })
+        out.push(red_op)
+    }
+    push_lset(mut out, acc_l)
 }
 
 priv fn emit_simd_memchr_core(mut func: FuncBody, mut out: Vec<Instr>, p_l: u32, tgt: i32) {
@@ -229,9 +294,8 @@ priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> b
                             let _ = pop_i_lo(mut out)
                             emit_const_fill_body(mut out, base_l, base_off, fill_byte, end_v, idx_l)
                         } else {
-                            out.push(Instr.MemorySize { mem_idx: 0 })
-                            push_i32c(mut out, 65536)
-                            push_tag(mut out, 7u32)
+                            push_tag(mut out, 25u32)
+                            push_i32c_tag(mut out, 65536, 7u32)
                             push_ctrl(mut out, 2u32)
                             emit_const_fill_body(mut out, base_l, base_off, fill_byte, end_v, idx_l)
                             push_ctrl(mut out, 3u32)
@@ -311,16 +375,12 @@ priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -
             }
             if fill_byte >= 0 {
                 // Guard: `(n <= max_n) & (memory.size < 65536)` (and skip memory.fill when `n == 0` -> `br exit_d`!)
-                push_lget(mut out, n_l)
-                push_tag(mut out, 14u32)
+                push_lget_tag(mut out, n_l, 14u32)
                 push_brif(mut out, exit_d - 1)
-                push_lget(mut out, n_l)
-                push_i64c(mut out, max_n)
-                push_tag(mut out, 17u32)
+                push_lget_i64c_tag(mut out, n_l, max_n, 17u32)
                 if !mem_always_lt_4g {
-                    out.push(Instr.MemorySize { mem_idx: 0 })
-                    push_i32c(mut out, 65536)
-                    push_tag(mut out, 7u32)
+                    push_tag(mut out, 25u32)
+                    push_i32c_tag(mut out, 65536, 7u32)
                     push_tag(mut out, 2u32)
                 }
                 push_ctrl(mut out, 2u32)
@@ -334,7 +394,7 @@ priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -
                 push_lset(mut out, p_l)
                 push_i64c(mut out, 0)
                 push_lset(mut out, n_l)
-                out.push(Instr.Br { depth: exit_d })
+                push_br(mut out, exit_d)
                 push_ctrl(mut out, 3u32)
                 // Fallback loop inside `Else`: increment `exit_d` by `+1`!
                 let p = i
@@ -452,40 +512,28 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
             if shift >= 0 {
                 // Guard: `cnt != 0 && cnt <= max_cnt && (step==1 || (cnt & (w-1)) == 0) && memory.size < 65536
                 //        && (dst == src || (u32)(dst - src) >=_u bytes)`
-                push_lget(mut out, cnt_l)
-                push_i64c(mut out, 0)
-                out.push(Instr.I64Ne)
-                push_lget(mut out, cnt_l)
-                push_i64c(mut out, max_cnt)
-                push_tag(mut out, 17u32)
+                push_lget_i64c_tag(mut out, cnt_l, 0, 20u32)
+                push_lget_i64c_tag(mut out, cnt_l, max_cnt, 17u32)
                 push_tag(mut out, 2u32)
                 if step > 1 {
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, step - 1)
-                    out.push(Instr.I64And)
-                    push_tag(mut out, 14u32)
-                    push_tag(mut out, 2u32)
+                    push_lget_i64c_tag(mut out, cnt_l, step - 1, 21u32)
+                    push_tag2(mut out, 14u32, 2u32)
                 }
                 if !mem_always_lt_4g {
-                    out.push(Instr.MemorySize { mem_idx: 0 })
-                    push_i32c(mut out, 65536)
-                    push_tag(mut out, 7u32)
+                    push_tag(mut out, 25u32)
+                    push_i32c_tag(mut out, 65536, 7u32)
                     push_tag(mut out, 2u32)
                 }
                 // Overlap guard: `(dst == src) || ((u32)(dst - src) >=_u bytes)`
-                push_lget(mut out, dst_l)
-                push_lget(mut out, src_l)
+                push_lget2(mut out, dst_l, src_l)
                 push_tag(mut out, 5u32)
-                push_lget(mut out, dst_l)
-                push_lget(mut out, src_l)
+                push_lget2(mut out, dst_l, src_l)
                 push_tag(mut out, 1u32)
                 emit_scaled_cnt(mut out, cnt_l, shift)
-                push_tag(mut out, 9u32)
-                push_tag(mut out, 3u32)
+                push_tag2(mut out, 9u32, 3u32)
                 push_tag(mut out, 2u32)
                 push_ctrl(mut out, 2u32)
-                push_lget(mut out, dst_l)
-                push_lget(mut out, src_l)
+                push_lget2(mut out, dst_l, src_l)
                 emit_scaled_cnt(mut out, cnt_l, shift)
                 out.push(instr_memory_copy(0, 0))
                 push_lget(mut out, src_l)
@@ -580,20 +628,14 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
             && code[i + 18] is Instr.Br { .. }
         {
             push_ctrl(mut out, 0u32)
-            push_lget(mut out, n_l)
-            push_i64c(mut out, 16)
-            push_tag(mut out, 16u32)
+            push_lget_i64c_tag(mut out, n_l, 16, 16u32)
             push_brif(mut out, 0)
             emit_simd_memchr_core(mut func, mut out, p_l, tgt)
-            push_lget(mut out, n_l)
-            push_i64c(mut out, 16)
-            push_tag(mut out, 13u32)
+            push_lget_i64c_tag(mut out, n_l, 16, 13u32)
             push_ltee(mut out, n_l)
-            push_i64c(mut out, 16)
-            push_tag(mut out, 18u32)
+            push_i64c_tag(mut out, 16, 18u32)
             push_brif(mut out, 0)
-            push_ctrl(mut out, 4u32)
-            push_ctrl(mut out, 4u32)
+            push_ctrl2(mut out, 4u32, 4u32)
             // Keep original scalar loop untouched right after!
             let p = i
             while p <= i + 20 { out.push(code[p]); p += 1 }
@@ -655,29 +697,20 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
                     // Prepend 16-byte SIMD128 fast-skip loop (strictly guarded by `i < end && (end - i) >= 16`
                     // AND `(p & 65535) <= 65520` -> 100% sound & trap-exact!)
                     push_ctrl(mut out, 0u32)
-                    push_lget(mut out, idx_l)
-                    push_lget(mut out, end_l)
-                    push_tag(mut out, 18u32)
-                    push_brif(mut out, 0)
-                    push_lget(mut out, end_l)
-                    push_lget(mut out, idx_l)
+                    push_lget2(mut out, idx_l, end_l)
+                    push_tag_brif(mut out, 18u32, 0)
+                    push_lget2(mut out, end_l, idx_l)
                     push_tag(mut out, 13u32)
-                    push_i64c(mut out, 16)
-                    push_tag(mut out, 16u32)
+                    push_i64c_tag(mut out, 16, 16u32)
                     push_brif(mut out, 0)
                     emit_simd_memchr_core(mut func, mut out, p_l, tgt)
-                    push_lget(mut out, idx_l)
-                    push_i64c(mut out, 16)
-                    push_tag(mut out, 12u32)
+                    push_lget_i64c_tag(mut out, idx_l, 16, 12u32)
                     push_lset(mut out, idx_l)
-                    push_lget(mut out, end_l)
-                    push_lget(mut out, idx_l)
+                    push_lget2(mut out, end_l, idx_l)
                     push_tag(mut out, 13u32)
-                    push_i64c(mut out, 16)
-                    push_tag(mut out, 18u32)
+                    push_i64c_tag(mut out, 16, 18u32)
                     push_brif(mut out, 0)
-                    push_ctrl(mut out, 4u32)
-                    push_ctrl(mut out, 4u32)
+                    push_ctrl2(mut out, 4u32, 4u32)
                     let p = i
                     while p <= le { out.push(code[p]); p += 1 }
                     changed = true
@@ -726,25 +759,17 @@ priv fn emit_disjoint_guard(
     let max_a: i32 = (0xFFFF_FFFFu32 - ptr_sz.to_u32()).to_i32()
     push_lget(mut out, ptr_l)
     if ptr_off != 0 {
-        push_i32c(mut out, ptr_off.to_i32())
-        push_tag(mut out, 0u32)
+        push_i32c_tag(mut out, ptr_off.to_i32(), 0u32)
     }
-    push_i32c(mut out, max_a)
-    push_tag(mut out, 8u32)
-    push_lget(mut out, ptr_l)
-    push_i32c(mut out, (ptr_off + ptr_sz.to_u32()).to_i32())
-    push_tag(mut out, 0u32)
-    push_lget(mut out, fb_start_l)
-    push_tag(mut out, 8u32)
+    push_i32c_tag(mut out, max_a, 8u32)
+    push_lget_i32c_tag(mut out, ptr_l, (ptr_off + ptr_sz.to_u32()).to_i32(), 0u32)
+    push_lget_tag(mut out, fb_start_l, 8u32)
     push_lget(mut out, ptr_l)
     if ptr_off != 0 {
-        push_i32c(mut out, ptr_off.to_i32())
-        push_tag(mut out, 0u32)
+        push_i32c_tag(mut out, ptr_off.to_i32(), 0u32)
     }
-    push_lget(mut out, fb_end_l)
-    push_tag(mut out, 9u32)
-    push_tag(mut out, 3u32)
-    push_tag(mut out, 2u32)
+    push_lget_tag(mut out, fb_end_l, 9u32)
+    push_tag2(mut out, 3u32, 2u32)
 }
 
 priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bool {
@@ -938,39 +963,27 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     //   `(cnt != 0) & (cnt <= 4096) & ([hdr+16] != 0)`
                     //   -> then check `fb_start = [hdr+0] + off`, `fb_end = fb_start + cnt*stride + 4`,
                     //      `fb_end >=_u fb_start`, `(fb_start & 1) == 0`, disjoint(hdr..+24), disjoint(tex+toff..+4)!
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, 1)
-                    push_tag(mut out, 13u32)
-                    push_i64c(mut out, 4095)
-                    push_tag(mut out, 17u32)
+                    push_lget_i64c_tag(mut out, cnt_l, 1, 13u32)
+                    push_i64c_tag(mut out, 4095, 17u32)
                     push_lget(mut out, hdr_l)
                     out.push(Instr.I64Load { align: 3, offset: 16 })
-                    push_tag(mut out, 14u32)
-                    push_tag(mut out, 4u32)
+                    push_tag2(mut out, 14u32, 4u32)
                     push_tag(mut out, 2u32)
                     push_ctrl(mut out, 2u32)
                     // Compute `fb_l = [hdr+0]`, `fbs_l = fb_l + off_l`, `fbe_l = fbs_l + cnt*stride + 4`
                     push_lget(mut out, hdr_l)
                     out.push(Instr.I32Load { align: 2, offset: 0 })
                     push_ltee(mut out, fb_l)
-                    push_lget(mut out, off_l)
-                    push_tag(mut out, 0u32)
+                    push_lget_tag(mut out, off_l, 0u32)
                     push_ltee(mut out, fbs_l)
-                    push_lget(mut out, cnt_l)
-                    push_tag(mut out, 11u32)
-                    push_i32c(mut out, stride)
-                    out.push(Instr.I32Mul)
-                    push_i32c(mut out, 4)
-                    push_tag(mut out, 0u32)
+                    push_lget_tag(mut out, cnt_l, 11u32)
+                    push_i32c_tag(mut out, stride, 22u32)
+                    push_i32c_tag(mut out, 4, 0u32)
                     push_tag(mut out, 0u32)
                     push_ltee(mut out, fbe_l)
-                    push_lget(mut out, fbs_l)
-                    push_tag(mut out, 9u32)
-                    push_lget(mut out, fbs_l)
-                    push_i32c(mut out, 1)
-                    push_tag(mut out, 2u32)
-                    push_tag(mut out, 4u32)
-                    push_tag(mut out, 2u32)
+                    push_lget_tag(mut out, fbs_l, 9u32)
+                    push_lget_i32c_tag(mut out, fbs_l, 1, 2u32)
+                    push_tag2(mut out, 4u32, 2u32)
                     emit_disjoint_guard(mut out, hdr_l, 0, 24, fbs_l, fbe_l)
                     push_tag(mut out, 2u32)
                     if tex_hdr_l != NO_INDEX {
@@ -996,15 +1009,12 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                         }
                         if q == st_pc {
                             // Fused `store16(fb+off, col)` + `store8(fb+off+2, col>>16)` (preserves `tmp_l = fb+off`!)
-                            push_lget(mut fast_l, fb_l)
-                            push_lget(mut fast_l, off_l)
+                            push_lget2(mut fast_l, fb_l, off_l)
                             push_tag(mut fast_l, 0u32)
                             push_ltee(mut fast_l, tmp_l)
                             push_lget(mut fast_l, col_l)
                             fast_l.push(Instr.I32Store16 { align: 0, offset: 0 })
-                            push_lget(mut fast_l, tmp_l)
-                            push_i32c(mut fast_l, 2)
-                            push_tag(mut fast_l, 0u32)
+                            push_lget_i32c_tag(mut fast_l, tmp_l, 2, 0u32)
                             push_lget(mut fast_l, col_l)
                             push_i32c(mut fast_l, 16)
                             fast_l.push(Instr.I32ShrU)
@@ -1022,8 +1032,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     emit_slice_inc_br_by_nd(fast_l, 0, fast_l.len(), 0, 2, mut out, func.br_tables, mut new_br_tables)
                     push_ctrl(mut out, 3u32)
                     emit_slice_inc_br_by_nd(code, i, le + 1, 0, 2, mut out, func.br_tables, mut new_br_tables)
-                    push_ctrl(mut out, 4u32)
-                    push_ctrl(mut out, 3u32)
+                    push_ctrl2(mut out, 4u32, 3u32)
                     emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
                     push_ctrl(mut out, 4u32)
                     changed = true
@@ -1035,9 +1044,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
         if !matched {
             let op = code[i]
             if op is Instr.BrTable { table_idx, default_depth } {
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-                out.push(Instr.BrTable { table_idx: nti, default_depth })
+                push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
             } else {
                 out.push(op)
             }
@@ -1083,7 +1090,7 @@ pub fn emit_slice_inc_br_by_nd(
             }
             Instr.Br { depth } => {
                 let d = if depth >= nd { depth + delta } else { depth }
-                out.push(Instr.Br { depth: d })
+                push_br(mut out, d)
             }
             Instr.BrIf { depth } => {
                 let d = if depth >= nd { depth + delta } else { depth }
@@ -1193,13 +1200,12 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
                         push_ctrl(mut out, 1u32)
                         push_lget(mut out, hdr_l)
                         out.push(Instr.I64Load { align: ld_al, offset: ld_off })
-                        push_tag(mut out, 14u32)
-                        push_brif(mut out, 1)
+                        push_tag_brif(mut out, 14u32, 1)
                         // Emit `<prefix>` (`i+1..cond_pc`) and `<suffix>` (`if_end+1..le`) with `init_nd = 1`, `delta = 2`!
                         emit_slice_inc_br_by_nd(code, i + 1, cond_pc, 1, 2, mut out, func.br_tables, mut new_br_tables)
                         emit_slice_inc_br_by_nd(code, if_end + 1, le, 1, 2, mut out, func.br_tables, mut new_br_tables)
                         push_ctrl(mut out, 4u32) // end fast loop
-                        out.push(Instr.Br { depth: 1 }) // jump to `$done`!
+                        push_br(mut out, 1) // jump to `$done`!
                         push_ctrl(mut out, 4u32) // end `$bail`
                         // Exact original slow loop (outer branches incremented by `+1` for `$done`!)
                         emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
@@ -1214,9 +1220,7 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
         if !matched {
             let op = code[i]
             if op is Instr.BrTable { table_idx, default_depth } {
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-                out.push(Instr.BrTable { table_idx: nti, default_depth })
+                push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
             } else {
                 out.push(op)
             }
@@ -1330,13 +1334,11 @@ priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
                     }
                     if ok {
                         emit_inverted_cond(code, cond_s, brif_pc, mut out)
-                        push_ctrl(mut out, 2u32)
-                        push_ctrl(mut out, 1u32)
+                        push_ctrl2(mut out, 2u32, 1u32)
                         for p in (brif_pc + 1)..(le - 1) { out.push(code[p]) }
                         emit_inverted_cond(code, cond_s, brif_pc, mut out)
                         push_brif(mut out, 0)
-                        push_ctrl(mut out, 4u32)
-                        push_ctrl(mut out, 4u32)
+                        push_ctrl2(mut out, 4u32, 4u32)
                         changed = true
                         matched = true
                         i = be + 1
@@ -1408,34 +1410,27 @@ priv fn emit_mem0_inbounds_guard(mut out: Vec<Instr>, ptr_l: u32, cnt_l: u32, sh
     push_lget(mut out, ptr_l)
     emit_scaled_cnt(mut out, cnt_l, shift_b)
     push_tag(mut out, 0u32)
-    push_lget(mut out, ptr_l)
-    push_tag(mut out, 9u32)
+    push_lget_tag(mut out, ptr_l, 9u32)
     push_lget(mut out, ptr_l)
     emit_scaled_cnt(mut out, cnt_l, shift_b)
-    push_tag(mut out, 0u32)
-    out.push(Instr.MemorySize { mem_idx: 0 })
-    push_i32c(mut out, 16)
-    push_tag(mut out, 10u32)
-    push_tag(mut out, 8u32)
-    push_tag(mut out, 2u32)
+    push_tag2(mut out, 0u32, 25u32)
+    push_i32c_tag(mut out, 16, 10u32)
+    push_tag2(mut out, 8u32, 2u32)
 }
 
 priv fn emit_disjoint_range_guard(mut out: Vec<Instr>, a_l: u32, b_l: u32, cnt_l: u32, shift_b: i32) {
     // `(a == b) | (a + bytes <=_u b) | (b + bytes <=_u a)` (assumes neither wraps mod 2^32!)
-    push_lget(mut out, a_l)
-    push_lget(mut out, b_l)
+    push_lget2(mut out, a_l, b_l)
     push_tag(mut out, 5u32)
     push_lget(mut out, a_l)
     emit_scaled_cnt(mut out, cnt_l, shift_b)
     push_tag(mut out, 0u32)
-    push_lget(mut out, b_l)
-    push_tag(mut out, 8u32)
+    push_lget_tag(mut out, b_l, 8u32)
     push_tag(mut out, 3u32)
     push_lget(mut out, b_l)
     emit_scaled_cnt(mut out, cnt_l, shift_b)
     push_tag(mut out, 0u32)
-    push_lget(mut out, a_l)
-    push_tag(mut out, 8u32)
+    push_lget_tag(mut out, a_l, 8u32)
     push_tag(mut out, 3u32)
 }
 
@@ -1460,30 +1455,13 @@ priv fn match_cnt_dec_br0(code: Vec<Instr>, pc: u64, le: u64, step: i64) -> u32 
 }
 
 priv fn emit_ptr_add(mut out: Vec<Instr>, ptr_l: u32, delta: i32) {
-    push_lget(mut out, ptr_l)
-    push_i32c(mut out, delta)
-    push_tag(mut out, 0u32)
+    push_lget_i32c_tag(mut out, ptr_l, delta, 0u32)
     push_lset(mut out, ptr_l)
 }
 
 priv fn emit_simd_cnt_tail(mut out: Vec<Instr>, code: Vec<Instr>, ls: u64, le: u64, cnt_l: u32, lanes: i64) {
-    push_lget(mut out, cnt_l)
-    push_i64c(mut out, lanes)
-    push_tag(mut out, 13u32)
-    push_ltee(mut out, cnt_l)
-    push_i64c(mut out, lanes)
-    push_tag(mut out, 18u32)
-    push_brif(mut out, 0)
-    push_ctrl(mut out, 4u32)
-    push_lget(mut out, cnt_l)
-    push_i64c(mut out, 0i64)
-    out.push(Instr.I64Ne)
-    push_ctrl(mut out, 2u32)
-    for p in ls..(le + 1) { out.push(code[p]) }
-    push_ctrl(mut out, 4u32)
-    push_ctrl(mut out, 3u32)
-    for p in ls..(le + 1) { out.push(code[p]) }
-    push_ctrl(mut out, 4u32)
+    emit_cnt_step_loop_end(mut out, cnt_l, lanes)
+    emit_scalar_rem_and_else(mut out, code, ls, le, cnt_l)
 }
 
 priv fn vectorize_inplace_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_always_lt_4g: bool) -> bool {
@@ -1549,47 +1527,25 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_
                     {
                         emit_simd_cnt_guard(mut out, cnt_l, 4i64, 0x0FFF_FFFFi64, mem_always_lt_4g)
                         if step_elems == 2 {
-                            push_lget(mut out, cnt_l)
-                            push_i64c(mut out, 1i64)
-                            out.push(Instr.I64And)
-                            push_tag(mut out, 14u32)
-                            push_tag(mut out, 2u32)
+                            push_lget_i64c_tag(mut out, cnt_l, 1i64, 21u32)
+                            push_tag2(mut out, 14u32, 2u32)
                         }
                         emit_mem0_inbounds_guard(mut out, p_l, cnt_l, 2)
                         push_tag(mut out, 2u32)
 
-                        push_ctrl(mut out, 2u32)
-                        push_ctrl(mut out, 1u32)
-                        push_lget(mut out, p_l)
-                        push_lget(mut out, p_l)
+                        push_ctrl2(mut out, 2u32, 1u32)
+                        push_lget2(mut out, p_l, p_l)
                         out.push(instr_v128_load(mut func, 0, 0))
                         out.push(c_op)
-                        out.push(Instr.SimdOp { sub: if is_f32 { SIMD_F32X4_SPLAT } else { SIMD_I32X4_SPLAT } })
+                        push_simd(mut out, if is_f32 { SIMD_F32X4_SPLAT } else { SIMD_I32X4_SPLAT })
                         push_simd(mut out, vsub)
                         out.push(instr_v128_store(mut func, 0, 0))
                         emit_ptr_add(mut out, p_l, 16)
                         if q_l != NO_INDEX {
-                            push_lget(mut out, cnt_l)
-                            push_i64c(mut out, 4i64)
-                            push_tag(mut out, 13u32)
-                            push_ltee(mut out, cnt_l)
-                            push_i64c(mut out, 4i64)
-                            push_tag(mut out, 18u32)
-                            push_brif(mut out, 0)
-                            push_ctrl(mut out, 4u32)
-                            push_lget(mut out, p_l)
-                            push_i32c(mut out, 4)
-                            push_tag(mut out, 1u32)
+                            emit_cnt_step_loop_end(mut out, cnt_l, 4i64)
+                            push_lget_i32c_tag(mut out, p_l, 4, 1u32)
                             push_lset(mut out, q_l)
-                            push_lget(mut out, cnt_l)
-                            push_i64c(mut out, 0i64)
-                            out.push(Instr.I64Ne)
-                            push_ctrl(mut out, 2u32)
-                            for p in i..(le + 1) { out.push(code[p]) }
-                            push_ctrl(mut out, 4u32)
-                            push_ctrl(mut out, 3u32)
-                            for p in i..(le + 1) { out.push(code[p]) }
-                            push_ctrl(mut out, 4u32)
+                            emit_scalar_rem_and_else(mut out, code, i, le, cnt_l)
                         } else {
                             emit_simd_cnt_tail(mut out, code, i, le, cnt_l, 4i64)
                         }
@@ -1715,10 +1671,8 @@ priv fn vectorize_multi_array_map_loops(mut func: FuncBody, jp: FuncJitProfile, 
                             push_tag(mut out, 2u32)
                         }
 
-                        push_ctrl(mut out, 2u32)
-                        push_ctrl(mut out, 1u32)
-                        push_lget(mut out, dst_l)
-                        push_lget(mut out, a_l)
+                        push_ctrl2(mut out, 2u32, 1u32)
+                        push_lget2(mut out, dst_l, a_l)
                         out.push(instr_v128_load(mut func, 0, 0))
                         if is_3arr {
                             push_lget(mut out, b_l)
@@ -1861,8 +1815,7 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
                     }
                     push_ctrl(mut out, 1u32)
                     // Lane group 0 (offset 0) -> `$vacc_l`
-                    push_lget(mut out, vacc_l)
-                    push_lget(mut out, a_l)
+                    push_lget2(mut out, vacc_l, a_l)
                     out.push(instr_v128_load(mut func, 0, 0))
                     if is_dot {
                         push_lget(mut out, b_l)
@@ -1873,8 +1826,7 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
                     push_lset(mut out, vacc_l)
                     // Unroll-and-Jam 2x: independent accumulator `$vacc2_l` (offset 16) breaks dependency chain!
                     if do_2x {
-                        push_lget(mut out, vacc2_l)
-                        push_lget(mut out, a_l)
+                        push_lget2(mut out, vacc2_l, a_l)
                         out.push(instr_v128_load(mut func, 0, 16))
                         if is_dot {
                             push_lget(mut out, b_l)
@@ -1886,37 +1838,14 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
                     }
                     emit_ptr_add(mut out, a_l, step_bytes)
                     if is_dot { emit_ptr_add(mut out, b_l, step_bytes) }
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, step_lanes)
-                    push_tag(mut out, 13u32)
-                    push_ltee(mut out, cnt_l)
-                    push_i64c(mut out, step_lanes)
-                    push_tag(mut out, 18u32)
-                    push_brif(mut out, 0)
-                    push_ctrl(mut out, 4u32)
+                    emit_cnt_step_loop_end(mut out, cnt_l, step_lanes)
                     if do_2x {
-                        push_lget(mut out, vacc_l)
-                        push_lget(mut out, vacc2_l)
+                        push_lget2(mut out, vacc_l, vacc2_l)
                         push_simd(mut out, vsub)
                         push_lset(mut out, vacc_l)
                     }
-                    // Horizontal associative 4-lane reduction into `$acc`!
-                    push_lget(mut out, acc_l)
-                    for lane in 0..4u8 {
-                        push_lget(mut out, vacc_l)
-                        out.push(Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, lane })
-                        out.push(red_op)
-                    }
-                    push_lset(mut out, acc_l)
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, 0i64)
-                    out.push(Instr.I64Ne)
-                    push_ctrl(mut out, 2u32)
-                    for p in i..(le + 1) { out.push(code[p]) }
-                    push_ctrl(mut out, 4u32)
-                    push_ctrl(mut out, 3u32)
-                    for p in i..(le + 1) { out.push(code[p]) }
-                    push_ctrl(mut out, 4u32)
+                    emit_horiz_extract4(mut out, acc_l, vacc_l, red_op)
+                    emit_scalar_rem_and_else(mut out, code, i, le, cnt_l)
 
                     changed = true
                     matched = true
@@ -1979,9 +1908,7 @@ priv fn vectorize_memcmp_loops(mut func: FuncBody, jp: FuncJitProfile) -> bool {
                     && jit_allow_loop_unroll(jp, 24u32, 0u32)
                 {
                     push_ctrl(mut out, 0u32)
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, 16i64)
-                    push_tag(mut out, 16u32)
+                    push_lget_i64c_tag(mut out, cnt_l, 16i64, 16u32)
                     push_brif(mut out, 0)
                     push_ctrl(mut out, 1u32)
                     emit_page_safe_br(mut out, a_l, 1)
@@ -1995,15 +1922,11 @@ priv fn vectorize_memcmp_loops(mut func: FuncBody, jp: FuncJitProfile) -> bool {
                     push_brif(mut out, 1)
                     emit_ptr_add(mut out, a_l, 16)
                     emit_ptr_add(mut out, b_l, 16)
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, 16i64)
-                    push_tag(mut out, 13u32)
+                    push_lget_i64c_tag(mut out, cnt_l, 16i64, 13u32)
                     push_ltee(mut out, cnt_l)
-                    push_i64c(mut out, 16i64)
-                    push_tag(mut out, 18u32)
+                    push_i64c_tag(mut out, 16i64, 18u32)
                     push_brif(mut out, 0)
-                    push_ctrl(mut out, 4u32)
-                    push_ctrl(mut out, 4u32)
+                    push_ctrl2(mut out, 4u32, 4u32)
                     for p in i..(i + 24) { out.push(code[p]) }
                     changed = true
                     matched = true
@@ -2164,8 +2087,7 @@ priv fn vectorize_predicated_loops(mut func: FuncBody, jp: FuncJitProfile, mem_a
                                 emit_disjoint_range_guard(mut out, dst_l, src_l, cnt_l, shift_b)
                                 push_tag(mut out, 2u32)
                             }
-                            push_ctrl(mut out, 2u32)
-                            push_ctrl(mut out, 1u32)
+                            push_ctrl2(mut out, 2u32, 1u32)
                             push_lget(mut out, dst_l)
                             if vt_is_ld {
                                 push_lget(mut out, src_l); out.push(instr_v128_load(mut func, 0, 0))
@@ -2273,11 +2195,14 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
                     out.push(lut_op); push_i32c(mut out, 16); push_tag(mut out, 0u32)
                     out.push(lut_op); push_tag(mut out, 9u32); push_tag(mut out, 2u32)
                     out.push(lut_op); push_i32c(mut out, 16); push_tag(mut out, 0u32)
-                    out.push(Instr.MemorySize { mem_idx: 0 }); push_i32c(mut out, 16); push_tag(mut out, 10u32)
-                    push_tag(mut out, 8u32); push_tag(mut out, 2u32)
+                    push_tag(mut out, 25u32)
+                    push_i32c_tag(mut out, 16, 10u32)
+                    push_tag2(mut out, 8u32, 2u32)
                     out.push(lut_op); push_i32c(mut out, 16); push_tag(mut out, 0u32)
-                    push_lget(mut out, dst_l); push_tag(mut out, 8u32)
-                    push_lget(mut out, dst_l); emit_scaled_cnt(mut out, cnt_l, 0); push_tag(mut out, 0u32)
+                    push_lget_tag(mut out, dst_l, 8u32)
+                    push_lget(mut out, dst_l)
+                    emit_scaled_cnt(mut out, cnt_l, 0)
+                    push_tag(mut out, 0u32)
                     out.push(lut_op); push_tag(mut out, 8u32)
                     push_tag(mut out, 3u32); push_tag(mut out, 2u32)
 
@@ -2286,8 +2211,7 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
                     out.push(instr_v128_load(mut func, 0, 0))
                     push_lset(mut out, vtmp_l)
                     push_ctrl(mut out, 1u32)
-                    push_lget(mut out, dst_l)
-                    push_lget(mut out, vtmp_l)
+                    push_lget2(mut out, dst_l, vtmp_l)
                     push_lget(mut out, src_l)
                     out.push(instr_v128_load(mut func, 0, 0))
                     push_i32c(mut out, 15)
@@ -2339,8 +2263,7 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
                     push_simd(mut out, SIMD_I32X4_SPLAT)
                     push_lset(mut out, vtmp_l)
                     push_ctrl(mut out, 1u32)
-                    push_lget(mut out, vtmp_l)
-                    push_lget(mut out, a_l)
+                    push_lget2(mut out, vtmp_l, a_l)
                     out.push(instr_v128_load(mut func, 0, 0))
                     push_lget(mut out, b_l)
                     out.push(instr_v128_load(mut func, 0, 0))
@@ -2349,30 +2272,9 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
                     push_lset(mut out, vtmp_l)
                     emit_ptr_add(mut out, a_l, 16)
                     emit_ptr_add(mut out, b_l, 16)
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, 8i64)
-                    push_tag(mut out, 13u32)
-                    push_ltee(mut out, cnt_l)
-                    push_i64c(mut out, 8i64)
-                    push_tag(mut out, 18u32)
-                    push_brif(mut out, 0)
-                    push_ctrl(mut out, 4u32)
-                    push_lget(mut out, acc_l)
-                    for lane in 0..4u8 {
-                        push_lget(mut out, vtmp_l)
-                        out.push(Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, lane })
-                        push_tag(mut out, 0u32)
-                    }
-                    push_lset(mut out, acc_l)
-                    push_lget(mut out, cnt_l)
-                    push_i64c(mut out, 0i64)
-                    out.push(Instr.I64Ne)
-                    push_ctrl(mut out, 2u32)
-                    for p in i..(le + 1) { out.push(code[p]) }
-                    push_ctrl(mut out, 4u32)
-                    push_ctrl(mut out, 3u32)
-                    for p in i..(le + 1) { out.push(code[p]) }
-                    push_ctrl(mut out, 4u32)
+                    emit_cnt_step_loop_end(mut out, cnt_l, 8i64)
+                    emit_horiz_extract4(mut out, acc_l, vtmp_l, Instr.I32Add)
+                    emit_scalar_rem_and_else(mut out, code, i, le, cnt_l)
 
                     changed = true
                     matched = true
@@ -2434,7 +2336,7 @@ priv fn vectorize_slp_4x_const_stores(mut func: FuncBody) -> bool {
                 if ea <= 0xFFFF_FFF0u64 && (ea & 65535u64) <= 65520u64 {
                     push_i32c(mut out, base_a)
                     out.push(c_op)
-                    out.push(Instr.SimdOp { sub: if is_f32 { SIMD_F32X4_SPLAT } else { SIMD_I32X4_SPLAT } })
+                    push_simd(mut out, if is_f32 { SIMD_F32X4_SPLAT } else { SIMD_I32X4_SPLAT })
                     out.push(instr_v128_store(mut func, 0, o0))
                     changed = true
                     i += 12

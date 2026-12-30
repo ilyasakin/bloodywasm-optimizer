@@ -116,8 +116,7 @@ priv fn tre_func(
 
     // Pass 1: Classify every `Call(self_idx)` site and detect Mode 1 vs Mode 2 eligibility!
     // `site_kind[pc]`: 0 = none, 1 = direct tail, 2 = acc prefix (`call; op`), 3 = acc postfix (`call; leaf; op`)
-    let site_kind: Vec<u8> = Vec.with_capacity<u8>(n)
-    for _ in 0..n { site_kind.push(0u8) }
+    let site_kind = vec_u8(n, 0u8)
 
     let direct_cnt: u32 = 0
     let acc_cnt: u32 = 0
@@ -179,9 +178,8 @@ priv fn tre_func(
 
     // Track which original non-param locals are read/written so we only zero locals that can hold stale values!
     let orig_non_params = func.locals.len()
-    let np_written: Vec<bool> = Vec.with_capacity<bool>(orig_non_params)
-    let np_read: Vec<bool> = Vec.with_capacity<bool>(orig_non_params)
-    for _ in 0..orig_non_params { np_written.push(false); np_read.push(false) }
+    let np_written = vec_bool(orig_non_params, false)
+    let np_read = vec_bool(orig_non_params, false)
     for i in 0..last_end {
         match code[i] {
             Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
@@ -255,7 +253,7 @@ priv fn tre_func(
                 out.push(acc_op)
                 push_lset(mut out, acc_l)
             }
-            out.push(Instr.Br { depth: cur_nd })
+            push_br(mut out, cur_nd)
             // Advance past consumed `call` + optional leaf/op + optional immediately following `Return`
             let next_i = if sk == 1u8 { i + 1 } else if sk == 2u8 { i + 2 } else { i + 3 }
             if next_i < last_end && code[next_i] == Instr.Return {
@@ -289,7 +287,7 @@ priv fn tre_func(
                         push_lget(mut out, acc_l)
                         out.push(acc_op)
                     }
-                    out.push(Instr.Br { depth: depth + 1 })
+                    push_br(mut out, depth + 1)
                 } else {
                     out.push(op)
                 }

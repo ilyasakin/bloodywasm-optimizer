@@ -294,7 +294,7 @@ pub fn memarg_opcode_info(op: Instr) -> (u8, u32, u32) {
     }
 }
 
-priv fn u32_imm_opcode_info(op: Instr) -> (u8, u32) {
+pub fn u32_imm_opcode_info(op: Instr) -> (u8, u32) {
     match op {
         Instr.Br { depth } => (0x0Cu8, depth)
         Instr.BrIf { depth } => (0x0Du8, depth)

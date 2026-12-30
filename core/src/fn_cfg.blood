@@ -10,10 +10,6 @@ priv fn pop_c(mut v: Vec<Instr>) -> Instr {
     v.pop() catch { NotFound {} => Instr.Nop }
 }
 
-priv fn pop_u8(mut v: Vec<u8>) -> u8 {
-    v.pop() catch { NotFound {} => 0 }
-}
-
 priv fn pop_u32(mut v: Vec<u32>) -> u32 {
     v.pop() catch { NotFound {} => 0 }
 }
@@ -41,151 +37,97 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
     }
 
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
-    // Frame 0 is the function body; frames 1..k are open structured blocks.
-    let kind_stack: Vec<u8> = [3]          // 0=Block, 1=Loop, 2=If, 3=Func
-    let param_stack: Vec<u32> = [0]
-    let res_stack: Vec<u32> = [func_res_arity]
-    let height_stack: Vec<i32> = [0]       // -1 = unknown (e.g. after SIMD op)
-    let poly_stack: Vec<bool> = [false]
+    // Flat stride-4 frame stack: [kind_poly (bits0..2=kind 0=Blk 1=Loop 2=If 3=Func, bit3=poly), params, results, height (NO_INDEX=unknown)]
+    let frames: Vec<u32> = [3u32, 0u32, func_res_arity, 0u32]
     let changed = false
 
     for i in 0..n {
         let op = code[i]
-        let top_i = kind_stack.len() - 1
+        let top_b = frames.len() - 4
+        let top_kp = frames[top_b]
+        let top_poly = (top_kp & 8u32) != 0
         match op {
-            Instr.Block { bt } => {
+            Instr.Block { bt } | Instr.Loop { bt } | Instr.If { bt } => {
                 let (params, results) = fast_block_arity(at, bt)
-                if !poly_stack[top_i] {
-                    if height_stack[top_i] >= params.to_i32() {
-                        height_stack[top_i] -= params.to_i32()
-                    } else {
-                        height_stack[top_i] = -1
-                    }
+                let kind: u32 = if op is Instr.Loop { .. } { 1u32 } else if op is Instr.If { .. } { 2u32 } else { 0u32 }
+                let need = params + (if kind == 2u32 { 1u32 } else { 0u32 })
+                if !top_poly {
+                    let h = frames[top_b + 3]
+                    frames[top_b + 3] = if h != NO_INDEX && h >= need { h - need } else { NO_INDEX }
                 }
-                kind_stack.push(0)
-                param_stack.push(params)
-                res_stack.push(results)
-                height_stack.push(params.to_i32())
-                poly_stack.push(false)
-                out.push(op)
-            }
-            Instr.Loop { bt } => {
-                let (params, results) = fast_block_arity(at, bt)
-                if !poly_stack[top_i] {
-                    if height_stack[top_i] >= params.to_i32() {
-                        height_stack[top_i] -= params.to_i32()
-                    } else {
-                        height_stack[top_i] = -1
-                    }
-                }
-                kind_stack.push(1)
-                param_stack.push(params)
-                res_stack.push(results)
-                height_stack.push(params.to_i32())
-                poly_stack.push(false)
-                out.push(op)
-            }
-            Instr.If { bt } => {
-                let (params, results) = fast_block_arity(at, bt)
-                if !poly_stack[top_i] {
-                    if height_stack[top_i] >= params.to_i32() + 1 {
-                        height_stack[top_i] -= params.to_i32() + 1
-                    } else {
-                        height_stack[top_i] = -1
-                    }
-                }
-                kind_stack.push(2)
-                param_stack.push(params)
-                res_stack.push(results)
-                height_stack.push(params.to_i32())
-                poly_stack.push(false)
+                frames.push(kind)
+                frames.push(params)
+                frames.push(results)
+                frames.push(params)
                 out.push(op)
             }
             Instr.Else => {
-                height_stack[top_i] = param_stack[top_i].to_i32()
-                poly_stack[top_i] = false
+                frames[top_b] = top_kp & 7u32
+                frames[top_b + 3] = frames[top_b + 1]
                 out.push(op)
             }
             Instr.End => {
-                if kind_stack.len() > 1 {
-                    let _ = pop_u8(mut kind_stack)
-                    let _ = pop_u32(mut param_stack)
-                    let res = pop_u32(mut res_stack)
-                    let _ = pop_i32(mut height_stack)
-                    let _ = pop_bool(mut poly_stack)
-                    let pi = kind_stack.len() - 1
-                    if !poly_stack[pi] && height_stack[pi] >= 0 {
-                        height_stack[pi] += res.to_i32()
+                if frames.len() > 4 {
+                    let _ = pop_u32(mut frames)
+                    let res = pop_u32(mut frames)
+                    let _ = pop_u32(mut frames)
+                    let _ = pop_u32(mut frames)
+                    let pb = frames.len() - 4
+                    if (frames[pb] & 8u32) == 0 && frames[pb + 3] != NO_INDEX {
+                        frames[pb + 3] += res
                     }
                 }
                 out.push(op)
             }
             Instr.Br { depth } => {
-                let cur_depth = (kind_stack.len() - 1).to_u32()
-                let exact_arity_match = !poly_stack[top_i] && height_stack[top_i] == res_stack[top_i].to_i32()
+                let cur_depth = (frames.len() / 4 - 1).to_u32()
+                let exact_arity_match = !top_poly && frames[top_b + 3] == frames[top_b + 2]
                 let next_is_end_or_else = i + 1 < n && (code[i + 1] == Instr.End || code[i + 1] == Instr.Else)
-                // Redundant `br 0` before closing `end`/`else` of a Block or If (NEVER Loop!)
-                // ONLY when exact stack height == block result arity!
-                if depth == 0 && cur_depth >= 1 && kind_stack[top_i] != 1 && next_is_end_or_else && exact_arity_match {
+                if depth == 0 && cur_depth >= 1 && (top_kp & 7u32) != 1u32 && next_is_end_or_else && exact_arity_match {
                     changed = true
                     continue
                 }
-                // `br 0` right before function closing `end` (exact stack height == func result arity)
                 if depth == 0 && cur_depth == 0 && i + 1 == n - 1 && code[i + 1] == Instr.End && exact_arity_match {
                     changed = true
                     continue
                 }
-                // `br <func_depth>` inside nested block -> `return` (saves 1+ bytes; unwinds identically!)
                 if depth == cur_depth && cur_depth >= 1 {
-                    poly_stack[top_i] = true
-                    out.push(Instr.Return)
+                    frames[top_b] = top_kp | 8u32
+                    push_tag(mut out, 26u32)
                     changed = true
                     continue
                 }
-                poly_stack[top_i] = true
+                frames[top_b] = top_kp | 8u32
                 out.push(op)
             }
             Instr.Return => {
-                let cur_depth = (kind_stack.len() - 1).to_u32()
-                let exact_arity_match = !poly_stack[top_i] && height_stack[top_i] == res_stack[top_i].to_i32()
-                // Redundant `return` right before function closing `end` (exact arity match only!)
+                let cur_depth = (frames.len() / 4 - 1).to_u32()
+                let exact_arity_match = !top_poly && frames[top_b + 3] == frames[top_b + 2]
                 if cur_depth == 0 && i + 1 == n - 1 && code[i + 1] == Instr.End && exact_arity_match {
                     changed = true
                     continue
                 }
-                poly_stack[top_i] = true
+                frames[top_b] = top_kp | 8u32
                 out.push(op)
             }
-            Instr.ReturnCall { .. } => {
-                poly_stack[top_i] = true
-                out.push(op)
-            }
-            Instr.ReturnCallIndirect { .. } => {
-                poly_stack[top_i] = true
-                out.push(op)
-            }
-            Instr.Unreachable => {
-                poly_stack[top_i] = true
+            Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } | Instr.Unreachable => {
+                frames[top_b] = top_kp | 8u32
                 out.push(op)
             }
             Instr.BrIf { .. } => {
-                if !poly_stack[top_i] {
-                    if height_stack[top_i] >= 1 {
-                        height_stack[top_i] -= 1
-                    } else {
-                        height_stack[top_i] = -1
-                    }
+                if !top_poly {
+                    let h = frames[top_b + 3]
+                    frames[top_b + 3] = if h != NO_INDEX && h >= 1 { h - 1 } else { NO_INDEX }
                 }
                 out.push(op)
             }
             Instr.BrTable { table_idx, default_depth } => {
-                let was_poly = poly_stack[top_i]
-                poly_stack[top_i] = true
+                frames[top_b] = top_kp | 8u32
                 let ti = table_idx.to_u64()
                 if ti < func.br_tables.len() {
-                    let cur_depth = (kind_stack.len() - 1).to_u32()
+                    let cur_depth = (frames.len() / 4 - 1).to_u32()
                     // V8-3: Constant-index `br_table` folding & `local.tee` constant-tag jump-threading!
-                    if !was_poly && !out.is_empty() {
+                    if !top_poly && !out.is_empty() {
                         let k_const: Option<i32> = match out[out.len() - 1] {
                             Instr.I32Const { v } => .Some(v)
                             Instr.LocalTee { .. } => {
@@ -205,9 +147,9 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                                 let _ = pop_c(mut out)
                             }
                             if tgt == cur_depth && cur_depth >= 1 {
-                                out.push(Instr.Return)
+                                push_tag(mut out, 26u32)
                             } else {
-                                out.push(Instr.Br { depth: tgt })
+                                push_br(mut out, tgt)
                             }
                             changed = true
                             continue
@@ -229,9 +171,9 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                     if new_len == 0 {
                         push_tag(mut out, 15u32)
                         if default_depth == cur_depth && cur_depth >= 1 {
-                            out.push(Instr.Return)
+                            push_tag(mut out, 26u32)
                         } else {
-                            out.push(Instr.Br { depth: default_depth })
+                            push_br(mut out, default_depth)
                         }
                         changed = true
                         continue
@@ -240,15 +182,12 @@ priv fn cfg_simplify_branches(mut func: FuncBody, at: ArityTables, func_res_arit
                 out.push(op)
             }
             _ => {
-                if !poly_stack[top_i] && height_stack[top_i] >= 0 {
+                if !top_poly && frames[top_b + 3] != NO_INDEX {
                     if fast_stack_delta(op, at) is .Some((pops, pushes)) {
-                        if height_stack[top_i] >= pops.to_i32() {
-                            height_stack[top_i] = height_stack[top_i] - pops.to_i32() + pushes.to_i32()
-                        } else {
-                            height_stack[top_i] = -1
-                        }
+                        let h = frames[top_b + 3]
+                        frames[top_b + 3] = if h >= pops { h - pops + pushes } else { NO_INDEX }
                     } else {
-                        height_stack[top_i] = -1
+                        frames[top_b + 3] = NO_INDEX
                     }
                 }
                 out.push(op)
@@ -323,97 +262,64 @@ priv fn fast_block_arity(at: ArityTables, bt: BlockType) -> (u32, u32) {
 }
 
 pub fn fast_stack_delta(op: Instr, at: ArityTables) -> Option<(u32, u32)> {
-    match op {
-        Instr.Call { func_idx } => {
-            let i = func_idx.to_u64()
-            if i < at.func_params.len() { .Some((at.func_params[i], at.func_results[i])) } else { .None }
+    let mb = memarg_opcode_info(op).0
+    if mb != 0xFF {
+        return if mb <= 0x35 { .Some((1u32, 1u32)) } else { .Some((2u32, 0u32)) }
+    }
+    let sb = simple_opcode_byte(op)
+    if sb != 0xFF {
+        if sb == 0x1A { return .Some((1u32, 0u32)) }
+        if (sb >= 0x6D && sb <= 0x70) || (sb >= 0x7F && sb <= 0x82) { return .Some((2u32, 1u32)) }
+        if (sb >= 0xA8 && sb <= 0xAB) || (sb >= 0xAE && sb <= 0xB1) { return .Some((1u32, 1u32)) }
+        return pure_stack_delta(op)
+    }
+    let ub = u32_imm_opcode_info(op).0
+    if ub != 0xFF {
+        if ub == 0x21 || ub == 0x24 { return .Some((1u32, 0u32)) }
+        if ub == 0x22 || ub == 0x25 || ub == 0x40 { return .Some((1u32, 1u32)) }
+        if ub == 0x26 { return .Some((2u32, 0u32)) }
+        if ub == 0x10 {
+            let i = u32_imm_opcode_info(op).1.to_u64()
+            return if i < at.func_params.len() { .Some((at.func_params[i], at.func_results[i])) } else { .None }
         }
+        return pure_stack_delta(op)
+    }
+    let fc = fc_opcode_info(op).0
+    if fc != 0xFF {
+        if fc <= 7 { return .Some((1u32, 1u32)) }
+        if fc == 9 || fc == 13 { return .Some((0u32, 0u32)) }
+        if fc == 15 { return .Some((2u32, 1u32)) }
+        if fc == 16 { return .Some((0u32, 1u32)) }
+        return .Some((3u32, 0u32))
+    }
+    match op {
         Instr.CallIndirect { type_idx, .. } => {
             let i = type_idx.to_u64()
             if i < at.type_params.len() { .Some((at.type_params[i] + 1, at.type_results[i])) } else { .None }
         }
-        Instr.Drop => .Some((1u32, 0u32))
-        Instr.LocalSet { .. } => .Some((1u32, 0u32))
-        Instr.LocalTee { .. } => .Some((1u32, 1u32))
-        Instr.GlobalSet { .. } => .Some((1u32, 0u32))
-        Instr.TableGet { .. } => .Some((1u32, 1u32))
-        Instr.TableSet { .. } => .Some((2u32, 0u32))
-        Instr.I32Load { .. } => .Some((1u32, 1u32))
-        Instr.I64Load { .. } => .Some((1u32, 1u32))
-        Instr.F32Load { .. } => .Some((1u32, 1u32))
-        Instr.F64Load { .. } => .Some((1u32, 1u32))
-        Instr.I32Load8S { .. } => .Some((1u32, 1u32))
-        Instr.I32Load8U { .. } => .Some((1u32, 1u32))
-        Instr.I32Load16S { .. } => .Some((1u32, 1u32))
-        Instr.I32Load16U { .. } => .Some((1u32, 1u32))
-        Instr.I64Load8S { .. } => .Some((1u32, 1u32))
-        Instr.I64Load8U { .. } => .Some((1u32, 1u32))
-        Instr.I64Load16S { .. } => .Some((1u32, 1u32))
-        Instr.I64Load16U { .. } => .Some((1u32, 1u32))
-        Instr.I64Load32S { .. } => .Some((1u32, 1u32))
-        Instr.I64Load32U { .. } => .Some((1u32, 1u32))
-        Instr.I32Store { .. } => .Some((2u32, 0u32))
-        Instr.I64Store { .. } => .Some((2u32, 0u32))
-        Instr.F32Store { .. } => .Some((2u32, 0u32))
-        Instr.F64Store { .. } => .Some((2u32, 0u32))
-        Instr.I32Store8 { .. } => .Some((2u32, 0u32))
-        Instr.I32Store16 { .. } => .Some((2u32, 0u32))
-        Instr.I64Store8 { .. } => .Some((2u32, 0u32))
-        Instr.I64Store16 { .. } => .Some((2u32, 0u32))
-        Instr.I64Store32 { .. } => .Some((2u32, 0u32))
-        Instr.MemoryGrow { .. } => .Some((1u32, 1u32))
-        Instr.MemoryInit { .. } => .Some((3u32, 0u32))
-        Instr.DataDrop { .. } => .Some((0u32, 0u32))
-        Instr.MemoryCopy { .. } => .Some((3u32, 0u32))
-        Instr.MemoryFill { .. } => .Some((3u32, 0u32))
-        Instr.TableInit { .. } => .Some((3u32, 0u32))
-        Instr.ElemDrop { .. } => .Some((0u32, 0u32))
-        Instr.TableCopy { .. } => .Some((3u32, 0u32))
-        Instr.TableGrow { .. } => .Some((2u32, 1u32))
-        Instr.TableFill { .. } => .Some((3u32, 0u32))
-        Instr.I32DivS => .Some((2u32, 1u32))
-        Instr.I32DivU => .Some((2u32, 1u32))
-        Instr.I32RemS => .Some((2u32, 1u32))
-        Instr.I32RemU => .Some((2u32, 1u32))
-        Instr.I64DivS => .Some((2u32, 1u32))
-        Instr.I64DivU => .Some((2u32, 1u32))
-        Instr.I64RemS => .Some((2u32, 1u32))
-        Instr.I64RemU => .Some((2u32, 1u32))
-        Instr.I32TruncF32S => .Some((1u32, 1u32))
-        Instr.I32TruncF32U => .Some((1u32, 1u32))
-        Instr.I32TruncF64S => .Some((1u32, 1u32))
-        Instr.I32TruncF64U => .Some((1u32, 1u32))
-        Instr.I64TruncF32S => .Some((1u32, 1u32))
-        Instr.I64TruncF32U => .Some((1u32, 1u32))
-        Instr.I64TruncF64S => .Some((1u32, 1u32))
-        Instr.I64TruncF64U => .Some((1u32, 1u32))
-        // Common SIMD128 stack deltas (prevents unknown-height bailouts in SIMD-heavy functions!)
         Instr.SimdConst { sub, .. } => {
-            if sub == 12 { .Some((0u32, 1u32)) } // v128.const
-            else if sub == 13 { .Some((2u32, 1u32)) } // i8x16.shuffle
+            if sub == 12 { .Some((0u32, 1u32)) }
+            else if sub == 13 { .Some((2u32, 1u32)) }
             else { .None }
         }
         Instr.SimdMem { sub, .. } => {
-            if sub == 11 { .Some((2u32, 0u32)) } // v128.store
-            else if sub <= 10 || sub == 92 || sub == 93 { .Some((1u32, 1u32)) } // v128.load*
+            if sub == 11 { .Some((2u32, 0u32)) }
+            else if sub <= 10 || sub == 92 || sub == 93 { .Some((1u32, 1u32)) }
             else { .None }
         }
         Instr.SimdMemLane { sub, .. } => {
-            if sub >= 84 && sub <= 87 { .Some((2u32, 1u32)) } // v128.load*_lane
-            else if sub >= 88 && sub <= 91 { .Some((2u32, 0u32)) } // v128.store*_lane
+            if sub >= 84 && sub <= 87 { .Some((2u32, 1u32)) }
+            else if sub >= 88 && sub <= 91 { .Some((2u32, 0u32)) }
             else { .None }
         }
         Instr.SimdLane { sub, .. } => {
             if sub >= 21 && sub <= 34 {
-                // extract_lane: 21,22,24,25,27,29,31,33 -> (1, 1); replace_lane: 23,26,28,30,32,34 -> (2, 1)
                 if sub == 23 || sub == 26 || sub == 28 || sub == 30 || sub == 32 || sub == 34 {
                     .Some((2u32, 1u32))
                 } else {
                     .Some((1u32, 1u32))
                 }
-            } else {
-                .None
-            }
+            } else { .None }
         }
         _ => pure_stack_delta(op)
     }
@@ -500,10 +406,7 @@ priv fn cfg_remove_unused_blocks(mut func: FuncBody) -> bool {
     }
 
     let bmap = compute_block_map(code)
-    let is_targeted: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        is_targeted.push(false)
-    }
+    let is_targeted = vec_bool(n, false)
 
     let open_pcs: Vec<u32> = []
     let has_any_block = false
@@ -565,10 +468,7 @@ priv fn cfg_remove_unused_blocks(mut func: FuncBody) -> bool {
     }
 
     // Mark removable blocks (only `Instr.Block` with valid matching `End` and `!is_targeted`)
-    let remove_at: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        remove_at.push(false)
-    }
+    let remove_at = vec_bool(n, false)
     let num_removed: u32 = 0
     for i in 0..n {
         if code[i] is Instr.Block { .. } && !is_targeted[i] {
@@ -628,7 +528,7 @@ priv fn cfg_remove_unused_blocks(mut func: FuncBody) -> bool {
                     let target = k - 1 - depth.to_u64()
                     kept_prefix[k] - kept_prefix[target + 1]
                 }
-                out.push(Instr.Br { depth: new_d })
+                push_br(mut out, new_d)
             }
             Instr.BrIf { depth } => {
                 let k = kept_prefix.len() - 1
@@ -699,7 +599,7 @@ priv fn emit_prefix_dec_depth(
             }
             Instr.Br { depth } => {
                 let d = if depth > nd { depth - 1 } else { depth }
-                out.push(Instr.Br { depth: d })
+                push_br(mut out, d)
             }
             Instr.BrIf { depth } => {
                 let d = if depth > nd { depth - 1 } else { depth }
@@ -795,12 +695,8 @@ priv fn cfg_block_brif_to_if(mut func: FuncBody, at: ArityTables) -> bool {
     }
 
     let bmap = compute_block_map(code)
-    let br_count: Vec<u32> = Vec.with_capacity<u32>(n)
-    let single_br_pc: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        br_count.push(0)
-        single_br_pc.push(NO_INDEX)
-    }
+    let br_count = vec_u32(n, 0)
+    let single_br_pc = vec_u32(n, NO_INDEX)
 
     let open_pcs: Vec<u32> = []
     for i in 0..n {
@@ -903,9 +799,7 @@ priv fn cfg_block_brif_to_if(mut func: FuncBody, at: ArityTables) -> bool {
         }
 
         if op is Instr.BrTable { table_idx, default_depth } {
-            let nti = new_br_tables.len().to_u32()
-            new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-            out.push(Instr.BrTable { table_idx: nti, default_depth })
+            push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
         } else {
             out.push(op)
         }
@@ -931,14 +825,12 @@ priv fn cfg_block_if_br_to_else(mut func: FuncBody, at: ArityTables) -> bool {
     }
 
     let bmap = compute_block_map(code)
-    let is_targeted: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { is_targeted.push(false) }
+    let is_targeted = vec_bool(n, false)
 
     // Record every branch target so we can check `!is_targeted[if_pc]` and
     // verify `<prefix>` has NO branches targeting `open_pc`.
     let open_pcs: Vec<u32> = []
-    let branch_target_pc: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n { branch_target_pc.push(NO_INDEX) }
+    let branch_target_pc = vec_u32(n, NO_INDEX)
 
     for i in 0..n {
         match code[i] {
@@ -1075,9 +967,7 @@ priv fn cfg_block_if_br_to_else(mut func: FuncBody, at: ArityTables) -> bool {
         }
 
         if op is Instr.BrTable { table_idx, default_depth } {
-            let nti = new_br_tables.len().to_u32()
-            new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-            out.push(Instr.BrTable { table_idx: nti, default_depth })
+            push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
         } else {
             out.push(op)
         }
@@ -1452,8 +1342,7 @@ priv fn cfg_promote_block_results(mut func: FuncBody, param_types: Vec<ValType>)
         insert_set_after_end.push(NO_INDEX)
     }
 
-    let promoted: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { promoted.push(false) }
+    let promoted = vec_bool(n, false)
 
     let num_promoted: u32 = 0
     for i in 0..n {
@@ -1826,8 +1715,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
 
     let ng = grps.len() / 4
     let chosen_grps: Vec<u32> = []
-    let grp_to_slot: Vec<u32> = Vec.with_capacity<u32>(ng)
-    for _ in 0..ng { grp_to_slot.push(NO_INDEX) }
+    let grp_to_slot = vec_u32(ng, NO_INDEX)
 
     for g in 0..ng {
         if chosen_grps.len() >= 16 { break }
@@ -1848,8 +1736,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
 
     // Packed replacement map (1 `Vec<u64>` instead of 3 `Vec`s!):
     //   0 = none; else `((slot + 1) << 33) | (is_if << 32) | rep_end_pc`
-    let rep_map: Vec<u64> = Vec.with_capacity<u64>(n)
-    for _ in 0..n { rep_map.push(0u64) }
+    let rep_map = vec_u64(n, 0u64)
     for c in 0..nc {
         let g = cand_grp[c]
         if g != NO_INDEX {
@@ -1883,7 +1770,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
             if ((rv >> 32) & 1u64) != 0u64 {
                 push_brif(mut out, d + slot)
             } else {
-                out.push(Instr.Br { depth: d + slot })
+                push_br(mut out, d + slot)
             }
             i = rv & 0xFFFF_FFFFu64
             continue
@@ -1897,7 +1784,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
             }
             Instr.Br { depth } => {
                 let nd = if depth == d { depth + m_wraps } else { depth }
-                out.push(Instr.Br { depth: nd })
+                push_br(mut out, nd)
             }
             Instr.BrIf { depth } => {
                 let nd = if depth == d { depth + m_wraps } else { depth }
@@ -1924,7 +1811,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
 
     let needs_ret = out.len() == body_start_out || !instr_is_terminator(out[out.len() - 1])
     if needs_ret {
-        out.push(Instr.Return)
+        push_tag(mut out, 26u32)
     }
 
     for slot in 0..m_wraps {
@@ -1956,8 +1843,7 @@ priv fn cfg_forward_trampoline_blocks(mut func: FuncBody, at: ArityTables, func_
 
     // For each `open_pc` of a `Block { Empty }`: compute `fwd_add[open_pc]` = `1 + k` if
     // `func.code[end_pc + 1] == Br { depth: k }` targeting an arity-0 label, else 0.
-    let fwd_add: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n { fwd_add.push(0) }
+    let fwd_add = vec_u32(n, 0)
 
     // Track branch label arity of each open frame (index 0 = function body)
     let br_arity_stack: Vec<u32> = [func_res_arity]
@@ -2106,14 +1992,9 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
         return false
     }
     let bmap = compute_block_map(code)
-    let then_targets_if: Vec<bool> = Vec.with_capacity<bool>(n)
-    let else_targets_if: Vec<bool> = Vec.with_capacity<bool>(n)
-    let parent_pc: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        then_targets_if.push(false)
-        else_targets_if.push(false)
-        parent_pc.push(NO_INDEX)
-    }
+    let then_targets_if = vec_bool(n, false)
+    let else_targets_if = vec_bool(n, false)
+    let parent_pc = vec_u32(n, NO_INDEX)
 
     let open_pcs: Vec<u32> = []
     let in_else: Vec<bool> = []
@@ -2246,9 +2127,7 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
                         while p < elp {
                             let cop = code[p]
                             if cop is Instr.BrTable { table_idx, default_depth } {
-                                let nti = new_br_tables.len().to_u32()
-                                new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-                                out.push(Instr.BrTable { table_idx: nti, default_depth })
+                                push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
                             } else {
                                 out.push(cop)
                             }
@@ -2273,9 +2152,7 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
                         while p < ep {
                             let cop = code[p]
                             if cop is Instr.BrTable { table_idx, default_depth } {
-                                let nti = new_br_tables.len().to_u32()
-                                new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-                                out.push(Instr.BrTable { table_idx: nti, default_depth })
+                                push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
                             } else {
                                 out.push(cop)
                             }
@@ -2293,9 +2170,7 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
         }
 
         if op is Instr.BrTable { table_idx, default_depth } {
-            let nti = new_br_tables.len().to_u32()
-            new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-            out.push(Instr.BrTable { table_idx: nti, default_depth })
+            push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
         } else {
             out.push(op)
         }
@@ -2326,75 +2201,16 @@ priv fn cfg_unwrap_dead_else(mut func: FuncBody, func_res: u32) -> bool {
 // ============================================================================
 
 priv fn op_preserves_valtype(op: Instr, vt: ValType) -> bool {
+    let b = simple_opcode_byte(op)
     match vt {
-        ValType.I32 => match op {
-            Instr.I32Const { .. } => true
-            Instr.I32Add => true
-            Instr.I32Sub => true
-            Instr.I32Mul => true
-            Instr.I32And => true
-            Instr.I32Or => true
-            Instr.I32Xor => true
-            Instr.I32Shl => true
-            Instr.I32ShrS => true
-            Instr.I32ShrU => true
-            Instr.I32Rotl => true
-            Instr.I32Rotr => true
-            Instr.I32Clz => true
-            Instr.I32Ctz => true
-            Instr.I32Popcnt => true
-            Instr.I32Extend8S => true
-            Instr.I32Extend16S => true
-            Instr.I32Eqz => true
-            _ => false
-        }
-        ValType.I64 => match op {
-            Instr.I64Const { .. } => true
-            Instr.I64Add => true
-            Instr.I64Sub => true
-            Instr.I64Mul => true
-            Instr.I64And => true
-            Instr.I64Or => true
-            Instr.I64Xor => true
-            Instr.I64Shl => true
-            Instr.I64ShrS => true
-            Instr.I64ShrU => true
-            Instr.I64Rotl => true
-            Instr.I64Rotr => true
-            Instr.I64Clz => true
-            Instr.I64Ctz => true
-            Instr.I64Popcnt => true
-            Instr.I64Extend8S => true
-            Instr.I64Extend16S => true
-            Instr.I64Extend32S => true
-            _ => false
-        }
-        ValType.F32 => match op {
-            Instr.F32Const { .. } => true
-            Instr.F32Add => true
-            Instr.F32Sub => true
-            Instr.F32Mul => true
-            Instr.F32Div => true
-            Instr.F32Min => true
-            Instr.F32Max => true
-            Instr.F32Abs => true
-            Instr.F32Neg => true
-            Instr.F32Sqrt => true
-            _ => false
-        }
-        ValType.F64 => match op {
-            Instr.F64Const { .. } => true
-            Instr.F64Add => true
-            Instr.F64Sub => true
-            Instr.F64Mul => true
-            Instr.F64Div => true
-            Instr.F64Min => true
-            Instr.F64Max => true
-            Instr.F64Abs => true
-            Instr.F64Neg => true
-            Instr.F64Sqrt => true
-            _ => false
-        }
+        ValType.I32 => (op is Instr.I32Const { .. }) || b == 0x45 || b == 0xC0 || b == 0xC1
+            || (b >= 0x67 && b <= 0x6C) || (b >= 0x71 && b <= 0x78)
+        ValType.I64 => (op is Instr.I64Const { .. }) || (b >= 0xC2 && b <= 0xC4)
+            || (b >= 0x79 && b <= 0x7E) || (b >= 0x83 && b <= 0x8A)
+        ValType.F32 => (op is Instr.F32Const { .. }) || b == 0x8B || b == 0x8C || b == 0x91
+            || (b >= 0x92 && b <= 0x97)
+        ValType.F64 => (op is Instr.F64Const { .. }) || b == 0x99 || b == 0x9A || b == 0x9F
+            || (b >= 0xA0 && b <= 0xA5)
         _ => false
     }
 }
@@ -2440,9 +2256,15 @@ priv fn apply_hoist_edits(mut func: FuncBody, del_pc: Vec<bool>, hoist_start: Ve
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
     for i in 0..n {
         if del_pc[i] { continue }
+        let raw_hl = hoist_len[i]
+        let is_pre = (raw_hl & 0x8000_0000u32) != 0
+        let hl = (raw_hl & 0x7FFF_FFFFu32).to_u64()
+        if is_pre && hl > 0 {
+            let hs = hoist_start[i].to_u64()
+            for k in 0..hl { out.push(code[hs + k]) }
+        }
         out.push(code[i])
-        let hl = hoist_len[i].to_u64()
-        if hl > 0 {
+        if !is_pre && hl > 0 {
             let hs = hoist_start[i].to_u64()
             for k in 0..hl { out.push(code[hs + k]) }
         }
@@ -2509,20 +2331,14 @@ priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
     if n < 8 { return false }
     let bmap = compute_block_map(code)
 
-    let targets_if: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { targets_if.push(false) }
+    let targets_if = vec_bool(n, false)
     let dummy_cnt: Vec<u32> = []
     let dummy_src: Vec<u32> = []
     scan_ctrl_br_targets(func, mut targets_if, mut dummy_cnt, mut dummy_src, false)
 
-    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let hoist_start: Vec<u32> = Vec.with_capacity<u32>(n)
-    let hoist_len: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        del_pc.push(false)
-        hoist_start.push(0)
-        hoist_len.push(0)
-    }
+    let del_pc = vec_bool(n, false)
+    let hoist_start = vec_u32(n, 0)
+    let hoist_len = vec_u32(n, 0)
 
     let changed = false
     for i in 0..n {
@@ -2533,7 +2349,6 @@ priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
             _ => .None
         }
         if !is_empty && (val_vt is .None) { continue }
-        if targets_if[i] { continue }
         let elp_u = bmap.match_else[i]
         let ep_u = bmap.match_end[i]
         if elp_u == NO_INDEX || ep_u == NO_INDEX { continue }
@@ -2544,6 +2359,44 @@ priv fn cfg_code_fold_if_else(mut func: FuncBody, at: ArityTables) -> bool {
         if t_len == 0 || e_len == 0 { continue }
         let max_m = if t_len < e_len { t_len } else { e_len }
         let cap = if max_m > 24 { 24 } else { max_m }
+
+        // Common `if`/`else` prefix hoisting (0 -> 0 straight-line prefix right before `if`,
+        // or before an immediately preceding `i32.eqz` so empty-then flip cancels double `eqz`!)
+        let pre_h: i32 = 0
+        let best_pre: u64 = 0
+        let pk: u64 = 0
+        while pk < cap {
+            let p1 = i + 1 + pk
+            let p2 = elp + 1 + pk
+            if del_pc[p1] || del_pc[p2] || code[p1] != code[p2] || is_bb_boundary_cfg(code[p1]) { break }
+            if fast_stack_delta(code[p1], at) is .Some((pops, pushes)) {
+                let pi = pops.to_i32()
+                if pre_h < pi { break }
+                pre_h = pre_h - pi + pushes.to_i32()
+                if pre_h == 0 { best_pre = pk + 1 }
+            } else {
+                break
+            }
+            pk += 1
+        }
+        if best_pre > 0 {
+            let attach_pc = if i >= 1 && code[i - 1] == Instr.I32Eqz && !del_pc[i - 1] && hoist_len[i - 1] == 0 {
+                i - 1
+            } else {
+                i
+            }
+            if hoist_len[attach_pc] == 0 {
+                for k in 0..best_pre {
+                    del_pc[i + 1 + k] = true
+                    del_pc[elp + 1 + k] = true
+                }
+                hoist_start[attach_pc] = (i + 1).to_u32()
+                hoist_len[attach_pc] = best_pre.to_u32() | 0x8000_0000u32
+                changed = true
+            }
+        }
+
+        if targets_if[i] { continue }
         let eff_cap = if !is_empty && cap == max_m { cap - 1 } else { cap }
         if eff_cap == 0 { continue }
         let common: u64 = 0
@@ -2579,24 +2432,14 @@ priv fn cfg_code_fold_block_tails(mut func: FuncBody, at: ArityTables) -> bool {
     if n < 10 { return false }
     let bmap = compute_block_map(code)
 
-    let has_cond_br: Vec<bool> = Vec.with_capacity<bool>(n)
-    let br_count: Vec<u32> = Vec.with_capacity<u32>(n)
-    let br_src_blk: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        has_cond_br.push(false)
-        br_count.push(0)
-        br_src_blk.push(NO_INDEX)
-    }
+    let has_cond_br = vec_bool(n, false)
+    let br_count = vec_u32(n, 0)
+    let br_src_blk = vec_u32(n, NO_INDEX)
     scan_ctrl_br_targets(func, mut has_cond_br, mut br_count, mut br_src_blk, true)
 
-    let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let hoist_start: Vec<u32> = Vec.with_capacity<u32>(n)
-    let hoist_len: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n {
-        del_pc.push(false)
-        hoist_start.push(0)
-        hoist_len.push(0)
-    }
+    let del_pc = vec_bool(n, false)
+    let hoist_start = vec_u32(n, 0)
+    let hoist_len = vec_u32(n, 0)
 
     let changed = false
     let ends_buf: Vec<u64> = []

@@ -383,8 +383,7 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                     let _ = pop_i_sp(mut out)
                     out[out.len() - 1] = Instr.I32Const { v: res }
                 } else {
-                    push_tag(mut out, 15u32)
-                    push_tag(mut out, 15u32)
+                    push_tag2(mut out, 15u32, 15u32)
                     push_i32c(mut out, res)
                 }
                 vstack.push(kb_const(res.to_u32().to_u64(), M32))
@@ -751,30 +750,22 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                         // Helper: push `max_iv` expression inline (at most 4 ops!)
                         if exit_kind == 1 {
                             // `(iv_0 <=_u lim) & (lim <_u -1)`
-                            push_lget(mut out, iv_l)
-                            push_lget(mut out, lim_l)
+                            push_lget2(mut out, iv_l, lim_l)
                             push_tag(mut out, 17u32)
-                            push_lget(mut out, lim_l)
-                            push_i64c(mut out, -1i64)
-                            push_tag(mut out, 16u32)
+                            push_lget_i64c_tag(mut out, lim_l, -1i64, 16u32)
                             push_tag(mut out, 2u32)
                         } else if exit_kind == 2 {
                             // `iv_0 <_u C`
-                            push_lget(mut out, iv_l)
-                            push_i64c(mut out, lim_c)
-                            push_tag(mut out, 16u32)
+                            push_lget_i64c_tag(mut out, iv_l, lim_c, 16u32)
                         } else {
                             // `(cnt >_u 0) & (iv_0 + (cnt - 1) >=_u iv_0)`
                             push_lget(mut out, cnt_l)
                             push_i64c(mut out, 0i64)
                             out.push(Instr.I64GtU)
-                            push_lget(mut out, iv_l)
-                            push_lget(mut out, cnt_l)
-                            push_i64c(mut out, 1i64)
-                            push_tag(mut out, 13u32)
+                            push_lget2(mut out, iv_l, cnt_l)
+                            push_i64c_tag(mut out, 1i64, 13u32)
                             push_tag(mut out, 12u32)
-                            push_lget(mut out, iv_l)
-                            push_tag(mut out, 18u32)
+                            push_lget_tag(mut out, iv_l, 18u32)
                             push_tag(mut out, 2u32)
                         }
 
@@ -784,30 +775,24 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                             if exit_kind == 1 { push_lget(mut out, lim_l) }
                             else if exit_kind == 2 { push_i64c(mut out, lim_c - 1i64) }
                             else {
-                                push_lget(mut out, iv_l)
-                                push_lget(mut out, cnt_l)
-                                push_i64c(mut out, 1i64)
-                                push_tag(mut out, 13u32)
+                                push_lget2(mut out, iv_l, cnt_l)
+                                push_i64c_tag(mut out, 1i64, 13u32)
                                 push_tag(mut out, 12u32)
                             }
                             push_tag(mut out, 12u32)
-                            push_lget(mut out, base_l)
-                            push_tag(mut out, 18u32)
+                            push_lget_tag(mut out, base_l, 18u32)
                             push_tag(mut out, 2u32)
                             push_lget(mut out, base_l)
                         }
                         if exit_kind == 1 { push_lget(mut out, lim_l) }
                         else if exit_kind == 2 { push_i64c(mut out, lim_c - 1i64) }
                         else {
-                            push_lget(mut out, iv_l)
-                            push_lget(mut out, cnt_l)
-                            push_i64c(mut out, 1i64)
-                            push_tag(mut out, 13u32)
+                            push_lget2(mut out, iv_l, cnt_l)
+                            push_i64c_tag(mut out, 1i64, 13u32)
                             push_tag(mut out, 12u32)
                         }
                         if base_l != NO_INDEX { push_tag(mut out, 12u32) }
-                        push_lget(mut out, len_l)
-                        push_tag(mut out, 16u32)
+                        push_lget_tag(mut out, len_l, 16u32)
                         push_tag(mut out, 2u32)
 
                         push_ctrl(mut out, 2u32)
@@ -832,9 +817,7 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
         if !matched {
             let op = code[i]
             if op is Instr.BrTable { table_idx, default_depth } {
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-                out.push(Instr.BrTable { table_idx: nti, default_depth })
+                push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
             } else {
                 out.push(op)
             }
@@ -907,10 +890,9 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
                     }
                 }
                 if diff_cnt == 1 && diff_idx <= 0x7FFF_FFFFu64 {
-                    push_i32c(mut out, diff_idx.to_i32())
-                    push_tag(mut out, 5u32)
+                    push_i32c_tag(mut out, diff_idx.to_i32(), 5u32)
                     push_brif(mut out, tbl[diff_idx])
-                    out.push(Instr.Br { depth: default_depth })
+                    push_br(mut out, default_depth)
                     changed = true
                     continue
                 }
@@ -934,31 +916,24 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
                             func.locals.push(ValType.I32)
                         }
                         push_ltee(mut out, sel_l)
-                        push_i32c(mut out, site.top1_slot.to_i32())
-                        push_tag(mut out, 5u32)
+                        push_i32c_tag(mut out, site.top1_slot.to_i32(), 5u32)
                         push_brif(mut out, tbl[s1])
                         let s2 = site.top2_slot.to_u64()
                         if s2 < tbl.len() && s2 != s1
                             && site.top2_hits * 4u64 >= site.total_hits
                             && jp.est_live_pressure <= 28u32
                         {
-                            push_lget(mut out, sel_l)
-                            push_i32c(mut out, site.top2_slot.to_i32())
-                            push_tag(mut out, 5u32)
+                            push_lget_i32c_tag(mut out, sel_l, site.top2_slot.to_i32(), 5u32)
                             push_brif(mut out, tbl[s2])
                         }
                         push_lget(mut out, sel_l)
-                        let nti = new_br_tables.len().to_u32()
-                        new_br_tables.push(tbl.clone())
-                        out.push(Instr.BrTable { table_idx: nti, default_depth })
+                        push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
                         changed = true
                         continue
                     }
                 }
             }
-            let nti = new_br_tables.len().to_u32()
-            new_br_tables.push(tbl.clone())
-            out.push(Instr.BrTable { table_idx: nti, default_depth })
+            push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
             continue
         }
         out.push(op)

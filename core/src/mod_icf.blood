@@ -83,12 +83,15 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
         if fc_n >= 2u8 { h = fnv_mix_u64(h, fc_b.to_u64()) }
         return h
     }
+    let (ub, uimm) = u32_imm_opcode_info(op)
+    if ub != 0xFFu8 {
+        let norm = if (ub == 0x10u8 || ub == 0x12u8 || ub == 0xD2u8) && uimm == self_idx { SELF_FUNC_SENTINEL } else { uimm }
+        return fnv_mix_u64(fnv_mix_u64(h0, ub.to_u64()), norm.to_u64())
+    }
     match op {
         Instr.Block { bt } => hash_blocktype(fnv_mix_u64(h0, 0x02), bt, types)
         Instr.Loop { bt } => hash_blocktype(fnv_mix_u64(h0, 0x03), bt, types)
         Instr.If { bt } => hash_blocktype(fnv_mix_u64(h0, 0x04), bt, types)
-        Instr.Br { depth } => fnv_mix_u64(fnv_mix_u64(h0, 0x0C), depth.to_u64())
-        Instr.BrIf { depth } => fnv_mix_u64(fnv_mix_u64(h0, 0x0D), depth.to_u64())
         Instr.BrTable { table_idx, default_depth } => {
             let h = fnv_mix_u64(fnv_mix_u64(h0, 0x0E), default_depth.to_u64())
             let targets = f.br_tables[table_idx.to_u64()]
@@ -96,17 +99,9 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
             for i in 0..targets.len() { h = fnv_mix_u64(h, targets[i].to_u64()) }
             h
         }
-        Instr.Call { func_idx } => {
-            let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
-            fnv_mix_u64(fnv_mix_u64(h0, 0x10), norm.to_u64())
-        }
         Instr.CallIndirect { type_idx, table_idx } => {
             let h = hash_blocktype(fnv_mix_u64(h0, 0x11), BlockType.TypeIdx { idx: type_idx }, types)
             fnv_mix_u64(h, table_idx.to_u64())
-        }
-        Instr.ReturnCall { func_idx } => {
-            let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
-            fnv_mix_u64(fnv_mix_u64(h0, 0x12), norm.to_u64())
         }
         Instr.ReturnCallIndirect { type_idx, table_idx } => {
             let h = hash_blocktype(fnv_mix_u64(h0, 0x13), BlockType.TypeIdx { idx: type_idx }, types)
@@ -119,24 +114,11 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
             for i in 0..vts.len() { h = fnv_mix_u64(h, val_type_byte(vts[i]).to_u64()) }
             h
         }
-        Instr.LocalGet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x20), idx.to_u64())
-        Instr.LocalSet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x21), idx.to_u64())
-        Instr.LocalTee { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x22), idx.to_u64())
-        Instr.GlobalGet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x23), idx.to_u64())
-        Instr.GlobalSet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x24), idx.to_u64())
-        Instr.TableGet { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x25), table_idx.to_u64())
-        Instr.TableSet { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x26), table_idx.to_u64())
-        Instr.MemorySize { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x3F), mem_idx.to_u64())
-        Instr.MemoryGrow { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x40), mem_idx.to_u64())
         Instr.I32Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 0x41), v.to_u32().to_u64())
         Instr.I64Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 0x42), v.to_u64())
         Instr.F32Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x43), bits.to_u64())
         Instr.F64Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x44), bits)
         Instr.RefNull { rt } => fnv_mix_u64(fnv_mix_u64(h0, 0xD0), val_type_byte(rt).to_u64())
-        Instr.RefFunc { func_idx } => {
-            let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
-            fnv_mix_u64(fnv_mix_u64(h0, 0xD2), norm.to_u64())
-        }
         Instr.SimdOp { sub } => fnv_mix_u64(fnv_mix_u64(h0, 0xFD01), sub.to_u64())
         Instr.SimdConst { sub, idx } => {
             let c = f.v128_consts[idx.to_u64()]

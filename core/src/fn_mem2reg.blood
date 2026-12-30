@@ -10,68 +10,6 @@ priv fn pop_u32_m2r(mut v: Vec<u32>) -> u32 {
     v.pop() catch { NotFound {} => 0 }
 }
 
-// Verify that a defined, non-exported mutable `i32` global is a genuine LLVM/Blood
-// shadow-stack pointer (`init_sp >= 65536`, `init_sp <= mem0_min_bytes`, never set
-// directly from arbitrary constants, predominantly balanced frame sub/add writes).
-// Returns NO_INDEX if none is verified (100% safe on random `wasm-tools smith` modules!).
-priv fn find_shadow_sp_global(m: Module) -> u32 {
-    if m.memories.is_empty() || m.is_memory_imported(0) {
-        return NO_INDEX
-    }
-    let mem0_min_bytes = m.memories[0].min.to_u64() * 65536
-    if mem0_min_bytes < 65536 {
-        return NO_INDEX
-    }
-
-    let num_imp_g = m.num_imported_globals()
-    for gi in 0..m.globals.len() {
-        let g = m.globals[gi]
-        let g_idx = num_imp_g + gi.to_u32()
-        if !g.mutable || g.val_type != ValType.I32 || m.is_global_exported(g_idx) {
-            continue
-        }
-        if g.init.len() < 1 {
-            continue
-        }
-        if g.init[0] is Instr.I32Const { v: init_sp } {
-            if init_sp < 65536 || init_sp.to_u64() > mem0_min_bytes {
-                continue
-            }
-            // Verify global.set patterns across all functions in the module
-            let frame_sets: u32 = 0
-            let other_sets: u32 = 0
-            let bad_const_set = false
-            for fi in 0..m.funcs.len() {
-                let code = m.funcs[fi].code
-                for pc in 0..code.len() {
-                    if code[pc] == (Instr.GlobalSet { idx: g_idx }) {
-                        if pc >= 1 {
-                            let prev = code[pc - 1]
-                            if prev is Instr.I32Const { .. } {
-                                bad_const_set = true
-                                break
-                            }
-                            if (prev is Instr.LocalTee { .. }) || prev == Instr.I32Add || prev == Instr.I32Sub {
-                                frame_sets += 1
-                            } else {
-                                other_sets += 1
-                            }
-                        } else {
-                            bad_const_set = true
-                            break
-                        }
-                    }
-                }
-                if bad_const_set { break }
-            }
-            if !bad_const_set && frame_sets >= 1 && other_sets <= 4 && other_sets * 20 <= frame_sets {
-                return g_idx
-            }
-        }
-    }
-    NO_INDEX
-}
-
 // Match full-width scalar/v128 load -> Some((width_bytes, offset, val_type))
 priv fn scalar_load_info(op: Instr, simd_mem: Vec<SimdMemArg>) -> Option<(u32, u32, ValType)> {
     match op {
@@ -110,60 +48,25 @@ priv fn scalar_store_info(op: Instr, simd_mem: Vec<SimdMemArg>) -> Option<(u32, 
 
 // Add `delta` to any scalar load/store offset (only called when `delta >= 0` and `delta + offset + width <= frame_size`)
 priv fn add_load_offset(op: Instr, delta: u32, frame_size: u32) -> Option<Instr> {
-    let d = delta.to_u64()
-    let fs = frame_size.to_u64()
-    match op {
-        Instr.I32Load { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I32Load { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.I64Load { align, offset: offset + delta }) } else { .None }
-        Instr.F32Load { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.F32Load { align, offset: offset + delta }) } else { .None }
-        Instr.F64Load { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.F64Load { align, offset: offset + delta }) } else { .None }
-        Instr.I32Load8S { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I32Load8S { align, offset: offset + delta }) } else { .None }
-        Instr.I32Load8U { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I32Load8U { align, offset: offset + delta }) } else { .None }
-        Instr.I32Load16S { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I32Load16S { align, offset: offset + delta }) } else { .None }
-        Instr.I32Load16U { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I32Load16U { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load8S { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I64Load8S { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load8U { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I64Load8U { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load16S { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I64Load16S { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load16U { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I64Load16U { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load32S { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I64Load32S { align, offset: offset + delta }) } else { .None }
-        Instr.I64Load32U { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I64Load32U { align, offset: offset + delta }) } else { .None }
-        _ => .None
+    if mem_load_info(op) is .Some((w, off)) {
+        if delta.to_u64() + off.to_u64() + w.to_u64() <= frame_size.to_u64() {
+            return instr_with_memarg_offset(op, off + delta)
+        }
     }
+    .None
 }
 
 priv fn add_store_offset(op: Instr, delta: u32, frame_size: u32) -> Option<Instr> {
-    let d = delta.to_u64()
-    let fs = frame_size.to_u64()
-    match op {
-        Instr.I32Store { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I32Store { align, offset: offset + delta }) } else { .None }
-        Instr.I64Store { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.I64Store { align, offset: offset + delta }) } else { .None }
-        Instr.F32Store { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.F32Store { align, offset: offset + delta }) } else { .None }
-        Instr.F64Store { align, offset } => if d + offset.to_u64() + 8 <= fs { .Some(Instr.F64Store { align, offset: offset + delta }) } else { .None }
-        Instr.I32Store8 { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I32Store8 { align, offset: offset + delta }) } else { .None }
-        Instr.I32Store16 { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I32Store16 { align, offset: offset + delta }) } else { .None }
-        Instr.I64Store8 { align, offset } => if d + offset.to_u64() + 1 <= fs { .Some(Instr.I64Store8 { align, offset: offset + delta }) } else { .None }
-        Instr.I64Store16 { align, offset } => if d + offset.to_u64() + 2 <= fs { .Some(Instr.I64Store16 { align, offset: offset + delta }) } else { .None }
-        Instr.I64Store32 { align, offset } => if d + offset.to_u64() + 4 <= fs { .Some(Instr.I64Store32 { align, offset: offset + delta }) } else { .None }
-        _ => .None
+    if mem_store_info(op) is .Some((w, off)) {
+        if delta.to_u64() + off.to_u64() + w.to_u64() <= frame_size.to_u64() {
+            return instr_with_memarg_offset(op, off + delta)
+        }
     }
+    .None
 }
 
 priv fn is_mem2reg_ctrl(op: Instr) -> bool {
-    match op {
-        Instr.Block { .. } => true
-        Instr.Loop { .. } => true
-        Instr.If { .. } => true
-        Instr.Else => true
-        Instr.End => true
-        Instr.Br { .. } => true
-        Instr.BrIf { .. } => true
-        Instr.BrTable { .. } => true
-        Instr.Return => true
-        Instr.ReturnCall { .. } => true
-        Instr.ReturnCallIndirect { .. } => true
-        Instr.Unreachable => true
-        _ => false
-    }
+    is_control_op(op)
 }
 
 @derive(Copy)
@@ -241,22 +144,13 @@ priv fn unalias_frame_pointers(mut func: FuncBody, fl: u32, frame_size: u32, num
     }
 
     let tl = total_locals.to_u64()
-    let w_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let def_start: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let def_end: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let def_off: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let def_reg_end: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let alias_ok: Vec<bool> = Vec.with_capacity<bool>(tl)
-    let has_reads: Vec<bool> = Vec.with_capacity<bool>(tl)
-    for _ in 0..tl {
-        w_cnt.push(0)
-        def_start.push(NO_INDEX)
-        def_end.push(0)
-        def_off.push(0)
-        def_reg_end.push(0)
-        alias_ok.push(false)
-        has_reads.push(false)
-    }
+    let w_cnt = vec_u32(tl, 0)
+    let def_start = vec_u32(tl, NO_INDEX)
+    let def_end = vec_u32(tl, 0)
+    let def_off = vec_u32(tl, 0)
+    let def_reg_end = vec_u32(tl, 0)
+    let alias_ok = vec_bool(tl, false)
+    let has_reads = vec_bool(tl, false)
 
     let bmap = compute_block_map(code)
     let reg_stack: Vec<u32> = [(n - 1).to_u32()]
@@ -678,8 +572,7 @@ priv fn shrink_wrap_sp_frame(
     let bmap = compute_block_map(code)
 
     // Mark prologue and epilogue PCs so we inspect ONLY real body uses of `fl`
-    let is_prol_epi: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { is_prol_epi.push(false) }
+    let is_prol_epi = vec_bool(n, false)
     let pp = prol.start_pc
     while pp < prol.end_pc { is_prol_epi[pp] = true; pp += 1 }
     for e in 0..epilogue_pcs.len() {
@@ -821,12 +714,8 @@ priv fn shrink_wrap_sp_frame(
     }
 
     // Rewrite: delete entry prologue + original epilogues, insert prologue/epilogue inside each cold `If`!
-    let insert_prol_after: Vec<bool> = Vec.with_capacity<bool>(n)
-    let insert_epi_before: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        insert_prol_after.push(false)
-        insert_epi_before.push(false)
-    }
+    let insert_prol_after = vec_bool(n, false)
+    let insert_epi_before = vec_bool(n, false)
     for r in 0..cand_ifs.len() {
         let s = cand_ifs[r].to_u64()
         let e = bmap.match_end[s].to_u64()
@@ -838,16 +727,13 @@ priv fn shrink_wrap_sp_frame(
     for pc in 0..n {
         if is_prol_epi[pc] { continue }
         if insert_epi_before[pc] {
-            push_lget(mut out, fl)
-            push_i32c(mut out, fs.to_i32())
-            push_tag(mut out, 0u32)
+            push_lget_i32c_tag(mut out, fl, fs.to_i32(), 0u32)
             out.push(Instr.GlobalSet { idx: sp_global })
         }
         out.push(code[pc])
         if insert_prol_after[pc] {
             out.push(Instr.GlobalGet { idx: sp_global })
-            push_i32c(mut out, fs.to_i32())
-            push_tag(mut out, 1u32)
+            push_i32c_tag(mut out, fs.to_i32(), 1u32)
             push_ltee(mut out, fl)
             out.push(Instr.GlobalSet { idx: sp_global })
         }
@@ -1348,7 +1234,7 @@ priv fn mem2reg_func(
 
 pub fn pass_mem2reg(mut m: Module, level: OptLevel) -> bool {
     let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
-    let sp_global = find_shadow_sp_global(m)
+    let sp_global = detect_shadow_sp_global(m)
     if sp_global == NO_INDEX {
         return false
     }

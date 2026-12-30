@@ -268,16 +268,13 @@ priv fn decode_global_type(mut c: Cursor, data: Vec<u8>) -> GlobalType fails { D
 priv fn decode_blocktype(mut c: Cursor, data: Vec<u8>) -> BlockType fails { DecodeError } {
     let b = c.peek_u8(data)?
     if b == 0x40 {
-        let _ = c.read_u8(data)?
+        c.pos += 1
         return BlockType.Empty
     }
-    if b == 0x7F { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.I32 } }
-    if b == 0x7E { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.I64 } }
-    if b == 0x7D { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.F32 } }
-    if b == 0x7C { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.F64 } }
-    if b == 0x7B { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.V128 } }
-    if b == 0x70 { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.FuncRef } }
-    if b == 0x6F { let _ = c.read_u8(data)?; return BlockType.Value { vt: ValType.ExternRef } }
+    if (b >= 0x7B && b <= 0x7F) || b == 0x70 || b == 0x6F {
+        c.pos += 1
+        return BlockType.Value { vt: decode_valtype(b)? }
+    }
     let idx = c.read_s33_leb(data)?
     if idx < 0 || idx > 0xFFFF_FFFF {
         fail DecodeError { message: "malformed block type" }
@@ -298,11 +295,13 @@ priv fn decode_simd_instr(
     mut v128_consts: Vec<V128Bits>,
     mut simd_mem: Vec<SimdMemArg>,
 ) -> Instr fails { DecodeError } {
-    if sub <= 11 || sub == 92 || sub == 93 {
+    let is_mem_lane = sub >= 84 && sub <= 91
+    if sub <= 11 || sub == 92 || sub == 93 || is_mem_lane {
         let (align, offset) = read_memarg(mut c, data)?
+        let lane = if is_mem_lane { c.read_u8(data)? } else { 0u8 }
         let aux_idx = simd_mem.len().to_u32()
-        simd_mem.push(SimdMemArg { align, offset, lane: 0 })
-        return Instr.SimdMem { sub, aux_idx }
+        simd_mem.push(SimdMemArg { align, offset, lane })
+        return if is_mem_lane { Instr.SimdMemLane { sub, aux_idx } } else { Instr.SimdMem { sub, aux_idx } }
     }
     if sub == 12 || sub == 13 {
         let bits = c.read_v128_bits(data)?
@@ -313,13 +312,6 @@ priv fn decode_simd_instr(
     if sub >= 21 && sub <= 34 {
         let lane = c.read_u8(data)?
         return Instr.SimdLane { sub, lane }
-    }
-    if sub >= 84 && sub <= 91 {
-        let (align, offset) = read_memarg(mut c, data)?
-        let lane = c.read_u8(data)?
-        let aux_idx = simd_mem.len().to_u32()
-        simd_mem.push(SimdMemArg { align, offset, lane })
-        return Instr.SimdMemLane { sub, aux_idx }
     }
     Instr.SimdOp { sub }
 }

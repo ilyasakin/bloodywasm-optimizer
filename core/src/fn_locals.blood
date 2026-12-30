@@ -66,42 +66,21 @@ priv fn is_small_const(op: Instr) -> bool {
     }
 }
 
-priv fn is_control_op(op: Instr) -> bool {
+pub fn is_control_op(op: Instr) -> bool {
     match op {
-        Instr.Block { .. } => true
-        Instr.Loop { .. } => true
-        Instr.If { .. } => true
-        Instr.Else => true
-        Instr.End => true
-        Instr.Br { .. } => true
-        Instr.BrIf { .. } => true
-        Instr.BrTable { .. } => true
-        Instr.Return => true
-        Instr.ReturnCall { .. } => true
-        Instr.ReturnCallIndirect { .. } => true
-        Instr.Unreachable => true
+        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
+        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
+        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+        | Instr.Unreachable => true
         _ => false
     }
 }
 
 priv fn is_commutative_int_binop(op: Instr) -> bool {
-    match op {
-        Instr.I32Add => true
-        Instr.I32Mul => true
-        Instr.I32And => true
-        Instr.I32Or => true
-        Instr.I32Xor => true
-        Instr.I32Eq => true
-        Instr.I32Ne => true
-        Instr.I64Add => true
-        Instr.I64Mul => true
-        Instr.I64And => true
-        Instr.I64Or => true
-        Instr.I64Xor => true
-        Instr.I64Eq => true
-        Instr.I64Ne => true
-        _ => false
-    }
+    let b = simple_opcode_byte(op)
+    b == 0x46 || b == 0x47 || b == 0x51 || b == 0x52
+        || b == 0x6A || b == 0x6C || b == 0x71 || b == 0x72 || b == 0x73
+        || b == 0x7C || b == 0x7E || b == 0x83 || b == 0x84 || b == 0x85
 }
 
 // ============================================================================
@@ -336,11 +315,11 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
         for i in 0..n {
             let op = code[i]
-            // Entering `Block` or `If` only arrives from the immediately preceding instruction,
-            // so forward copy/const state remains 100% valid inside them!
-            // Clear on `Loop`, `Else`, `End`, `Br`, `BrIf`, `BrTable`, `Return`, `Unreachable`.
+            // Entering `Block`, `If`, or falling through `BrIf` only arrives from the immediately
+            // preceding instruction, so forward copy/const state remains 100% valid!
+            // Clear on `Loop`, `Else`, `End`, `Br`, `BrTable`, `Return`, `Unreachable`.
             if is_control_op(op) {
-                let is_forward_open = (op is Instr.Block { .. }) || (op is Instr.If { .. })
+                let is_forward_open = (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })
                 if !is_forward_open {
                     cur_gen += 1
                     active_copies.clear()
@@ -369,6 +348,18 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         out.push(state_const[idx.to_u64()])
                         step2_changed = true
                         continue
+                    } else if k == 3 {
+                        // Non-small constant (`f32.const`/`f64.const`/large `i32`/`i64.const`):
+                        // propagate ONLY when it immediately triggers a constant fold (NEVER bloats!)
+                        let sc = state_const[idx.to_u64()]
+                        let can_fold = (i + 2 < n && code[i + 1] == (Instr.LocalGet { idx }) && (fold_binary_const(sc, sc, code[i + 2]) is .Some(_)))
+                            || (!out.is_empty() && instr_is_const(out[out.len() - 1]) && i + 1 < n && (fold_binary_const(out[out.len() - 1], sc, code[i + 1]) is .Some(_)))
+                            || (i + 1 < n && (fold_unary_const(sc, code[i + 1]) is .Some(ures)) && instr_encoded_size(ures, func.br_tables, func.simd_mem, func.select_types) <= 3)
+                        if can_fold {
+                            out.push(sc)
+                            step2_changed = true
+                            continue
+                        }
                     }
                 }
                 out.push(op)
@@ -406,6 +397,8 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         new_kind = 1; new_copy = src
                     } else if is_small_const(prev) {
                         new_kind = 2; new_const = prev
+                    } else if instr_is_const(prev) {
+                        new_kind = 3; new_const = prev
                     }
                 }
                 for a in 0..active_copies.len() {
@@ -547,8 +540,14 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         } else if s2b[sb + 1] == 1 && (s2b_fl[su] & 3u8) == 0u8 && s2b[sb + 4] != NO_INDEX && s2b[sb + 4] < sp {
                             can_prop = true; target_su = su
                         }
-                    } else if is_small_const(prev) || (s2b[b] == 1 && instr_is_const(prev)) {
+                    } else if is_small_const(prev) {
                         can_prop = true
+                    } else if instr_is_const(prev) {
+                        let csz = instr_encoded_size(prev, func.br_tables, func.simd_mem, func.select_types)
+                        let rc = s2b[b].to_u64()
+                        if csz * rc <= csz + 2 + 2 * rc {
+                            can_prop = true
+                        }
                     }
                     if can_prop {
                         s2b_fl[u] = s2b_fl[u] | 2u8
@@ -562,8 +561,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         }
 
         if any_prop {
-            let del_pc: Vec<bool> = Vec.with_capacity<bool>(n)
-            for _ in 0..n { del_pc.push(false) }
+            let del_pc = vec_bool(n, false)
             let u2 = num_params.to_u64()
             while u2 < tl {
                 if (s2b_fl[u2] & 2u8) != 0u8 {
@@ -602,12 +600,9 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let n = code.len()
         if n >= 3 {
             let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
-            let end_to_open: Vec<u32> = Vec.with_capacity<u32>(n)
-            let open_has_else: Vec<bool> = Vec.with_capacity<bool>(n)
-            let dag: Vec<bool> = Vec.with_capacity<bool>(n)
-            for _ in 0..n {
-                end_to_open.push(NO_INDEX); open_has_else.push(false); dag.push(false)
-            }
+            let end_to_open = vec_u32(n, NO_INDEX)
+            let open_has_else = vec_bool(n, false)
+            let dag = vec_bool(n, false)
             let open_pcs: Vec<u32> = []
             let has_any_loop = false
             for i in 0..(n - 1) {
@@ -632,8 +627,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 for _ in 0..(n * 2) { loop_in.push(0) }
             }
 
-            let action: Vec<u8> = Vec.with_capacity<u8>(n)
-            for _ in 0..n { action.push(0) }
+            let action = vec_u8(n, 0)
             let any_dead = false
 
             // `b_st` flat stride 7: [flags(kind|(he<<2)), end_lo, end_hi, else_lo, else_hi, tgt_lo, tgt_hi]
@@ -830,12 +824,8 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let code = func.code
         let n = code.len()
         let tl = total_locals.to_u64()
-        let read_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let write_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-        for _ in 0..tl {
-            read_cnt.push(0)
-            write_cnt.push(0)
-        }
+        let read_cnt = vec_u32(tl, 0)
+        let write_cnt = vec_u32(tl, 0)
 
         for i in 0..n {
             match code[i] {
@@ -854,15 +844,10 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
         // Detect BB-local dead overwrites (write to $x followed by write to $x
         // in the same basic block with no intervening read of $x)
-        let dead_at: Vec<bool> = Vec.with_capacity<bool>(n)
-        for _ in 0..n { dead_at.push(false) }
+        let dead_at = vec_bool(n, false)
 
-        let last_wr_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
-        let last_wr_pc: Vec<u32> = Vec.with_capacity<u32>(tl)
-        for _ in 0..tl {
-            last_wr_gen.push(0)
-            last_wr_pc.push(NO_INDEX)
-        }
+        let last_wr_gen = vec_u32(tl, 0)
+        let last_wr_pc = vec_u32(tl, NO_INDEX)
         let bb_writes: Vec<u32> = []
         let gen: u32 = 1
         let any_dead = false
@@ -1006,7 +991,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 let found_k: u64 = 0
                 let found_case_b = false
                 let flipped_op = Instr.Nop
-                let limit = if i + 18 < n { i + 18 } else { n }
+                let limit = if i + 32 < n { i + 32 } else { n }
                 let k = i + 1
                 while k < limit {
                     let ck = code[k]
@@ -1066,14 +1051,11 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 }
             }
 
-            // Pattern 3: Pure expression sinking (`<pure_expr (1..10 ops)>; LocalSet $x; <no-conflict gap>; LocalGet $x`
-            // -> `<gap>; <pure_expr>`) AND sound load sinking (`<base_leaf>; <load>; LocalSet $x; <pure/load gap>; LocalGet $x`
-            // -> `<gap>; <base_leaf>; <load>`) whenever `$x` is single-use OR proven dead after `LocalGet $x`!
-            // Works on coalesced locals, loop-reused temps, AND parameters!
+            // Pattern 3: Pure expression & load sinking + Zipper Tee-Sinking (`<expr>; LocalSet $x; <gap>; LocalGet $x`
+            // -> `<gap>; <expr> [; LocalTee $x]`): eliminates `-4 B` on last-use AND `-2 B` (`set+get -> tee`) on multi-use!
             if op is Instr.LocalSet { idx: x }
                 && x.to_u64() < tl
                 && out.len() > bb_out_start
-                && ((x >= num_params && read_cnt[x.to_u64()] == 1 && write_cnt[x.to_u64()] == 1) || (has_dead_after && x < 128))
             {
                 let global_single = x >= num_params && read_cnt[x.to_u64()] == 1 && write_cnt[x.to_u64()] == 1
                 // First check pure non-memory-reading expr suffix (1..10 ops)
@@ -1128,15 +1110,13 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     }
                 }
                 if expr_ok {
-                    let limit = if i + 24 < n { i + 24 } else { n }
+                    let limit = if i + 36 < n { i + 36 } else { n }
                     let found: u64 = 0
                     let k = i + 1
                     while k < limit {
                         let ck = code[k]
                         if ck == (Instr.LocalGet { idx: x }) {
-                            if global_single || (has_dead_after && dead_after_get[k]) {
-                                found = k
-                            }
+                            found = k
                             break
                         }
                         if dead_at[k] || is_control_op(ck) { break }
@@ -1183,6 +1163,9 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         for e2 in 0..ebuf.len() {
                             out.push(ebuf[e2])
                         }
+                        if !(global_single || (has_dead_after && dead_after_get[found])) {
+                            push_ltee(mut out, x)
+                        }
                         step3_changed = true
                         i = found + 1
                         continue
@@ -1213,13 +1196,10 @@ priv fn push_pure_sets_into_if(mut func: FuncBody, num_params: u32, at: ArityTab
     let tl = num_params.to_u64() + func.locals.len()
     if n < 8 || tl == 0 { return false }
 
-    let w_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let r_cnt: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let min_r: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let max_r: Vec<u32> = Vec.with_capacity<u32>(tl)
-    for _ in 0..tl {
-        w_cnt.push(0); r_cnt.push(0); min_r.push(NO_INDEX); max_r.push(0)
-    }
+    let w_cnt = vec_u32(tl, 0)
+    let r_cnt = vec_u32(tl, 0)
+    let min_r = vec_u32(tl, NO_INDEX)
+    let max_r = vec_u32(tl, 0)
     for i in 0..n {
         let pc = i.to_u32()
         match code[i] {
@@ -1341,10 +1321,10 @@ pub fn run_simplify_locals(mut m: Module) -> bool {
         if push_pure_sets_into_if(mut f, num_params, at) {
             any_changed = true
         }
-        if simplify_locals_func(mut f, num_params, at) {
+        let l_iter: u32 = 0
+        while l_iter < 6 && simplify_locals_func(mut f, num_params, at) {
             any_changed = true
-            // Second quick pass catches newly exposed tees/dead sets after copy prop!
-            let _ = simplify_locals_func(mut f, num_params, at)
+            l_iter += 1
         }
         idx += 1
     }
@@ -1738,8 +1718,7 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
     sort_intervals(mut intervals)
 
     // Step 5: Greedy linear-scan coalescing per ValType
-    let orig_to_slot: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
-    for _ in 0..n_non_params { orig_to_slot.push(NO_INDEX) }
+    let orig_to_slot = vec_u32(n_non_params, NO_INDEX)
 
     let slots: Vec<SlotInfo> = []
     let slot_ends: Vec<u32> = []
@@ -1814,8 +1793,7 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
     }
 
     // Build `slot_to_new_idx` and `local_map`
-    let slot_to_new: Vec<u32> = Vec.with_capacity<u32>(n_slots)
-    for _ in 0..n_slots { slot_to_new.push(0) }
+    let slot_to_new = vec_u32(n_slots, 0)
     let new_locals: Vec<ValType> = Vec.with_capacity<ValType>(n_slots)
     for pos in 0..n_slots {
         slot_to_new[order[pos].slot_id.to_u64()] = num_params + pos.to_u32()

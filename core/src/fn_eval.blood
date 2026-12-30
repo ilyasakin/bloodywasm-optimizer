@@ -636,6 +636,11 @@ pub fn invert_int_cmp(op: Instr) -> Option<Instr> {
         Instr.I64LeS => .Some(Instr.I64GtS)
         Instr.I64GtU => .Some(Instr.I64LeU)
         Instr.I64LeU => .Some(Instr.I64GtU)
+        // IEEE-754 NaN-exact: !(a == b) === (a != b) and !(a != b) === (a == b) even when a or b is NaN!
+        Instr.F32Eq => .Some(Instr.F32Ne)
+        Instr.F32Ne => .Some(Instr.F32Eq)
+        Instr.F64Eq => .Some(Instr.F64Ne)
+        Instr.F64Ne => .Some(Instr.F64Eq)
         _ => .None
     }
 }
@@ -662,6 +667,18 @@ pub fn flip_int_cmp_operands(op: Instr) -> Option<Instr> {
         Instr.I64GeS => .Some(Instr.I64LeS)
         Instr.I64LeU => .Some(Instr.I64GeU)
         Instr.I64GeU => .Some(Instr.I64LeU)
+        Instr.F32Eq => .Some(Instr.F32Eq)
+        Instr.F32Ne => .Some(Instr.F32Ne)
+        Instr.F32Lt => .Some(Instr.F32Gt)
+        Instr.F32Gt => .Some(Instr.F32Lt)
+        Instr.F32Le => .Some(Instr.F32Ge)
+        Instr.F32Ge => .Some(Instr.F32Le)
+        Instr.F64Eq => .Some(Instr.F64Eq)
+        Instr.F64Ne => .Some(Instr.F64Ne)
+        Instr.F64Lt => .Some(Instr.F64Gt)
+        Instr.F64Gt => .Some(Instr.F64Lt)
+        Instr.F64Le => .Some(Instr.F64Ge)
+        Instr.F64Ge => .Some(Instr.F64Le)
         _ => .None
     }
 }

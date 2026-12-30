@@ -30,50 +30,27 @@ priv fn pop_u32_eg(mut v: Vec<u32>) -> u32 {
 }
 
 priv fn is_eg_ctrl(op: Instr) -> bool {
-    match op {
-        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
-        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
-        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
-        | Instr.Unreachable => true
-        _ => false
-    }
+    is_control_op(op)
 }
 
 pub fn is_eg_comm(op: Instr) -> bool {
-    match op {
-        Instr.I32Add | Instr.I32Mul | Instr.I32And | Instr.I32Or | Instr.I32Xor
-        | Instr.I32Eq | Instr.I32Ne
-        | Instr.I64Add | Instr.I64Mul | Instr.I64And | Instr.I64Or | Instr.I64Xor
-        | Instr.I64Eq | Instr.I64Ne => true
-        _ => false
-    }
+    let b = simple_opcode_byte(op)
+    b == 0x46 || b == 0x47 || b == 0x51 || b == 0x52
+        || b == 0x6A || b == 0x6C || b == 0x71 || b == 0x72 || b == 0x73
+        || b == 0x7C || b == 0x7E || b == 0x83 || b == 0x84 || b == 0x85
 }
 
 priv fn is_eg_pure_unary(op: Instr) -> bool {
-    match op {
-        Instr.I32Eqz | Instr.I64Eqz | Instr.I32Clz | Instr.I32Ctz | Instr.I32Popcnt
-        | Instr.I64Clz | Instr.I64Ctz | Instr.I64Popcnt
-        | Instr.I32WrapI64 | Instr.I64ExtendI32S | Instr.I64ExtendI32U
-        | Instr.I32Extend8S | Instr.I32Extend16S
-        | Instr.I64Extend8S | Instr.I64Extend16S | Instr.I64Extend32S => true
-        _ => false
-    }
+    let b = simple_opcode_byte(op)
+    b == 0x45 || b == 0x50 || b == 0xA7 || b == 0xAC || b == 0xAD
+        || (b >= 0x67 && b <= 0x69) || (b >= 0x79 && b <= 0x7B) || (b >= 0xC0 && b <= 0xC4)
 }
 
 pub fn is_eg_pure_binary(op: Instr) -> bool {
-    match op {
-        Instr.I32Add | Instr.I32Sub | Instr.I32Mul
-        | Instr.I32And | Instr.I32Or | Instr.I32Xor
-        | Instr.I32Shl | Instr.I32ShrS | Instr.I32ShrU | Instr.I32Rotl | Instr.I32Rotr
-        | Instr.I32Eq | Instr.I32Ne | Instr.I32LtS | Instr.I32LtU | Instr.I32GtS | Instr.I32GtU
-        | Instr.I32LeS | Instr.I32LeU | Instr.I32GeS | Instr.I32GeU
-        | Instr.I64Add | Instr.I64Sub | Instr.I64Mul
-        | Instr.I64And | Instr.I64Or | Instr.I64Xor
-        | Instr.I64Shl | Instr.I64ShrS | Instr.I64ShrU | Instr.I64Rotl | Instr.I64Rotr
-        | Instr.I64Eq | Instr.I64Ne | Instr.I64LtS | Instr.I64LtU | Instr.I64GtS | Instr.I64GtU
-        | Instr.I64LeS | Instr.I64LeU | Instr.I64GeS | Instr.I64GeU => true
-        _ => false
-    }
+    let b = simple_opcode_byte(op)
+    (b >= 0x46 && b <= 0x4F) || (b >= 0x51 && b <= 0x5A)
+        || (b >= 0x6A && b <= 0x6C) || (b >= 0x71 && b <= 0x78)
+        || (b >= 0x7C && b <= 0x7E) || (b >= 0x83 && b <= 0x8A)
 }
 
 // Dual extraction cost: encoded Wasm bytes in `-Os`/`-Oz`; Cranelift latency in `-O2`/`-O3`!
@@ -547,10 +524,8 @@ priv fn aegraph_func(mut func: FuncBody, num_params: u32, size_mode: bool) -> bo
     if n < 6 { return false }
     let tl = num_params.to_u64() + func.locals.len()
 
-    let ht: Vec<u64> = Vec.with_capacity<u64>(256)
-    for _ in 0..256 { ht.push(0u64) }
-    let loc_ver: Vec<u32> = Vec.with_capacity<u32>(tl)
-    for _ in 0..tl { loc_ver.push(1) }
+    let ht = vec_u64(256, 0u64)
+    let loc_ver = vec_u32(tl, 1)
 
     let g = AeGraph {
         nodes: Vec.with_capacity<ENode>(128)

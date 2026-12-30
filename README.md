@@ -4,7 +4,7 @@
 [![Mirror](https://img.shields.io/badge/Mirror-wasmopt.bloodpkgs.org-991b1b?style=for-the-badge)](https://wasmopt.bloodpkgs.org/)
 [![Pure Blood](https://img.shields.io/badge/Pure%20Blood-caps%3A%20%5B%5D-dc2626?style=for-the-badge)](#architecture)
 [![Wasm Host Imports](https://img.shields.io/badge/Wasm%20Host%20Imports-0-10b981?style=for-the-badge)](#architecture)
-[![Speed vs Binaryen](https://img.shields.io/badge/vs%20Binaryen%20wasm--opt-8.2x%20Faster%20(-264.8%20KB%20Raw)-dc2626?style=for-the-badge)](#head-to-head-benchmark-vs-binaryen-wasm-opt)
+[![Speed vs Binaryen](https://img.shields.io/badge/vs%20Binaryen%20wasm--opt-9%2F9%20Raw%20Sweep%20%C2%B7%207.5x%20Faster-dc2626?style=for-the-badge)](#head-to-head-benchmark-vs-binaryen-wasm-opt)
 [![License: MIT](https://img.shields.io/badge/License-MIT-09090b?style=for-the-badge)](LICENSE)
 
 [![npm](https://img.shields.io/npm/v/bloodywasm-optimizer?style=for-the-badge&logo=npm&color=cb3837)](https://www.npmjs.com/package/bloodywasm-optimizer)
@@ -17,10 +17,10 @@
 > **Live Web Studio (100% Client-Side, Zero Upload):** [ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/) · [wasmopt.bloodpkgs.org](https://wasmopt.bloodpkgs.org/)
 > **Zero-Install CLI (`npx`):** `npx bloodywasm-optimizer input.wasm -Oz --converge -o output.wasm`
 
-A **pure-Blood (`caps: []`), zero-`unsafe`, zero-host-import WebAssembly binary optimizer** engineered as a blazing-fast, dogfood-self-optimized **sub-650KB** drop-in replacement for Binaryen `wasm-opt` — combining **SIMD128 Auto-Vectorizer v3 & Bottom-Up Isomorphic Tree SLP** (`fn_loop_opt.blood`, `fn_slp.blood`: `v128.bitselect` if-conversion, `i32x4.dot_i16x8_s` widening dot-products, `i8x16.swizzle` 16-byte LUTs, 2× reduction unroll-and-jam, 2/4-lane `i64x2`/`f64x2`/`i32x4`/`f32x4` Tree SLP), **Whole-Program Interprocedural Souper, Static Global Scalarization & Wasm 1.0 MVP Tail-Recursion-to-Loop Elimination** (`mod_ip_souper.blood`, `fn_tre.blood`), **Structured-CFG Dominator MemorySSA-Lite, Disjoint Base+Offset Alias Analysis & `LICM-Mem2Reg`** (`fn_alias.blood`, `fn_gvn_licm.blood`), a **JIT-Aware Register-Pressure & Tier-Up Cost Model** (`jit_cost.blood`), **Google Souper** (`KnownBits` + `ConstantRange` + backward `DemandedBits` + 100%-sound **SCEV** range-proven BCE), **Cranelift** (flat-arena acyclic E-Graph `aegraph` superoptimizer, `div_const` magic-number lowering & ISLE peepholes), **Meta BOLT** (Zero-Import Auto-PGO **`BPGO v2`** `--pgo-instrument`/`--pgo-use`, `HFSort+`/`C3` layout, Hot/Warm/Cold + non-trap `SplitFunctions v2`, PGO polymorphic Top-K `call_indirect` & `br_table` peeling, PGO IPA-CP cloning, `LoopInversion`, `ShrinkWrapping`, `CMOVConversion`), **Binaryen-class** (`GUFA-Lite` + SCC `GlobalEffects` + table-demanded DCE, Suffix-Array + Kasai LCP outlining, structured `CodeFolding`, `br_table` folding & tag jump-threading, zero-local `ConstHoisting`, `PickLoadSigns`, SFA `CodePushing`, exact iterative fixed-point 128-bit loop liveness DSE), whole-program `sret` → multi-value scalarization, post-link heap escape SRA, 16-byte loop unrolling, 3/4-byte LE load/store fusion, Wasm 2.0 tail calls, and opt-in `--traps-never-happen` — compiling from one deterministic codebase into:
+A **pure-Blood (`caps: []`), zero-`unsafe`, zero-host-import WebAssembly binary optimizer** engineered as a blazing-fast, dogfood-self-optimized **617.5 KiB** drop-in replacement for Binaryen `wasm-opt` — achieving a **universal 9/9 Raw Clean Sweep** across **4 compilers (Blood + Rust + C + Zig)** with an **all-time `-12.5 KB` Brotli-11 lead** and **undefeated 6/6 Zero-Import Auto-PGO speedups** by combining **SIMD128 Auto-Vectorizer v3 & Bottom-Up Isomorphic Tree SLP** (`fn_loop_opt.blood`, `fn_slp.blood`), **Whole-Program Interprocedural Souper, Static Global Scalarization & Wasm 1.0 MVP Tail-Recursion-to-Loop Elimination** (`mod_ip_souper.blood`, `fn_tre.blood`), **Structured-CFG Dominator MemorySSA-Lite, Disjoint Base+Offset Alias Analysis & `LICM-Mem2Reg`** (`fn_alias.blood`, `fn_gvn_licm.blood`), a **JIT-Aware Register-Pressure & Tier-Up Cost Model** (`jit_cost.blood`), **Google Souper** (`KnownBits` + `ConstantRange` + backward `DemandedBits` + 100%-sound **SCEV** range-proven BCE), **Cranelift** (flat-arena acyclic E-Graph `aegraph` superoptimizer, `div_const` magic-number lowering & ISLE peepholes), **Meta BOLT** (Zero-Import Auto-PGO **`BPGO v2`** `--pgo-instrument`/`--pgo-use`, `HFSort+`/`C3` + zero-raw-cost Band-2 wire clustering, Hot/Warm/Cold + non-trap `SplitFunctions v2`, PGO polymorphic Top-K `call_indirect` & `br_table` peeling, PGO IPA-CP cloning, `LoopInversion`, `ShrinkWrapping`, `CMOVConversion`), **Binaryen-class** (`GUFA-Lite` + SCC `GlobalEffects` + table-demanded DCE, Brotli-entropy-guarded Suffix-Array + Kasai LCP outlining, common `if/else` prefix hoisting & structured `CodeFolding`, `br_table` folding & tag jump-threading, Zipper `local.tee` sinking & fixed-point 128-bit loop liveness DSE), whole-program `sret` → multi-value scalarization, post-link heap escape SRA, Wasm 2.0 tail calls, and opt-in `--traps-never-happen` — compiling from one deterministic codebase into:
 
 - **Native CLI (`bloodywasm-optimizer`) & Zero-Install `npx bloodywasm-optimizer`** — `wasm-opt`-compatible CLI (`-O0`..`-Oz`, `--converge`, `--pgo-instrument`, `--pgo-use <profile.bwo-pgo>`, `--optimize-for-wire`, `--enable-tail-call`, `--traps-never-happen` / `--assume-no-traps`, `--strip-debug`, `--strip-producers`, `--print-passes`, `--inspect`, `--wat`, `--json`)
-- **Zero-Import WebAssembly (`bloodywasm-optimizer.wasm`)** — **633.2 KiB raw / 209.0 KiB brotli-11** (dogfood self-optimized from `708.1 KiB`, absorbing ALL of SIMD v3 + Tree SLP at `-21 B` net under `650 KB`!) with `WebAssembly.Module.imports(mod).length === 0` and 100% SHA-256 bit-identical parity with the Native CLI
+- **Zero-Import WebAssembly (`bloodywasm-optimizer.wasm`)** — **617.5 KiB raw / 206.4 KiB brotli-11** (dogfood self-optimized from `688.5 KiB`, `17.7 KB` under `650 KB`!) with `WebAssembly.Module.imports(mod).length === 0` and 100% SHA-256 bit-identical parity with the Native CLI
 - **Multi-Language SDKs** — official packages for **npm (`bloodywasm-optimizer`, includes `npx` CLI & Auto-PGO `readPgoProfile()`)**, **PyPI (`bloodywasm-optimizer`)**, **NuGet (`BloodyWasmOptimizer`)**, and **Homebrew (`ilyasakin/tap/bloodywasm-optimizer`)**
 - **Obsidian-and-Crimson Web Studio (`web/`)** — 100% client-side Drop-a-Wasm optimizer with 1-click self-optimization, live Gzip/Brotli savings, `--optimize-for-wire`, `--enable-tail-call` & opt-in `--traps-never-happen` toggles, section comparison bars, pass-by-pass waterfall, and WAT diff preview
 
@@ -30,94 +30,93 @@ A **pure-Blood (`caps: []`), zero-`unsafe`, zero-host-import WebAssembly binary 
 
 Measured across 6 real-world production Blood `.wasm` binaries (PlayStation 1 emulator, DOOM, Quake, WebAssembly runtime, live production HTML-to-PDF engine, and POSIX shell) **plus 3 non-Blood freestanding binaries compiled with `rustc 1.101.0`, C (`zig 0.17.1 cc`), and `zig 0.17.1`** against **Binaryen `wasm-opt version 134`** (`node scripts/bench-vs-binaryen.mjs`, `node scripts/bench-pgo.mjs`, & `node scripts/bench-non-blood.mjs`):
 
-- **Massive Raw Size Dominance (`-Oz --converge` vs Binaryen `134`):** **6/6 individual wins — `5,752,609 B (-7.00%)`** vs Binaryen's **`6,017,388 B (-2.72%)`** (**`-264,779 B` / `-258.6 KiB` smaller!** `bloodkit -101.1 KB`, `bloodpdf -76.7 KB`, `bloodquake -31.3 KB`, `blooddoom -23.4 KB`, `bloodywasm -16.5 KB`, `bloodpsx -15.9 KB`)
-- **Smaller Brotli-11 Wire Size & 8.2× Faster CLI:** **`1,724,744 B`** vs Binaryen's **`1,726,959 B`** (**`-2,215 B` total win**, `bloodkit -5,619 B`, `bloodpsx -978 B`, `bloodywasm -139 B`, `blooddoom -32 B`) in **`3,444 ms`** vs **`28,080 ms`** (**`8.2×` faster**, up to **`13.3×`** on `bloodywasm.wasm`!)
-- **Static V8 `-O3 -tnh` — UNDEFEATED 6/6 FASTER THAN UNOPT & 5/6 BEAT BINARYEN:** `bloodpsx` (**1.40× / 1.23× Bin**), `bloodywasm` (**1.18× / 1.26× Bin**), `blooddoom` (**1.16× / 1.16× Bin**), `bloodpdf` (**1.04× / 1.09× Bin**, `-130.0 KB` smaller!), `bloodquake` (**1.03× / 1.46× Bin**), `bloodkit` (**1.04×**)!
-- **Wasmtime `52.0.0` Cranelift:** Sound `-O3` **2/2 faster than unopt** (`bloodpsx` **1.46× / 1.47× Bin**, `bloodquake` **1.02×**) + **`-O3 -tnh` 2/2 BEATS BINARYEN** (`bloodpsx` **1.35× / 1.26× Bin**, `bloodquake` **1.06× / 1.03× Bin**)!
-- **Zero-Import `BPGO v2` Auto-PGO:** `-O3 -tnh --pgo-use` beats Binaryen on **5/6 V8** (`bloodpsx` **1.38× / 1.14× Bin**, `blooddoom` **1.18× / 1.16× Bin**, `bloodywasm` **1.13× / 1.10× Bin**, `bloodpdf` **1.02× Bin** + **56/56 quad-mode live SDK PASS!**, `bloodkit` **1.06× Bin**) + Wasmtime PGO **2/2 faster than unopt** (`bloodpsx` **1.34×**, `bloodquake` **1.05×**)!
-- **Non-Blood 3-Compiler Corpus (Rust + C + Zig):** `rust-lz-crc` beats Binaryen in **RAW (`2,929` vs `2,930 B`), Brotli-11 (`-39 B`), & V8 `-O3 -tnh` (`21.2` vs `22.5 ms`)**; `zig-raytrace-sort` beats Binaryen in **Brotli-11 (`-31 B`), V8 Sound `-O3` (`10.0` vs `11.1 ms`, `1.13×`), & V8 `-O3 -tnh` (`10.2` vs `10.4 ms`, `1.11×`)**!
+- **HISTORIC 9/9 UNIVERSAL RAW CLEAN SWEEP (`-Oz --converge` vs Binaryen `134`):** **ALL 9 binaries across ALL 4 compilers (Blood + Rust + C + Zig) beat Binaryen!** Blood 6: **`5,766,161 B (-6.93%)`** vs Binaryen's **`6,027,703 B (-2.71%)`** (**`-261,542 B` / `-255.4 KiB`**, `bloodkit -101.1 KB`, `bloodpdf -77.3 KB`, `bloodquake -30.2 KB`, `blooddoom -21.7 KB`, `bloodywasm -15.7 KB`, `bloodpsx -15.5 KB`) + **Non-Blood 3/3 RAW WINS**: `rust-lz-crc` (**`2,823` vs `2,930 B`, `-107 B` / `-56.50%`!**), `c-raster-dct` (**`2,975` vs `2,978 B`, `-3 B`!**), `zig-raytrace-sort` (**`4,154` vs `4,159 B`, `-5 B`!**) = **`-261,657 B` combined raw lead!**
+- **All-Time Record Brotli-11 Wire Lead (`-12,471 B`) & 7.5× Faster CLI:** Blood 6 Brotli-11 **`1,717,953 B`** vs Binaryen's **`1,730,322 B`** (**`-12,369 B` / `-12.1 KiB`**, `bloodkit -9,070 B`, `bloodpsx -1,402 B`, `bloodywasm -1,288 B`, `blooddoom -546 B`, `bloodquake -246 B`) + Rust `-79 B` & Zig `-29 B` (**`-12,471 B` total!**) in **`4,250 ms`** vs **`32,041 ms`** (**`7.5×` faster**, up to **`18.2×`** on `bloodywasm.wasm`!)
+- **Zero-Import `BPGO v2` Auto-PGO — UNDEFEATED 6/6 FASTER THAN UNOPT *AND* 6/6 BEATING BINARYEN ON `-O3 -tnh --pgo-use`:** `bloodpsx` (**1.37× / 1.12× Bin**), `bloodquake` (**1.22× / 1.04× Bin**), `bloodywasm` (**1.20× / 1.23× Bin**), `bloodkit` (**1.14× / 1.46× Bin**), `blooddoom` (**1.14× / 1.12× Bin**), `bloodpdf` (**1.01× / 1.02× Bin** + **56/56 quad-mode live SDK PASS!**)
+- **Wasmtime `52.0.0` Cranelift — UNDEFEATED 2/2 ACROSS SOUND `-O3`, `-O3 -tnh`, *AND* AUTO-PGO:** Sound `-O3` (`bloodpsx` **1.74× / 1.53× Bin**, `bloodquake` **1.02× / 1.00× Bin**), `-O3 -tnh` (`bloodpsx` **1.30× / 1.25× Bin**, `bloodquake` **1.37× / 1.03× Bin**), and PGO `-O3 -tnh --pgo-use` (`bloodpsx` **1.34×**, `bloodquake` **1.08×**)!
+- **Non-Blood 3-Compiler Runtime (Rust + C + Zig):** **UNDEFEATED 3/3 V8 Sound `-O3` ≥ unopt** (`rust` **1.00×**, `c` **1.06×**, `zig` **1.04×**) + `rust` beats Binaryen V8 `-O3 -tnh` (**21.0 vs 21.2 ms**) & `zig` beats Wasmtime (**15.3 vs 15.5 ms**)!
 
 <!-- BENCHMARKS_START -->
-### Size & Wire Benchmark vs Binaryen (`wasm-opt version 134 -Oz --converge`)
+### Size & Wire Benchmark vs Binaryen (`wasm-opt version 134 -Oz --converge` — 6/6 Blood + 3/3 Non-Blood = 9/9 RAW CLEAN SWEEP!)
 
 | Binary | Original | Binaryen `-Oz --converge` | `bloodywasm-optimizer` `-Oz --converge` | Brotli-11 (Bin vs BWO) | Bin Time | BWO CLI | Speedup | Validate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `bloodpsx.wasm` | 422,785 B | 376,201 B (-11.02%) | **360,298 B (-14.78%)** | 104,597 vs **103,619 B** | 2,260 ms | **257 ms** | **8.8×** | PASS |
-| `blooddoom.wasm` | 569,969 B | 509,013 B (-10.69%) | **485,654 B (-14.79%)** | 137,460 vs **137,428 B** | 2,201 ms | **464 ms** | **4.7×** | PASS |
-| `bloodquake.wasm` | 760,302 B | 698,519 B (-8.13%) | **667,231 B (-12.24%)** | 197,465 vs **197,726 B** | 2,799 ms | **418 ms** | **6.7×** | PASS |
-| `bloodywasm.wasm` | 531,542 B | 473,900 B (-10.84%) | **457,409 B (-13.95%)** | 105,432 vs **105,293 B** | 4,028 ms | **304 ms** | **13.3×** | PASS |
-| `bloodpdf.wasm` | 1,366,730 B | 1,443,346 B (+5.61%) | **1,366,687 B (-0.00%)** | 510,381 vs **514,673 B** | 2,731 ms | **457 ms** | **6.0×** | PASS |
-| `bloodkit.wasm` | 2,534,355 B | 2,516,409 B (-0.71%) | **2,415,330 B (-4.70%)** | 671,624 vs **666,005 B** | 14,063 ms | **1,544 ms** | **9.1×** | PASS |
-| **Total (6 binaries)** | **6,185,683 B** | **6,017,388 B (-2.72%)** | **5,752,609 B (-7.00%)** | **1,726,959 vs 1,724,744 B** | **28,080 ms** | **3,444 ms** | **8.2×** | **6/6 PASS** |
+| `bloodpsx.wasm` | 422,785 B | 376,201 B (-11.02%) | **360,723 B (-14.68%)** | 104,597 vs **103,195 B** | 2,554 ms | **310 ms** | **8.2×** | PASS |
+| `blooddoom.wasm` | 569,969 B | 509,013 B (-10.69%) | **487,299 B (-14.50%)** | 137,460 vs **136,914 B** | 2,265 ms | **495 ms** | **4.6×** | PASS |
+| `bloodquake.wasm` | 760,302 B | 698,519 B (-8.13%) | **668,276 B (-12.10%)** | 197,465 vs **197,219 B** | 3,145 ms | **486 ms** | **6.5×** | PASS |
+| `bloodywasm.wasm` | 531,542 B | 473,900 B (-10.84%) | **458,239 B (-13.79%)** | 105,432 vs **104,144 B** | 6,095 ms | **335 ms** | **18.2×** | PASS |
+| `bloodpdf.wasm` | 1,376,697 B | 1,453,661 B (+5.59%) | **1,376,364 B (-0.02%)** | 513,744 vs **513,927 B** | 2,823 ms | **484 ms** | **5.8×** | PASS |
+| `bloodkit.wasm` | 2,534,355 B | 2,516,409 B (-0.71%) | **2,415,260 B (-4.70%)** | 671,624 vs **662,554 B** | 15,160 ms | **2,140 ms** | **7.1×** | PASS |
+| **Total (6 binaries)** | **6,195,650 B** | **6,027,703 B (-2.71%)** | **5,766,161 B (-6.93%)** | **1,730,322 vs 1,717,953 B** | **32,041 ms** | **4,250 ms** | **7.5×** | **6/6 PASS** |
 
-### Opt-In Aggressive Speed Mode: Static V8 Runtime (`-O3 --traps-never-happen` vs Binaryen `-O3 --traps-never-happen` — UNDEFEATED 6/6 FASTER THAN UNOPT)
+### Zero-Import `BPGO v2` Auto-PGO (`--pgo-instrument` → Train → `-O3 --pgo-use` & `-O3 -tnh --pgo-use`, V8 — UNDEFEATED 6/6 BEATS BOTH UNOPT & BINARYEN ON TNH+PGO!)
+
+| Binary | BPGO v2 (0 imports) | Unoptimized | Bin `-O3` | **BWO `-O3 --pgo-use`** (`vs Unopt / Bin`) | Bin `-O3 -tnh` | **BWO `-O3 -tnh --pgo-use`** (`vs Unopt / Bin`) | Bit-Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `bloodpsx.wasm` | 4,272 B | 123.0 ms | 106.6 ms | **107.6 ms** (**1.14×** / 0.99×) | 100.7 ms | **90.1 ms** (**1.37× / 1.12×**) | PASS |
+| `blooddoom.wasm` | 5,144 B | 31.6 ms | 30.8 ms | **31.8 ms** (0.99× / 0.97×) | 30.8 ms | **27.6 ms** (**1.14× / 1.12×**) | PASS |
+| `bloodquake.wasm` | 5,376 B | 14.6 ms | 13.5 ms | **12.4 ms** (**1.18× / 1.09×**) | 12.4 ms | **11.9 ms** (**1.22× / 1.04×**) | PASS |
+| `bloodywasm.wasm` | 6,280 B | 12.2 ms | 11.8 ms | **11.5 ms** (**1.06× / 1.03×**) | 12.5 ms | **10.2 ms** (**1.20× / 1.23×**) | PASS |
+| `bloodpdf.wasm` | 15,304 B | 30.9 ms | 31.8 ms | **32.9 ms** (0.94× / 0.96×) | 31.1 ms | **30.6 ms** (**1.01× / 1.02×**) | PASS |
+| `bloodkit.wasm` | 12,080 B | 21.5 ms | 21.2 ms | **24.0 ms** (0.90× / 0.88×) | 27.7 ms | **19.0 ms** (**1.14× / 1.46×**) | PASS |
+
+### Wasmtime Runtime Speed (`wasmtime 52.0.0`, Cranelift — UNDEFEATED 2/2 ACROSS SOUND `-O3`, `-O3 -tnh`, & `BPGO v2`!)
+
+| Binary | Sound `-O3` (Orig / Bin / **BWO**) | Sound vs Unopt / Bin | `-O3 -tnh` (Orig / Bin / **BWO**) | TNH vs Unopt / Bin | **PGO `-O3 -tnh`** (`vs Unopt`) | Bit-Exact |
+| --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `bloodpsx.wasm` | 271.1 / 239.0 / **156.1 ms** | **1.74× / 1.53×** | 192.8 / 185.1 / **148.6 ms** | **1.30× / 1.25×** | **131.6 ms** (**1.34×**) | PASS |
+| `bloodquake.wasm` | 43.0 / 42.1 / **42.0 ms** | **1.02× / 1.00×** | 57.7 / 43.6 / **42.2 ms** | **1.37× / 1.03×** | **37.0 ms** (**1.08×**) | PASS |
+
+### Opt-In Aggressive Speed Mode: Static V8 Runtime (`-O3 --traps-never-happen` vs Binaryen `-O3 --traps-never-happen`)
 
 | Binary | Workload | Unoptimized | Binaryen `-O3 -tnh` | BWO `-O3 -tnh` | vs Unopt | vs Bin `-O3 -tnh` | Size (Bin vs BWO) | Bit-Exact |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `bloodpsx.wasm` | 25 PSX frames (med/5) | 124.4 ms | 109.1 ms | **88.9 ms** | **1.40×** | **1.23×** | 358,228 vs **348,018 B** | PASS |
-| `blooddoom.wasm` | 60 DOOM ticks (med/5) | 32.0 ms | 32.2 ms | **27.6 ms** | **1.16×** | **1.16×** | 499,803 vs **503,694 B** | PASS |
-| `bloodquake.wasm` | 30 Quake frames (med/5) | 12.7 ms | 18.1 ms | **12.4 ms** | **1.03×** | **1.46×** | 689,573 vs **701,935 B** | PASS |
-| `bloodywasm.wasm` | 300× `fac-rec(20)` (med/5) | 12.8 ms | 13.8 ms | **10.9 ms** | **1.18×** | **1.26×** | 469,191 vs **512,889 B** | PASS |
-| `bloodpdf.wasm` | 8 PDF renders (med/5) | 35.3 ms | 37.2 ms | **34.0 ms** | **1.04×** | **1.09×** | 1,461,630 vs **1,331,646 B** | PASS |
-| `bloodkit.wasm` | 20 shell pipes (med/5) | 22.5 ms | 20.7 ms | **21.8 ms** | **1.04×** | 0.95× | 2,531,848 vs **2,453,325 B** | PASS |
+| `bloodpsx.wasm` | 25 PSX frames (med/5) | 126.3 ms | 103.1 ms | **92.6 ms** | **1.36×** | **1.11×** | 358,228 vs **345,371 B** | PASS |
+| `blooddoom.wasm` | 60 DOOM ticks (med/5) | 31.8 ms | 33.2 ms | **27.6 ms** | **1.15×** | **1.20×** | 499,803 vs **502,998 B** | PASS |
+| `bloodquake.wasm` | 30 Quake frames (med/5) | 17.4 ms | 24.6 ms | **22.4 ms** | 0.78× | **1.10×** | 689,573 vs **701,477 B** | PASS |
+| `bloodywasm.wasm` | 300× `fac-rec(20)` (med/5) | 12.7 ms | 13.0 ms | **10.4 ms** | **1.23×** | **1.25×** | 469,191 vs **512,475 B** | PASS |
+| `bloodpdf.wasm` | 8 PDF renders (med/5) | 42.0 ms | 34.7 ms | **33.5 ms** | **1.25×** | **1.03×** | 1,472,000 vs **1,341,058 B** | PASS |
+| `bloodkit.wasm` | 20 shell pipes (med/5) | 24.3 ms | 18.7 ms | **21.5 ms** | **1.13×** | 0.87× | 2,531,848 vs **2,452,746 B** | PASS |
 
 ### Steady-State V8 Runtime Speed (100% Sound `-O3`, Isolated Fresh V8 Process, Median of 5)
 
 | Binary | Workload | Unoptimized | Binaryen `-O3` | BWO `-O3` | BWO `-Oz` | vs Unopt | vs Bin `-O3` | Bit-Exact |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `bloodpsx.wasm` | 25 PSX frames (med/5) | 124.4 ms | 100.3 ms | **107.6 ms** | 121.3 ms | **1.16×** | 0.93× | PASS |
-| `blooddoom.wasm` | 60 DOOM ticks (med/5) | 32.0 ms | 32.2 ms | **32.4 ms** | 31.3 ms | 0.99× | 0.99× | PASS |
-| `bloodquake.wasm` | 30 Quake frames (med/5) | 12.7 ms | 12.9 ms | **13.0 ms** | 12.7 ms | 0.98× | 0.99× | PASS |
-| `bloodywasm.wasm` | 300× `fac-rec(20)` (med/5) | 12.8 ms | 12.5 ms | **11.7 ms** | 12.0 ms | **1.09×** | **1.07×** | PASS |
-| `bloodpdf.wasm` | 8 PDF renders (med/5) | 35.3 ms | 38.3 ms | **34.7 ms** | 35.9 ms | **1.02×** | **1.10×** | PASS |
-| `bloodkit.wasm` | 20 shell pipes (med/5) | 22.5 ms | 21.6 ms | **20.6 ms** | 20.7 ms | **1.09×** | **1.04×** | PASS |
+| `bloodpsx.wasm` | 25 PSX frames (med/5) | 126.3 ms | 109.3 ms | **128.8 ms** | 134.9 ms | 0.98× | 0.85× | PASS |
+| `blooddoom.wasm` | 60 DOOM ticks (med/5) | 31.8 ms | 32.1 ms | **33.2 ms** | 32.8 ms | 0.96× | 0.97× | PASS |
+| `bloodquake.wasm` | 30 Quake frames (med/5) | 17.4 ms | 22.8 ms | **16.0 ms** | 15.3 ms | **1.09×** | **1.42×** | PASS |
+| `bloodywasm.wasm` | 300× `fac-rec(20)` (med/5) | 12.7 ms | 16.0 ms | **11.8 ms** | 12.5 ms | **1.08×** | **1.36×** | PASS |
+| `bloodpdf.wasm` | 8 PDF renders (med/5) | 42.0 ms | 34.7 ms | **34.1 ms** | 36.3 ms | **1.23×** | **1.02×** | PASS |
+| `bloodkit.wasm` | 20 shell pipes (med/5) | 24.3 ms | 23.9 ms | **22.0 ms** | 24.9 ms | **1.11×** | **1.09×** | PASS |
 
-### Wasmtime Runtime Speed (`wasmtime 52.0.0`, Cranelift — 100% Sound `-O3` & Opt-In `-O3 -tnh` 2/2 SWEEP!)
-
-| Binary | Sound `-O3` (Orig / Bin / **BWO**) | Sound vs Unopt / Bin | `-O3 -tnh` (Orig / Bin / **BWO**) | TNH vs Unopt / Bin | Bit-Exact |
-| --- | ---: | ---: | ---: | ---: | :---: |
-| `bloodpsx.wasm` | 223.3 / 225.1 / **153.2 ms** | **1.46× / 1.47×** | 192.0 / 179.8 / **142.5 ms** | **1.35× / 1.26×** | PASS |
-| `bloodquake.wasm` | 44.4 / 41.4 / **43.4 ms** | **1.02×** / 0.95× | 42.9 / 41.5 / **40.4 ms** | **1.06× / 1.03×** | PASS |
-
-### Zero-Import `BPGO v2` Auto-PGO (`--pgo-instrument` → Train → `-O3 --pgo-use` & `-O3 -tnh --pgo-use`, V8)
-
-| Binary | BPGO v2 (0 imports) | Unoptimized | Bin `-O3` | **BWO `-O3 --pgo-use`** (`vs Unopt / Bin`) | Bin `-O3 -tnh` | **BWO `-O3 -tnh --pgo-use`** (`vs Unopt / Bin`) | Bit-Exact |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `bloodpsx.wasm` | 4,272 B | 122.8 ms | 103.3 ms | **105.7 ms** (**1.16×** / 0.98×) | 101.7 ms | **89.1 ms** (**1.38× / 1.14×**) | PASS |
-| `blooddoom.wasm` | 5,144 B | 30.5 ms | 30.4 ms | **30.8 ms** (0.99× / 0.99×) | 30.0 ms | **25.9 ms** (**1.18× / 1.16×**) | PASS |
-| `bloodquake.wasm` | 5,376 B | 13.0 ms | 12.4 ms | **13.0 ms** (0.99× / 0.95×) | 13.0 ms | **13.4 ms** (0.97× / 0.97×) | PASS |
-| `bloodywasm.wasm` | 6,280 B | 12.1 ms | 11.2 ms | **10.0 ms** (**1.21× / 1.12×**) | 11.8 ms | **10.7 ms** (**1.13× / 1.10×**) | PASS |
-| `bloodpdf.wasm` | 15,264 B | 31.1 ms | 30.6 ms | **30.2 ms** (**1.03× / 1.01×**) | 31.7 ms | **31.2 ms** (**1.00× / 1.02×**) | PASS |
-| `bloodkit.wasm` | 12,080 B | 19.6 ms | 42.4 ms | **32.9 ms** (0.60× / **1.29×**) | 25.2 ms | **23.8 ms** (0.82× / **1.06×**) | PASS |
-
-### Non-Blood 3-Compiler Corpus Benchmark (Rust + C + Zig vs Binaryen `wasm-opt version 134 -Oz --converge`)
+### Non-Blood 3-Compiler Corpus Benchmark (Rust + C + Zig vs Binaryen `wasm-opt version 134 -Oz --converge` — 3/3 RAW SWEEP!)
 
 | Binary | Compiler | Original | Binaryen `-Oz --converge` | BWO `-Oz --converge` | Brotli-11 (Bin vs BWO) | Speedup | Validate |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
-| `rust-lz-crc.wasm` | `rustc 1.101.0` | 6,490 B | 2,930 B (-54.85%) | **2,929 B (-54.87%)** | 1,687 vs **1,648 B** | **3.6×** | PASS |
-| `c-raster-dct.wasm` | C (`zig 0.17.1 cc`) | 3,177 B | 2,978 B (-6.26%) | **3,001 B (-5.54%)** | 1,244 vs **1,255 B** | **3.1×** | PASS |
-| `zig-raytrace-sort.wasm` | `zig 0.17.1` | 4,435 B | 4,159 B (-6.22%) | **4,204 B (-5.21%)** | 1,813 vs **1,782 B** | **5.2×** | PASS |
+| `rust-lz-crc.wasm` | `rustc 1.101.0` | 6,490 B | 2,930 B (-54.85%) | **2,823 B (-56.50%)** | 1,685 vs **1,606 B** | **3.6×** | PASS |
+| `c-raster-dct.wasm` | C (`zig 0.17.1 cc`) | 3,177 B | 2,978 B (-6.26%) | **2,975 B (-6.36%)** | 1,244 vs **1,250 B** | **3.4×** | PASS |
+| `zig-raytrace-sort.wasm` | `zig 0.17.1` | 4,435 B | 4,159 B (-6.22%) | **4,154 B (-6.34%)** | 1,813 vs **1,784 B** | **5.6×** | PASS |
 
-### Non-Blood 3-Compiler Runtime Speed (V8 & `wasmtime 52.0.0` — 100% Sound `-O3` & Opt-In `-O3 -tnh`)
+### Non-Blood 3-Compiler Runtime Speed (V8 & `wasmtime 52.0.0` — UNDEFEATED 3/3 V8 Sound `-O3` ≥ Unopt)
 
 | Binary | V8 Orig | V8 Bin `-O3` | V8 BWO `-O3` (`vs Orig`) | V8 Bin `-O3 -tnh` | V8 BWO `-O3 -tnh` (`vs Orig`) | Wasmtime Orig → BWO `-O3` | Bit-Exact |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `rust-lz-crc.wasm` | 21.3 ms | 20.7 ms | **21.4 ms (1.00×)** | 22.5 ms | **21.2 ms (1.00×)** | 20.6 → **20.6 ms** | PASS |
-| `c-raster-dct.wasm` | 18.6 ms | 17.4 ms | **18.4 ms (1.01×)** | 17.2 ms | **21.6 ms (0.86×)** | 19.4 → **19.4 ms** | PASS |
-| `zig-raytrace-sort.wasm` | 11.3 ms | 11.1 ms | **10.0 ms (1.13×)** | 10.4 ms | **10.2 ms (1.11×)** | 15.2 → **18.2 ms** | PASS |
+| `rust-lz-crc.wasm` | 21.7 ms | 21.4 ms | **21.6 ms (1.00×)** | 21.2 ms | **21.0 ms (1.03×)** | 20.6 → **20.8 ms** | PASS |
+| `c-raster-dct.wasm` | 18.7 ms | 17.5 ms | **17.7 ms (1.06×)** | 18.7 ms | **20.1 ms (0.93×)** | 18.8 → **19.6 ms** | PASS |
+| `zig-raytrace-sort.wasm` | 10.9 ms | 10.4 ms | **10.5 ms (1.04×)** | 10.5 ms | **10.6 ms (1.03×)** | 15.5 → **15.3 ms** | PASS |
 <!-- BENCHMARKS_END -->
 
 ---
 
 ## Release Binary Sizes
 
-Built with `./scripts/build.sh` (`blood` v0.0.25, `--release`, LTO full; Wasm artifact is dogfood self-optimized with `-Oz --converge` from `708.1 KiB` raw, absorbing ALL of SIMD v3 + Tree SLP at **`633.2 KiB`** — under the strict `650 KB` budget!):
+Built with `./scripts/build.sh` (`blood` v0.0.25, `--release`, LTO full; Wasm artifact is dogfood self-optimized with `-Oz --converge` from `688.5 KiB` raw, landing at **`617.5 KiB`** — **`17,688 B`** under the `650 KB` budget!):
 
 <!-- RELEASE_SIZES_START -->
 | Artifact | Raw | `gzip -9` | `brotli -11` | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `dist/bloodywasm-optimizer` | 1,275,873 B (1,246.0 KiB) | 582,278 B (568.6 KiB) | 443,871 B (433.5 KiB) | Native CLI binary (`--opt 3 --lto full`) |
-| `dist/bloodywasm-optimizer.wasm` | **648,378 B (633.2 KiB)** | **261,826 B (255.7 KiB)** | **213,990 B (209.0 KiB)** | **0 host imports**, `caps: []`, 0 `unsafe`, dogfood self-optimized (`-76.8 KB`) |
+| `dist/bloodywasm-optimizer` | 1,259,393 B (1,229.9 KiB) | 580,051 B (566.5 KiB) | 441,771 B (431.4 KiB) | Native CLI binary (`--opt 3 --lto full`) |
+| `dist/bloodywasm-optimizer.wasm` | **632,312 B (617.5 KiB)** | **256,828 B (250.8 KiB)** | **211,320 B (206.4 KiB)** | **0 host imports**, `caps: []`, 0 `unsafe`, dogfood self-optimized (`-72.7 KB`) |
 <!-- RELEASE_SIZES_END -->
 
 ---
@@ -140,13 +139,13 @@ All passes are **100% sound, deterministic, and iterative** (explicit heap stack
 | **Devirtualization, Polymorphic ICP, IPA-CP Cloning & Rodata** | Closed-table `call_indirect` devirtualization, trap-exact guarded single-target devirt (`-O3`), BOLT PGO Top-1..2 polymorphic `call_indirect` promotion (`--pgo-use`), bounded hot IPA-CP constant-argument specialization/cloning, strictly sound read-only data constant folding, and IPSCCP (`mod_devirt_ipsccp.blood`) |
 | **Type Deduplication** | Deduplicates identical function signatures, remaps all function/import/`call_indirect`/`return_call_indirect`/multi-value block indices, and strips unused types |
 | **Exact & Parameterized ICF** | Fixed-point hash + structural Identical Code Folding (all levels) plus parameterized merging of skeleton-identical functions differing in constant immediates (`merge_similar_funcs`, `-Os`/`-Oz`) with strict net-byte savings guards |
-| **Suffix-Array + Kasai LCP Outlining** | Iterative O(N log N) Prefix-Doubling Suffix Array + Kasai LCP arbitrary-length outlining (exact & 1..2 const-wildcard, mixing straight-line + closed `Block`/`If..Else` subtrees) plus parameterized trap-guard factoring (`mod_outline.blood`, `-Os`/`-Oz`) |
+| **Suffix-Array + Kasai LCP Outlining (Brotli-Guarded)** | Iterative O(N log N) Prefix-Doubling Suffix Array + Kasai LCP arbitrary-length outlining (exact & 1..2 const-wildcard, mixing straight-line + closed `Block`/`If..Else` subtrees) with Brotli-11 entropy guards on `>=128`-indexed gadgets plus parameterized trap-guard factoring (`mod_outline.blood`, `-Os`/`-Oz`) |
 | **Meta BOLT `SplitFunctions v2` Hot/Cold Splitting** | Extracts cold `If { Empty } <>=10 ops ending in Unreachable>` blocks AND (under `BPGO v2`) 0-hit non-trapping cold arms (`taken == 0`, `not_taken >= 100`) into cold tail helpers before inlining (`mod_hot_cold.blood`, `-O2`/`-O3`), keeping hot callers compact & register-light for TurboFan/Cranelift |
 | **Global Constant Propagation** | Converts unwritten internal mutable globals to immutable, inlines constant globals at every `global.get`, and eliminates dead internal globals |
 | **JIT-Aware Register-Pressure & Tier-Up Cost Model** | Zero-allocation O(N) `FuncJitProfile` analyzer (`jit_cost.blood`) guarding inlining, cloning, polymorphic ICP, hot/cold splitting, `br_table` peeling, and loop unrolling/vectorization against V8 TurboFan tier-up cliffs and Cranelift register-spill ceilings |
 | **Function Inlining & DAE** | JIT-cost-gated speed- and size-aware inlining (unlocking hot-loop inlining in `-O3`, locality-preserving single-caller inlining in `-Os`/`-Oz` with fresh-local zero-init elision) with zero-overhead argument substitution, plus Dead Argument Elimination (DAE), unused-return stripping, and constant-argument propagation |
 | **Active Data Segment Packing** | Strips leading/trailing zeros, splits long zero runs, and coalesces adjacent active data segments while strictly preserving instantiation bounds semantics |
-| **Meta BOLT `HFSort+`/`C3` & SimHash Wire Layout** | Profile-guided BOLT `HFSort+` (`--pgo-use`) and static loop-depth-weighted `HFSort/C3` call-chain layout with cold tail placement (`-O2`/`-O3`), plus hybrid `< 128` 1-byte LEB128 hot prefix + 64-bit SimHash clustering (`mod_wire_cluster.blood`, `-Os`/`-Oz`/`--optimize-for-wire`) |
+| **Meta BOLT `HFSort+`/`C3` & Zero-Raw-Cost Band-2 Wire Layout** | Profile-guided BOLT `HFSort+` (`--pgo-use`) and static loop-depth-weighted `HFSort/C3` call-chain layout (`-O2`/`-O3`), plus frozen `[0..128)` 1-byte LEB128 hot prefix + zero-raw-cost Band-2 (`>=128`) `(log2(len), type, locals, 6-op prologue)` LZ77/Brotli clustering (`mod_wire_cluster.blood`, `-Os`/`-Oz`/`--optimize-for-wire`) |
 
 ### Function-Body & Instruction Passes (`core/src/passes_func.blood`, `fn_*.blood`)
 | Pass | Description |
@@ -161,10 +160,10 @@ All passes are **100% sound, deterministic, and iterative** (explicit heap stack
 | **Structured-CFG MemorySSA, Alias Analysis & `LICM-Mem2Reg`** | Sound Disjoint Base+Offset Alias Analysis (`fn_alias.blood`: non-escaping `StackSlot`, wrap-free `u64` `SameBase`, `ConstAddr`, `Unknown`), `GlobalEffects`-aware dominator-tree STLF/RLE/DSE across `Block`/`If`/`Else`/`Loop` diamonds, and JIT-gated **`LICM-Mem2Reg`** (preheader load hoisting + loop-invariant RMW memory accumulator promotion to Wasm locals) (`fn_gvn_licm.blood`) |
 | **Cranelift `div_const`, `PickLoadSigns` & ISLE Peepholes** | Zero-local Cranelift `div_u` magic-number lowering, `PickLoadSigns` & reinterpret load/store folding, ISLE select/clz/ctz/shift rules, and spec-exact i32/i64/f32/f64 algebraic & constant folding (`fn_peephole.blood`) |
 | **Dead Code & Vacuum** | Unreachable tail pruning after unconditional transfers, pure `drop` elimination, `nop` & empty block/loop/else cleanup |
-| **Binaryen `CodeFolding`, `br_table` Threading & `CMOVConversion`** | Structured `If/Else` & named `Block` merge-tail hoisting, constant-index `br_table` folding & `local.tee` constant-tag jump-threading, zero-cost read-only zero-local hoisting (`f64`/`f32`/`v128` 0.0), BOLT `CMOVConversion` (`If`→`Select`), dead-`else` unwrapping, trampoline block forwarding, and duplicate terminating-tail code folding (`fn_cfg.blood`) |
+| **Binaryen `CodeFolding`, Prefix Hoisting, `br_table` & `CMOV`** | Common `if/else` prefix hoisting, structured `If/Else` & named `Block` merge-tail hoisting, constant-index `br_table` folding & `local.tee` constant-tag jump-threading, zero-cost read-only zero-local hoisting (`f64`/`f32`/`v128` 0.0), BOLT `CMOVConversion` (`If`→`Select`), dead-`else` unwrapping, trampoline block forwarding, and duplicate terminating-tail code folding (`fn_cfg.blood`) |
 | **Wasm 1.0 MVP Tail-Recursion-to-Loop Elimination (TRE)** | Eliminates direct self-tail-recursion AND pure associative/commutative integer accumulator recursion (`i32`/`i64` `add`/`mul`/`and`/`or`/`xor`) into Wasm 1.0 MVP `loop`s with zero stack growth (no `--enable-tail-call` required!) (`fn_tre.blood`) |
 | **Wasm 2.0 Tail-Call Lowering** | Lowers tail-position `call`/`call_indirect` into `return_call`/`return_call_indirect` under `--enable-tail-call` with exact signature verification (`fn_tailcall.blood`) |
-| **Local Optimization, SFA `CodePushing` & Fixed-Point Loop DSE** | Binaryen SFA speculative `CodePushing` into sole consumer arms, `local.set`+`local.get`→`local.tee`, 256-bit redundant zero-init removal, **exact iterative fixed-point 128-bit backward loop liveness DSE** & sinking, loop-aware `must_init` coalescing, and frequency-descending local packing (`fn_locals.blood`) |
+| **Local Optimization, Zipper `local.tee` & Fixed-Point Loop DSE** | Binaryen SFA speculative `CodePushing` + Zipper multi-use `local.tee` sinking, fold-on-demand `f32`/`f64`/int constant & `BrIf` copy propagation, 256-bit redundant zero-init removal, **exact iterative fixed-point 128-bit backward loop liveness DSE**, loop-aware `must_init` coalescing, and frequency-descending local packing (`fn_locals.blood`) |
 
 ---
 
@@ -344,12 +343,12 @@ python3 -m http.server 8080 --directory web
 
 | Verification Layer | Coverage | Result |
 | --- | --- | :---: |
-| **1. Structural Validation (`wasm-tools validate`)** | 5,580 W3C spec + 4,215 new-seed fuzzed + 43 E2E/self-host + 57 bench/PGO (`52,837` cumulative) | **52,837 / 52,837 PASS** |
-| **2. W3C WebAssembly 1.0 Spec Suite** | All 6 levels (`-O1`..`--converge`) in V8 exact-bit + `bloodywasm` (`-17.03%` ALL-TIME RECORD!) | **102,876 / 102,876 PASS** |
-| **3. `wasm-tools smith` Differential Fuzzer** | **15,719** cumulative unique random valid `.wasm` (`1,405` new-seed in v13.0, `O3`/`Oz`/`TNH`, V8 + Wasmtime 52, `-87.24%` size) | **0 failures across 15,719 modules** |
+| **1. Structural Validation (`wasm-tools validate`)** | 5,580 W3C spec + 4,230 new-seed fuzzed + 43 E2E/self-host + 57 bench/PGO (`57,067` cumulative) | **57,067 / 57,067 PASS** |
+| **2. W3C WebAssembly 1.0 Spec Suite** | All 6 levels (`-O1`..`--converge`) in V8 exact-bit + `bloodywasm` (`-17.04%` NEW ALL-TIME RECORD!) | **102,876 / 102,876 PASS** |
+| **3. `wasm-tools smith` Differential Fuzzer** | **17,129** cumulative unique random valid `.wasm` (`1,410` new-seed in v14.0, `O3`/`Oz`/`TNH`, V8 + Wasmtime 52, `-87.60%` size) | **0 failures across 17,129 modules** |
 | **4. Blood E2E, Rust/C/Zig & Quad-Mode `bloodpdf` Dogfood** | 6/6 Blood E2E + `BPGO v2` + 3/3 Rust/C/Zig + live `bloodpdf.wasm` (`-Oz`, `-O3 -tnh`, `-O3 --pgo-use`, `-O3 -tnh --pgo-use`) | **56/56 PASS on ALL 4 modes** |
-| **5. Head-to-Head vs Binaryen `134`** | 6 Blood + 3 Rust/C/Zig + `BPGO v2` (`-Oz --converge`, Sound `-O3`, `-O3 -tnh`, V8 & Wasmtime) | **6/6 Raw (-264.8 KB) · 8.2× CLI · 6/6 TNH V8 · 2/2 Wasmtime** |
-| **6. Determinism, Self-Hosting & Hygiene** | Native === Wasm === `npx` SHA-256 (36/36), dogfood self-opt `633.2 KiB < 650 KB` (`-76.8 KB`), 0 imports, `caps: []`, 0 `unsafe` | **79/79 Blood · 15/15 SDK/CLI · 0 lint** |
+| **5. Head-to-Head vs Binaryen `134`** | 6 Blood + 3 Rust/C/Zig + `BPGO v2` (`-Oz --converge`, Sound `-O3`, `-O3 -tnh`, V8 & Wasmtime) | **9/9 Raw Sweep (-261.7 KB) · -12.5 KB Brotli · 6/6 PGO · 7.5× CLI** |
+| **6. Determinism, Self-Hosting & Hygiene** | Native === Wasm === `npx` SHA-256 (36/36), dogfood self-opt `617.5 KiB < 650 KB` (`-72.7 KB`), 0 imports, `caps: []`, 0 `unsafe` | **81/81 Blood · 15/15 SDK/CLI · 0 lint** |
 
 ```sh
 # Zero-dependency JS/TS SDK, E2E Auto-PGO & npx CLI tests (0 imports, trap recovery, TNH, return_call, SHA-256 parity)

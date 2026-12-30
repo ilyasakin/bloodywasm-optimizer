@@ -11,13 +11,7 @@ priv fn pop_g(mut v: Vec<Instr>) -> Instr {
 }
 
 priv fn is_gvn_ctrl(op: Instr) -> bool {
-    match op {
-        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
-        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
-        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
-        | Instr.Unreachable => true
-        _ => false
-    }
+    is_control_op(op)
 }
 
 priv fn is_pure_value_binop(op: Instr) -> bool {
@@ -25,12 +19,8 @@ priv fn is_pure_value_binop(op: Instr) -> bool {
 }
 
 priv fn binop_result_type(op: Instr) -> ValType {
-    match op {
-        Instr.I64Add | Instr.I64Sub | Instr.I64Mul
-        | Instr.I64And | Instr.I64Or | Instr.I64Xor
-        | Instr.I64Shl | Instr.I64ShrS | Instr.I64ShrU | Instr.I64Rotl | Instr.I64Rotr => ValType.I64
-        _ => ValType.I32
-    }
+    let b = simple_opcode_byte(op)
+    if b >= 0x7C && b <= 0x8A { ValType.I64 } else { ValType.I32 }
 }
 
 // ============================================================================
@@ -106,8 +96,7 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                                 let span = wrap_i32_sub(hi, lo)
                                 push_lget(mut out, x1)
                                 if lo != 0 {
-                                    push_i32c(mut out, lo)
-                                    push_tag(mut out, 1u32)
+                                    push_i32c_tag(mut out, lo, 1u32)
                                 }
                                 push_i32c(mut out, span)
                                 out.push(if is_and { Instr.I32LeU } else { Instr.I32GtU })
@@ -131,8 +120,7 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                                 let span = wrap_i64_sub(hi, lo)
                                 push_lget(mut out, x1)
                                 if lo != 0 {
-                                    push_i64c(mut out, lo)
-                                    push_tag(mut out, 13u32)
+                                    push_i64c_tag(mut out, lo, 13u32)
                                 }
                                 push_i64c(mut out, span)
                                 out.push(if is_and { Instr.I64LeU } else { Instr.I64GtU })
@@ -699,8 +687,7 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
 
     let bmap = compute_block_map(code)
     let tl = total_locals.to_u64()
-    let written: Vec<bool> = Vec.with_capacity<bool>(tl)
-    for _ in 0..tl { written.push(false) }
+    let written = vec_bool(tl, false)
 
     // Find the first profitable single-loop hoist per pass (non-overlapping, O(N)!)
     let hoist_loop_pc: u64 = NO_INDEX.to_u64()
@@ -919,14 +906,9 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, eff_mask: 
 
     // 1. Scan unconditional entry prologue before the first loop/branch to prove in-bounds `[l + 0 .. max_end[l])`!
     //    Also track `l = src + D` (`D >= 0`) so `max_end[src] >= D + end` proves `l` zero-wrap & in-bounds!
-    let max_end: Vec<u64> = Vec.with_capacity<u64>(tl)
-    let der_src: Vec<u32> = Vec.with_capacity<u32>(tl)
-    let der_off: Vec<u64> = Vec.with_capacity<u64>(tl)
-    for _ in 0..tl {
-        max_end.push(0)
-        der_src.push(NO_INDEX)
-        der_off.push(0)
-    }
+    let max_end = vec_u64(tl, 0)
+    let der_src = vec_u32(tl, NO_INDEX)
+    let der_off = vec_u64(tl, 0)
 
     let first_loop: u64 = NO_INDEX.to_u64()
     let pi: u64 = 0
@@ -1025,8 +1007,7 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, eff_mask: 
     }
 
     // 2. Find locals written inside `L = [ls..le]`
-    let written: Vec<bool> = Vec.with_capacity<bool>(tl)
-    for _ in 0..tl { written.push(false) }
+    let written = vec_bool(tl, false)
     for p in (ls + 1)..le {
         match code[p] {
             Instr.LocalSet { idx } => if idx.to_u64() < tl { written[idx.to_u64()] = true }
@@ -1293,8 +1274,7 @@ priv fn licm_mem2reg_func(
     let bmap = compute_block_map(code)
     let total_locals = jp.total_locals
     let tl = total_locals.to_u64()
-    let written: Vec<bool> = Vec.with_capacity<bool>(tl)
-    for _ in 0..tl { written.push(false) }
+    let written = vec_bool(tl, false)
 
     let cands: Vec<LicmMemCand> = []
     let target_ls: u64 = NO_INDEX.to_u64()

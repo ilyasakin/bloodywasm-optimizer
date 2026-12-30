@@ -898,6 +898,30 @@ pub fn instr_is_terminator(op: Instr) -> bool {
     }
 }
 
+pub fn instr_local_idx(op: Instr) -> u32 {
+    match op {
+        Instr.LocalGet { idx } | Instr.LocalSet { idx } | Instr.LocalTee { idx } => idx
+        _ => NO_INDEX
+    }
+}
+
+pub fn instr_with_local_idx(op: Instr, idx: u32) -> Instr {
+    match op {
+        Instr.LocalGet { .. } => Instr.LocalGet { idx }
+        Instr.LocalSet { .. } => Instr.LocalSet { idx }
+        Instr.LocalTee { .. } => Instr.LocalTee { idx }
+        _ => op
+    }
+}
+
+pub fn instr_ctrl_delta(op: Instr) -> i32 {
+    match op {
+        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => 1
+        Instr.End => -1
+        _ => 0
+    }
+}
+
 pub fn instr_reads_memory(op: Instr) -> bool {
     match op {
         Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }

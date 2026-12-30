@@ -15,6 +15,17 @@ namespace bloodywasm_opt
 // ============================================================================
 
 priv fn wire_op_bucket(op: Instr) -> u64 {
+    let (mb, _, _) = memarg_opcode_info(op)
+    if mb != 0xFFu8 {
+        if mb <= 0x2Bu8 { return (mb - 0x28u8).to_u64() + 23 }
+        if mb <= 0x2Du8 { return 27 }
+        if mb <= 0x2Fu8 { return 28 }
+        if mb <= 0x33u8 { return 29 }
+        if mb <= 0x35u8 { return 30 }
+        if mb <= 0x39u8 { return (mb - 0x36u8).to_u64() + 31 }
+        if mb <= 0x3Bu8 { return 35 }
+        return 36
+    }
     match op {
         Instr.Unreachable => 1
         Instr.Nop => 2
@@ -32,36 +43,12 @@ priv fn wire_op_bucket(op: Instr) -> u64 {
         Instr.ReturnCall { .. } => 14
         Instr.ReturnCallIndirect { .. } => 15
         Instr.Drop => 16
-        Instr.Select => 17
-        Instr.SelectTyped { .. } => 17
+        Instr.Select | Instr.SelectTyped { .. } => 17
         Instr.LocalGet { .. } => 18
         Instr.LocalSet { .. } => 19
         Instr.LocalTee { .. } => 20
         Instr.GlobalGet { .. } => 21
         Instr.GlobalSet { .. } => 22
-        Instr.I32Load { .. } => 23
-        Instr.I64Load { .. } => 24
-        Instr.F32Load { .. } => 25
-        Instr.F64Load { .. } => 26
-        Instr.I32Load8S { .. } => 27
-        Instr.I32Load8U { .. } => 27
-        Instr.I32Load16S { .. } => 28
-        Instr.I32Load16U { .. } => 28
-        Instr.I64Load8S { .. } => 29
-        Instr.I64Load8U { .. } => 29
-        Instr.I64Load16S { .. } => 29
-        Instr.I64Load16U { .. } => 29
-        Instr.I64Load32S { .. } => 30
-        Instr.I64Load32U { .. } => 30
-        Instr.I32Store { .. } => 31
-        Instr.I64Store { .. } => 32
-        Instr.F32Store { .. } => 33
-        Instr.F64Store { .. } => 34
-        Instr.I32Store8 { .. } => 35
-        Instr.I32Store16 { .. } => 35
-        Instr.I64Store8 { .. } => 36
-        Instr.I64Store16 { .. } => 36
-        Instr.I64Store32 { .. } => 36
         Instr.I32Const { .. } => 37
         Instr.I64Const { .. } => 38
         Instr.F32Const { .. } => 39
@@ -72,15 +59,12 @@ priv fn wire_op_bucket(op: Instr) -> u64 {
         Instr.I64Add => 44
         Instr.I64Sub => 45
         Instr.I64Mul => 46
-        Instr.F32Add => 47
-        Instr.F32Mul => 47
-        Instr.F64Add => 48
-        Instr.F64Mul => 48
+        Instr.F32Add | Instr.F32Mul => 47
+        Instr.F64Add | Instr.F64Mul => 48
         Instr.SimdOp { .. } => 49
         Instr.SimdConst { .. } => 50
         Instr.SimdLane { .. } => 51
-        Instr.SimdMem { .. } => 52
-        Instr.SimdMemLane { .. } => 52
+        Instr.SimdMem { .. } | Instr.SimdMemLane { .. } => 52
         Instr.MemoryCopy { .. } => 53
         Instr.MemoryFill { .. } => 54
         _ => 55
@@ -156,22 +140,18 @@ priv fn compute_wire_sig(f: FuncBody, num_imp: u32, n_funcs: u64) -> WireSig {
                     simhash_mix_feature(mut acc, 0x6000_0000u64 ^ v.to_u64(), 2)
                 }
             }
-            Instr.I32Load { offset, .. } => simhash_mix_feature(mut acc, 0x2000_0000u64 | offset.to_u64(), 2)
-            Instr.I64Load { offset, .. } => simhash_mix_feature(mut acc, 0x2100_0000u64 | offset.to_u64(), 2)
-            Instr.F32Load { offset, .. } => simhash_mix_feature(mut acc, 0x2200_0000u64 | offset.to_u64(), 2)
-            Instr.F64Load { offset, .. } => simhash_mix_feature(mut acc, 0x2300_0000u64 | offset.to_u64(), 2)
-            Instr.I32Load8U { offset, .. } => simhash_mix_feature(mut acc, 0x2400_0000u64 | offset.to_u64(), 1)
-            Instr.I32Load16U { offset, .. } => simhash_mix_feature(mut acc, 0x2500_0000u64 | offset.to_u64(), 1)
-            Instr.I32Store { offset, .. } => simhash_mix_feature(mut acc, 0x3000_0000u64 | offset.to_u64(), 2)
-            Instr.I64Store { offset, .. } => simhash_mix_feature(mut acc, 0x3100_0000u64 | offset.to_u64(), 2)
-            Instr.F32Store { offset, .. } => simhash_mix_feature(mut acc, 0x3200_0000u64 | offset.to_u64(), 2)
-            Instr.F64Store { offset, .. } => simhash_mix_feature(mut acc, 0x3300_0000u64 | offset.to_u64(), 2)
             Instr.SimdMem { aux_idx, .. } => {
                 if aux_idx.to_u64() < f.simd_mem.len() {
                     simhash_mix_feature(mut acc, 0x3800_0000u64 | f.simd_mem[aux_idx.to_u64()].offset.to_u64(), 2)
                 }
             }
-            _ => ()
+            _ => {
+                let (mb, _, offset) = memarg_opcode_info(op)
+                if mb != 0xFFu8 {
+                    let w: i32 = if mb <= 0x2Bu8 || (mb >= 0x36u8 && mb <= 0x39u8) { 2 } else { 1 }
+                    simhash_mix_feature(mut acc, 0x2000_0000u64 | (mb.to_u64() << 20) | offset.to_u64(), w)
+                }
+            }
         }
         prev = b
         i += stride
@@ -555,6 +535,58 @@ priv fn wire_cluster_range(
     }
 }
 
+// Overdrive v14.0: Zero-raw-cost Band 2 (>= 128) Log-Size + Type-Run + Prologue-Prefix Layout!
+// Every index in `[range_start..range_end)` is >= 128 (2-byte LEB128), so reordering costs 0 raw bytes.
+// Sorting by `(log2(code_len), type_idx, locals_len, first_6_opcode_buckets)` simultaneously:
+//   1. Turns Section 3 (`func` type indices) into long monotonic runs (massive Brotli-11 compression!).
+//   2. Stratifies functions by log2 size while placing identical-ABI + identical-prologue bodies adjacent!
+priv fn wire_band2_key(f: FuncBody) -> u64 {
+    let clen = f.code.len()
+    let lb: u64 = 0
+    let v = clen
+    while v > 1 { v = v >> 1; lb += 1 }
+    if lb > 15 { lb = 15 }
+    let pref: u64 = 0
+    let lim = if clen < 6 { clen } else { 6 }
+    for k in 0..lim {
+        pref = (pref << 6) | (wire_op_bucket(f.code[k]) & 0x3Fu64)
+    }
+    if lim < 6 { pref = pref << ((6 - lim) * 6) }
+    (lb << 60) | ((f.type_idx.to_u64() & 0xFFFFu64) << 44) | ((f.locals.len() & 0xFFu64) << 36) | pref
+}
+
+priv fn wire_cluster_band2(
+    m: Module,
+    range_start: u64,
+    range_end: u64,
+    is_cold: Vec<bool>,
+    mut perm: Vec<u32>,
+) {
+    let m_len = range_end - range_start
+    if m_len <= 2 {
+        for i in range_start..range_end { perm.push(i.to_u32()) }
+        return ()
+    }
+
+    let warm_di: Vec<u32> = []
+    let warm_key: Vec<u64> = []
+    let cold_di: Vec<u32> = []
+    let cold_key: Vec<u64> = []
+    for i in range_start..range_end {
+        let key = wire_band2_key(m.funcs[i])
+        if is_cold[i] { cold_di.push(i.to_u32()); cold_key.push(key) }
+        else { warm_di.push(i.to_u32()); warm_key.push(key) }
+    }
+    if !warm_di.is_empty() {
+        let w_ord = sort_indices_asc_u64(warm_key)
+        for i in 0..w_ord.len() { perm.push(warm_di[w_ord[i].to_u64()]) }
+    }
+    if !cold_di.is_empty() {
+        let c_ord = sort_indices_asc_u64(cold_key)
+        for i in 0..c_ord.len() { perm.push(cold_di[c_ord[i].to_u64()]) }
+    }
+}
+
 pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     // Speed levels (-O2 / -O3): Meta BOLT HFSort/C3 call-chain layout + cold-tail placement!
     if (opts.level == OptLevel.O2 || opts.level == OptLevel.O3) && !opts.optimize_for_wire {
@@ -579,9 +611,9 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
     if opts.optimize_for_wire {
         wire_cluster_range(m, num_imp, n_funcs, 0, n_funcs, is_cold, sim_thresh, boundary_min, mut perm)
     } else {
-        // Two-band 0-raw-cost SimHash clustering:
+        // Two-band 0-raw-cost wire clustering:
         //   Band 1: [0..band1_end) keeps ALL 1-byte LEB128 hot functions strictly inside < 128!
-        //   Band 2: [band1_end..n_funcs) clusters all >= 128 functions + parks cold traps at tail!
+        //   Band 2: [band1_end..n_funcs) size-stratified SimHash clustering (0 raw byte cost!)
         let band1_end: u64 = if num_imp < 128 {
             let cap = (128u32 - num_imp).to_u64()
             if cap < n_funcs { cap } else { n_funcs }
@@ -592,7 +624,7 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
             wire_cluster_range(m, num_imp, n_funcs, 0, band1_end, is_cold, sim_thresh, boundary_min, mut perm)
         }
         if band1_end < n_funcs {
-            wire_cluster_range(m, num_imp, n_funcs, band1_end, n_funcs, is_cold, sim_thresh, boundary_min, mut perm)
+            wire_cluster_band2(m, band1_end, n_funcs, is_cold, mut perm)
         }
     }
     apply_def_func_permutation(mut m, perm)

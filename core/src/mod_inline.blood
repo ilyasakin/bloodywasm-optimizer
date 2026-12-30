@@ -234,54 +234,64 @@ priv fn callee_param_rw(f: FuncBody, n_params: u32) -> (Vec<u32>, Vec<bool>) {
     (move reads, move writes)
 }
 
+// Returns `def_init[li] == true` iff non-param local `n_params + li` is GUARANTEED
+// to never be read before being written on ANY execution path of `f` (100% sound via
+// structured-CFG dominance: writes inside a non-branch-targeted Block propagate past End;
+// writes inside If/Loop or branch-targeted Blocks are scoped to their interior only!).
 priv fn callee_locals_definitely_init(f: FuncBody, n_params: u32) -> Vec<bool> {
     let n_loc = f.locals.len()
     let def_init: Vec<bool> = Vec.with_capacity<bool>(n_loc)
-    let seen_read: Vec<bool> = Vec.with_capacity<bool>(n_loc)
-    for _ in 0..n_loc {
-        def_init.push(false)
-        seen_read.push(false)
-    }
-    if n_loc == 0 || f.code.len() <= 1 {
-        return def_init
-    }
-    let body_len = f.code.len() - 1
+    let def_mask: u64 = 0u64
+    let read_uninit: u64 = 0u64
+    let mask_stk: Vec<u64> = []
+    let kind_stk: Vec<u8> = [] // 0=Block (untargeted), 1=If/Loop/targeted-Block
+    let body_len = if f.code.len() > 0 { f.code.len() - 1 } else { 0 }
     for i in 0..body_len {
-        let op = f.code[i]
-        match op {
-            // Block and Loop headers always enter unconditionally on first invocation!
-            Instr.Block { .. } => ()
-            Instr.Loop { .. } => ()
-            Instr.If { .. } => break
-            Instr.Else => break
-            Instr.End => break
-            Instr.Br { .. } => break
-            Instr.BrIf { .. } => break
-            Instr.BrTable { .. } => break
-            Instr.Return => break
-            Instr.ReturnCall { .. } => break
-            Instr.ReturnCallIndirect { .. } => break
-            Instr.Unreachable => break
+        match f.code[i] {
+            Instr.Block { .. } => { mask_stk.push(def_mask); kind_stk.push(0u8) }
+            Instr.Loop { .. } | Instr.If { .. } => { mask_stk.push(def_mask); kind_stk.push(1u8) }
+            Instr.Else => {
+                if !mask_stk.is_empty() { def_mask = mask_stk[mask_stk.len() - 1] }
+            }
+            Instr.End => {
+                if !mask_stk.is_empty() {
+                    let saved = mask_stk.pop() catch { NotFound {} => 0u64 }
+                    let kd = kind_stk.pop() catch { NotFound {} => 1u8 }
+                    if kd != 0u8 { def_mask = saved }
+                }
+            }
+            Instr.Br { depth } | Instr.BrIf { depth } => {
+                let d = depth.to_u64()
+                if d < kind_stk.len() { kind_stk[kind_stk.len() - 1 - d] = 1u8 }
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                let dd = default_depth.to_u64()
+                if dd < kind_stk.len() { kind_stk[kind_stk.len() - 1 - dd] = 1u8 }
+                let tgts = f.br_tables[table_idx.to_u64()]
+                for t in 0..tgts.len() {
+                    let d = tgts[t].to_u64()
+                    if d < kind_stk.len() { kind_stk[kind_stk.len() - 1 - d] = 1u8 }
+                }
+            }
             Instr.LocalGet { idx } => {
                 if idx >= n_params {
                     let li = (idx - n_params).to_u64()
-                    if li < n_loc { seen_read[li] = true }
+                    if li < 64u64 && (def_mask & (1u64 << li)) == 0u64 {
+                        read_uninit = read_uninit | (1u64 << li)
+                    }
                 }
             }
-            Instr.LocalSet { idx } => {
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
                 if idx >= n_params {
                     let li = (idx - n_params).to_u64()
-                    if li < n_loc && !seen_read[li] { def_init[li] = true }
-                }
-            }
-            Instr.LocalTee { idx } => {
-                if idx >= n_params {
-                    let li = (idx - n_params).to_u64()
-                    if li < n_loc && !seen_read[li] { def_init[li] = true }
+                    if li < 64u64 { def_mask = def_mask | (1u64 << li) }
                 }
             }
             _ => ()
         }
+    }
+    for li in 0..n_loc {
+        def_init.push(li < 64u64 && (read_uninit & (1u64 << li)) == 0u64)
     }
     def_init
 }
@@ -369,13 +379,13 @@ priv fn inline_eligibility_tier(
                 // Small modules (e.g. freestanding Rust/C/Zig): fold large single-use helpers (zero duplication!)
                 // Large modules: keep local indices tightly packed in 0..27 so Brotli-11 Huffman stays sharp!
                 if small_module {
-                    return if info.instr_count <= 1050 && info.n_locals <= 48 { 1 } else { 0 }
+                    return if info.instr_count <= 2500 && info.n_locals <= 96 { 1 } else { 0 }
                 }
                 return if info.instr_count <= 48 && info.n_locals <= 6 { 1 } else { 0 }
             }
             OptLevel.Os => {
                 if small_module {
-                    return if info.instr_count <= 1050 && info.n_locals <= 48 { 1 } else { 0 }
+                    return if info.instr_count <= 2500 && info.n_locals <= 96 { 1 } else { 0 }
                 }
                 return if info.instr_count <= 64 && info.n_locals <= 8 { 1 } else { 0 }
             }
@@ -787,15 +797,15 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
         let max_caller_code: u64 = match level {
             OptLevel.O2 => 14000
             OptLevel.O3 => if large_module { 16000 } else { 46000 }
-            OptLevel.Os => if small_module { 4000 } else { 1600 }
-            OptLevel.Oz => if small_module { 4000 } else { 1200 }
+            OptLevel.Os => if small_module { 8000 } else { 1600 }
+            OptLevel.Oz => if small_module { 8000 } else { 1200 }
             _ => 600
         }
         let max_caller_locals: u64 = match level {
             OptLevel.O2 => 56
             OptLevel.O3 => if large_module { 52 } else { 64 }
-            OptLevel.Os => if small_module { 116 } else { 36 }
-            OptLevel.Oz => if small_module { 116 } else { 28 }
+            OptLevel.Os => if small_module { 127 } else { 36 }
+            OptLevel.Oz => if small_module { 127 } else { 28 }
             _ => 32
         }
 
@@ -929,7 +939,8 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                                             if used_l[li] && !def_l[li] { z_inits += 1 }
                                         }
                                         let wrap_b: u64 = if info.needs_wrapper { 3 } else { 0 }
-                                        if z_inits * 4 + wrap_b > 12 {
+                                        let hdr_save: u64 = 12 + info.n_params.to_u64() * 2
+                                        if z_inits * 4 + wrap_b > hdr_save {
                                             size_ok = false
                                         }
                                     }
@@ -990,7 +1001,9 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                     let in_lp = (site_cdi_lp[site_i] >> 32) != 0u64
                     let info = infos[cdi]
                     let callee = clone_func_body(m.funcs[cdi])
-                    let fresh_cap: u64 = if level == OptLevel.Os || level == OptLevel.Oz { 120 } else { 0 }
+                    let fresh_cap: u64 = if level == OptLevel.Os || level == OptLevel.Oz {
+                        if small_module { 127 } else { 120 }
+                    } else { 0 }
                     inline_call_into_buf(
                         mut m,
                         callee,

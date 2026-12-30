@@ -17,13 +17,7 @@ priv fn pop_i_bf(mut v: Vec<Instr>) -> Instr {
 }
 
 priv fn is_bf_ctrl(op: Instr) -> bool {
-    match op {
-        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
-        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
-        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
-        | Instr.Unreachable => true
-        _ => false
-    }
+    is_control_op(op)
 }
 
 // ----------------------------------------------------------------------------
@@ -66,11 +60,9 @@ priv fn fuse_rgb_alpha_stores(mut func: FuncBody) -> bool {
             && code[i + 12] is Instr.I32Store { offset: ost, align: ast }
             && ost == o16
         {
-            push_lget(mut out, p)
-            push_lget(mut out, p)
+            push_lget2(mut out, p, p)
             out.push(Instr.I32Load { align: 0, offset: o16 })
-            push_i32c(mut out, -16777216)
-            push_tag(mut out, 3u32)
+            push_i32c_tag(mut out, -16777216, 3u32)
             out.push(Instr.I32Store { align: ast, offset: ost })
             changed = true
             i += 13
@@ -98,14 +90,11 @@ priv fn fuse_rgb_alpha_stores(mut func: FuncBody) -> bool {
             && code[i + 14] == Instr.I32Or
             && code[i + 15] is Instr.I32Store { offset: 0, align: ast }
         {
-            push_lget(mut out, b)
-            push_i32c(mut out, d)
-            push_tag(mut out, 0u32)
+            push_lget_i32c_tag(mut out, b, d, 0u32)
             push_ltee(mut out, q)
             push_lget(mut out, q)
             out.push(Instr.I32Load { align: 0, offset: 0 })
-            push_i32c(mut out, -16777216)
-            push_tag(mut out, 3u32)
+            push_i32c_tag(mut out, -16777216, 3u32)
             out.push(Instr.I32Store { align: ast, offset: 0 })
             changed = true
             i += 16
@@ -218,12 +207,10 @@ priv fn emit_4byte_from_w(
             let sh = sh0 + lane
             push_lget(mut out, w_local)
             if sh > 0 {
-                push_i64c(mut out, sh)
-                out.push(Instr.I64ShrU)
+                push_i64c_tag(mut out, sh, 23u32)
             }
             if q != p3 || (!hi_half && mask_b3) {
-                push_i64c(mut out, 255)
-                out.push(Instr.I64And)
+                push_i64c_tag(mut out, 255, 21u32)
             }
             q += if q == p0 { 2 } else { 4 }
             continue
@@ -355,23 +342,16 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
                 let body_e = le - 11
                 push_ctrl(mut fast_body, 0u32) // $done
                 push_ctrl(mut fast_body, 0u32) // $to_tail
-                push_lget(mut fast_body, idx_l)
-                push_lget(mut fast_body, end_l)
-                push_tag(mut fast_body, 18u32)
-                push_brif(mut fast_body, 0)
-                push_lget(mut fast_body, end_l)
-                push_lget(mut fast_body, idx_l)
+                push_lget2(mut fast_body, idx_l, end_l)
+                push_tag_brif(mut fast_body, 18u32, 0)
+                push_lget2(mut fast_body, end_l, idx_l)
                 push_tag(mut fast_body, 13u32)
-                push_i64c(mut fast_body, 16)
-                push_tag(mut fast_body, 16u32)
+                push_i64c_tag(mut fast_body, 16, 16u32)
                 push_brif(mut fast_body, 0)
-                push_lget(mut fast_body, end_l)
-                push_lget(mut fast_body, idx_l)
+                push_lget2(mut fast_body, end_l, idx_l)
                 push_tag(mut fast_body, 13u32)
-                push_i64c(mut fast_body, 3)
-                fast_body.push(Instr.I64And)
-                push_tag(mut fast_body, 14u32)
-                push_tag(mut fast_body, 4u32)
+                push_i64c_tag(mut fast_body, 3, 21u32)
+                push_tag2(mut fast_body, 14u32, 4u32)
                 push_brif(mut fast_body, 0)
                 // 16-byte unrolled loop (`2× i64.load align=0`: offset=0 & offset=8 -> 4× fewer branches & 2× fewer loads!)
                 push_ctrl(mut fast_body, 1u32)
@@ -382,22 +362,16 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
                     emit_4byte_from_w(code, ls + 1, body_e, p0, p1, p2, p3, w_local, false, true, mut fast_body)
                     emit_4byte_from_w(code, ls + 1, body_e, p0, p1, p2, p3, w_local, true, false, mut fast_body)
                 }
-                push_lget(mut fast_body, ptr_l)
-                push_i32c(mut fast_body, 16)
-                push_tag(mut fast_body, 0u32)
+                push_lget_i32c_tag(mut fast_body, ptr_l, 16, 0u32)
                 push_lset(mut fast_body, ptr_l)
-                push_lget(mut fast_body, idx_l)
-                push_i64c(mut fast_body, 16)
-                push_tag(mut fast_body, 12u32)
+                push_lget_i64c_tag(mut fast_body, idx_l, 16, 12u32)
                 push_ltee(mut fast_body, idx_l)
                 push_lget(mut fast_body, end_l)
                 fast_body.push(Instr.I64Eq)
                 push_brif(mut fast_body, 2) // exact multiple of 16 -> skip tail!
-                push_lget(mut fast_body, end_l)
-                push_lget(mut fast_body, idx_l)
+                push_lget2(mut fast_body, end_l, idx_l)
                 push_tag(mut fast_body, 13u32)
-                push_i64c(mut fast_body, 16)
-                push_tag(mut fast_body, 18u32)
+                push_i64c_tag(mut fast_body, 16, 18u32)
                 push_brif(mut fast_body, 0)
                 push_ctrl(mut fast_body, 4u32) // end fast16 loop
                 push_ctrl(mut fast_body, 4u32) // end $to_tail
@@ -420,17 +394,14 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
                 for k in 0..fast_body.len() {
                     let fop = fast_body[k]
                     if fop is Instr.BrTable { table_idx, default_depth } {
-                        let nti = new_br_tables.len().to_u32()
-                        new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-                        out.push(Instr.BrTable { table_idx: nti, default_depth })
+                        push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
                     } else {
                         out.push(fop)
                     }
                 }
             } else {
-                out.push(Instr.MemorySize { mem_idx: 0 })
-                push_i32c(mut out, 65536)
-                push_tag(mut out, 7u32)
+                push_tag(mut out, 25u32)
+                push_i32c_tag(mut out, 65536, 7u32)
                 push_ctrl(mut out, 2u32)
                 emit_slice_inc_br_by_nd(fast_body, 0, fast_body.len(), 0, 1, mut out, func.br_tables, mut new_br_tables)
                 push_ctrl(mut out, 3u32)
@@ -444,9 +415,7 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
 
         let op = code[pc]
         if op is Instr.BrTable { table_idx, default_depth } {
-            let nti = new_br_tables.len().to_u32()
-            new_br_tables.push(func.br_tables[table_idx.to_u64()].clone())
-            out.push(Instr.BrTable { table_idx: nti, default_depth })
+            push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
         } else {
             out.push(op)
         }
@@ -528,7 +497,7 @@ priv fn dominating_bce_func(mut func: FuncBody, num_params: u32) -> bool {
             if matched_fact {
                 let _ = pop_i_bf(mut out)
                 let _ = pop_i_bf(mut out)
-                out.push(Instr.I32Const { v: if op == Instr.I32LtU || op == Instr.I64LtU { 1 } else { 0 } })
+                push_i32c(mut out, if op == Instr.I32LtU || op == Instr.I64LtU { 1 } else { 0 })
                 changed = true
                 continue
             }
@@ -637,27 +606,19 @@ priv fn fuse_3x_rgb_i64_load8u_stores(mut func: FuncBody, num_params: u32, at: A
                 let q = i
                 while q <= st_pc {
                     if q == p0 {
-                        push_lget(mut out, w_local)
-                        push_i64c(mut out, 255)
-                        out.push(Instr.I64And)
+                        push_lget_i64c_tag(mut out, w_local, 255, 21u32)
                         q += 2
                         continue
                     }
                     if q == p1 {
-                        push_lget(mut out, w_local)
-                        push_i64c(mut out, 8)
-                        out.push(Instr.I64ShrU)
-                        push_i64c(mut out, 255)
-                        out.push(Instr.I64And)
+                        push_lget_i64c_tag(mut out, w_local, 8, 23u32)
+                        push_i64c_tag(mut out, 255, 21u32)
                         q += 4
                         continue
                     }
                     if q == p2 {
-                        push_lget(mut out, w_local)
-                        push_i64c(mut out, 16)
-                        out.push(Instr.I64ShrU)
-                        push_i64c(mut out, 255)
-                        out.push(Instr.I64And)
+                        push_lget_i64c_tag(mut out, w_local, 16, 23u32)
+                        push_i64c_tag(mut out, 255, 21u32)
                         q += 4
                         continue
                     }
@@ -724,9 +685,7 @@ priv fn narrow_extended_locals_func(mut func: FuncBody, num_params: u32) -> bool
                 let lb = lx.to_u64() * 5
                 if st5[lb + 2] == gen {
                     let _ = pop_i_bf(mut out)
-                    push_lget(mut out, st5[lb + 3])
-                    push_i32c(mut out, st5[lb + 4].to_i32())
-                    push_tag(mut out, 3u32)
+                    push_lget_i32c_tag(mut out, st5[lb + 3], st5[lb + 4].to_i32(), 3u32)
                     changed = true
                     continue
                 }
@@ -925,8 +884,7 @@ priv fn emit_fused_le_load(
         push_tag(mut out, 0u32)
         out.push(load_op)
         if is_i64_sh32 {
-            push_i64c(mut out, 32)
-            out.push(Instr.I64Shl)
+            push_i64c_tag(mut out, 32, 24u32)
         }
         return
     }
@@ -943,16 +901,14 @@ priv fn emit_fused_le_load(
     }
     push_tag(mut out, 0u32)
     push_ltee(mut out, ptr_tmp)
-    push_i32c(mut out, 3)
-    push_tag(mut out, 2u32)
+    push_i32c_tag(mut out, 3, 2u32)
     push_tag(mut out, 4u32)
     let vt = if is_i64_sh32 { ValType.I64 } else { ValType.I32 }
     out.push(Instr.If { bt: BlockType.Value { vt } })
     push_lget(mut out, ptr_tmp)
     out.push(load_op)
     if is_i64_sh32 {
-        push_i64c(mut out, 32)
-        out.push(Instr.I64Shl)
+        push_i64c_tag(mut out, 32, 24u32)
     }
     push_ctrl(mut out, 3u32)
     push_lget(mut out, base_l)
@@ -978,8 +934,7 @@ priv fn fuse_4x_le_word_ops(mut func: FuncBody, num_params: u32, speed_mode: boo
         return false
     }
 
-    let aligned_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
-    for _ in 0..tl { aligned_gen.push(0) }
+    let aligned_gen = vec_u32(tl, 0)
     let gen: u32 = 1
 
     let ptr_tmp: u32 = NO_INDEX
@@ -1027,16 +982,13 @@ priv fn fuse_4x_le_word_ops(mut func: FuncBody, num_params: u32, speed_mode: boo
                         ptr_tmp = num_params + func.locals.len().to_u32()
                         func.locals.push(ValType.I32)
                     }
-                    push_lget(mut out, base_l)
-                    push_lget(mut out, addr_l)
+                    push_lget2(mut out, base_l, addr_l)
                     push_tag(mut out, 0u32)
                     push_ltee(mut out, ptr_tmp)
-                    push_i32c(mut out, 3)
-                    push_tag(mut out, 2u32)
+                    push_i32c_tag(mut out, 3, 2u32)
                     push_tag(mut out, 4u32)
                     push_ctrl(mut out, 2u32)
-                    push_lget(mut out, ptr_tmp)
-                    push_lget(mut out, val_l)
+                    push_lget2(mut out, ptr_tmp, val_l)
                     out.push(Instr.I32Store { align: 0, offset: 0 })
                     push_ctrl(mut out, 3u32)
                     for k in 0..32u64 { out.push(code[i + k]) }
@@ -1058,31 +1010,24 @@ priv fn fuse_4x_le_word_ops(mut func: FuncBody, num_params: u32, speed_mode: boo
                         ptr_tmp = num_params + func.locals.len().to_u32()
                         func.locals.push(ValType.I32)
                     }
-                    push_lget(mut out, base_l)
-                    push_lget(mut out, addr_l)
+                    push_lget2(mut out, base_l, addr_l)
                     push_tag(mut out, 0u32)
                     push_ltee(mut out, ptr_tmp)
-                    push_i32c(mut out, 3)
-                    push_tag(mut out, 2u32)
+                    push_i32c_tag(mut out, 3, 2u32)
                     push_tag(mut out, 4u32)
-                    push_lget(mut out, ptr_tmp)
-                    push_lget(mut out, hdr_l)
+                    push_lget2(mut out, ptr_tmp, hdr_l)
                     if ld_off != 0 {
-                        push_i32c(mut out, ld_off.to_i32())
-                        push_tag(mut out, 0u32)
+                        push_i32c_tag(mut out, ld_off.to_i32(), 0u32)
                     }
                     push_tag(mut out, 1u32)
-                    push_i32c(mut out, 4)
-                    push_tag(mut out, 9u32)
+                    push_i32c_tag(mut out, 4, 9u32)
                     push_tag(mut out, 2u32)
                     push_lget(mut out, hdr_l)
                     out.push(Instr.I32Load { align: ld_al, offset: ld_off })
-                    push_lget(mut out, base_l)
-                    push_tag(mut out, 5u32)
+                    push_lget_tag(mut out, base_l, 5u32)
                     push_tag(mut out, 2u32)
                     push_ctrl(mut out, 2u32)
-                    push_lget(mut out, ptr_tmp)
-                    push_lget(mut out, val_l)
+                    push_lget2(mut out, ptr_tmp, val_l)
                     out.push(Instr.I32Store { align: 0, offset: 0 })
                     push_lget(mut out, base_l)
                     push_lset(mut out, b1_l)

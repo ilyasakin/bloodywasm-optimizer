@@ -39,12 +39,8 @@ priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
     if n < 2 {
         return false
     }
-    let end_to_open: Vec<u32> = Vec.with_capacity<u32>(n)
-    let open_has_else: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        end_to_open.push(NO_INDEX)
-        open_has_else.push(false)
-    }
+    let end_to_open = vec_u32(n, NO_INDEX)
+    let open_has_else = vec_bool(n, false)
     let open_pcs: Vec<u32> = []
     for i in 0..(n - 1) {
         match code[i] {
@@ -164,8 +160,7 @@ priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
 priv fn compute_noreturn_trap_funcs(m: Module) -> Vec<bool> {
     let n_imp = m.num_imported_funcs().to_u64()
     let total = n_imp + m.funcs.len()
-    let is_trap: Vec<bool> = Vec.with_capacity<bool>(total)
-    for _ in 0..total { is_trap.push(false) }
+    let is_trap = vec_bool(total, false)
 
     for _ in 0..6 {
         let changed = false
@@ -361,12 +356,8 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
     }
 
     let bmap = compute_block_map(code)
-    let end_to_open: Vec<u32> = Vec.with_capacity<u32>(n)
-    let open_has_else: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        end_to_open.push(NO_INDEX)
-        open_has_else.push(false)
-    }
+    let end_to_open = vec_u32(n, NO_INDEX)
+    let open_has_else = vec_bool(n, false)
     let open_pcs: Vec<u32> = []
     for i in 0..(n - 1) {
         match code[i] {
@@ -395,8 +386,7 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
     //   4 = If(bt) with else where then always traps -> Drop; Block(bt) <else> End
     //   5 = If(bt) with else where else always traps -> Drop; Block(bt) <then> End
     //   6 = If(Empty, no else) where after-end always traps -> Drop; Block(Empty) <then> End
-    let act: Vec<u8> = Vec.with_capacity<u8>(n)
-    for _ in 0..n { act.push(0) }
+    let act = vec_u8(n, 0)
     let any_act = false
 
     let cur = false
@@ -529,8 +519,7 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
     }
 
     // Forward emission pass (outermost Rule 3..6 actions skip/strip dead arms cleanly!)
-    let skip_else_from: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { skip_else_from.push(false) }
+    let skip_else_from = vec_bool(n, false)
 
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
     let i: u64 = 0
@@ -553,7 +542,7 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
         if a == 2 {
             if op is Instr.BrIf { depth } {
                 push_tag(mut out, 15u32)
-                out.push(Instr.Br { depth })
+                push_br(mut out, depth)
                 i += 1
                 continue
             }

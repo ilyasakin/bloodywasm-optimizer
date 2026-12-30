@@ -16,27 +16,10 @@ priv fn pop_p(mut v: Vec<Instr>) -> Instr {
 }
 
 priv fn is_comm_peephole_op(op: Instr) -> bool {
-    match op {
-        Instr.I32Add => true
-        Instr.I32Mul => true
-        Instr.I32And => true
-        Instr.I32Or => true
-        Instr.I32Xor => true
-        Instr.I32Eq => true
-        Instr.I32Ne => true
-        Instr.I64Add => true
-        Instr.I64Mul => true
-        Instr.I64And => true
-        Instr.I64Or => true
-        Instr.I64Xor => true
-        Instr.I64Eq => true
-        Instr.I64Ne => true
-        Instr.F32Eq => true
-        Instr.F32Ne => true
-        Instr.F64Eq => true
-        Instr.F64Ne => true
-        _ => false
-    }
+    let b = simple_opcode_byte(op)
+    b == 0x46 || b == 0x47 || b == 0x51 || b == 0x52 || b == 0x5B || b == 0x5C || b == 0x61 || b == 0x62
+        || b == 0x6A || b == 0x6C || b == 0x71 || b == 0x72 || b == 0x73
+        || b == 0x7C || b == 0x7E || b == 0x83 || b == 0x84 || b == 0x85
 }
 
 priv fn flip_any_cmp_operands(op: Instr) -> Option<Instr> {
@@ -56,119 +39,22 @@ priv fn flip_any_cmp_operands(op: Instr) -> Option<Instr> {
     }
 }
 
-// Helper: fold constant base address into load memarg offset when 100% sound
-// (base + offset <= u32::MAX, so 64-bit unsigned memarg addition matches exactly)
-// and strictly size-optimal (unsigned LEB128 <= signed LEB128 for all non-negative values).
+// Helper: fold constant base address into load/store memarg offset when 100% sound
+// (base + offset <= u32::MAX, so 64-bit unsigned memarg addition matches exactly).
 priv fn try_fold_load_const_addr(base: i32, load_op: Instr) -> Option<Instr> {
-    if base == 0 {
-        return .None
-    }
-    let bu = base.to_u32().to_u64()
-    match load_op {
-        Instr.I32Load { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.F32Load { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.F32Load { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.F64Load { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.F64Load { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I32Load8S { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load8S { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I32Load8U { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load8U { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I32Load16S { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load16S { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I32Load16U { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Load16U { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load8S { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load8S { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load8U { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load8U { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load16S { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load16S { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load16U { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load16U { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load32S { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load32S { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Load32U { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Load32U { align, offset: addr.to_u32() }) } else { .None }
-        }
-        _ => .None
-    }
+    if base == 0 { return .None }
+    let (b, _, offset) = memarg_opcode_info(load_op)
+    if b < 0x28 || b > 0x35 { return .None }
+    let addr = base.to_u32().to_u64() + offset.to_u64()
+    if addr <= 0xFFFF_FFFF { instr_with_memarg_offset(load_op, addr.to_u32()) } else { .None }
 }
 
 priv fn try_fold_store_const_addr(base: i32, store_op: Instr) -> Option<Instr> {
-    if base == 0 {
-        return .None
-    }
-    let bu = base.to_u32().to_u64()
-    match store_op {
-        Instr.I32Store { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Store { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Store { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.F32Store { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.F32Store { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.F64Store { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.F64Store { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I32Store8 { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Store8 { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I32Store16 { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I32Store16 { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Store8 { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store8 { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Store16 { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store16 { align, offset: addr.to_u32() }) } else { .None }
-        }
-        Instr.I64Store32 { align, offset } => {
-            let addr = bu + offset.to_u64()
-            if addr <= 0xFFFF_FFFF { .Some(Instr.I64Store32 { align, offset: addr.to_u32() }) } else { .None }
-        }
-        _ => .None
-    }
+    if base == 0 { return .None }
+    let (b, _, offset) = memarg_opcode_info(store_op)
+    if b < 0x36 || b > 0x3E { return .None }
+    let addr = base.to_u32().to_u64() + offset.to_u64()
+    if addr <= 0xFFFF_FFFF { instr_with_memarg_offset(store_op, addr.to_u32()) } else { .None }
 }
 
 // Helper: drop the top value on `out` cleanly (peeling pure leaf immediately).
@@ -253,7 +139,7 @@ priv fn push_peephole(mut out: Vec<Instr>, op: Instr, bb_start: u64, size_mode: 
             if out[out.len() - 1] is Instr.I32Const { v } {
                 let _ = pop_p(mut out)
                 if v != 0 {
-                    out.push(Instr.Br { depth })
+                    push_br(mut out, depth)
                 }
                 return true
             }
@@ -1710,8 +1596,7 @@ priv fn lower_div_rem_const_func(mut func: FuncBody) -> bool {
                     out.push(Instr.I64ExtendI32U)
                     push_i64c(mut out, mul_by.to_u64().to_i64())
                     out.push(Instr.I64Mul)
-                    push_i64c(mut out, (32 + sh).to_i64())
-                    out.push(Instr.I64ShrU)
+                    push_i64c_tag(mut out, (32 + sh).to_i64(), 23u32)
                     push_tag(mut out, 11u32)
                     changed = true
                     i += 2

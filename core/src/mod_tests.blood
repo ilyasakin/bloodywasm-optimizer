@@ -1612,3 +1612,63 @@ test "mod v12 static global scalarization promotes non-escaping slots and reject
     m_ov.exports.push(ExportEntry { name: "ov", kind: ExportKind.Func, index: 0 })
     assert !pass_ip_souper_and_global_scalarize(mut m_ov, OptLevel.O3)
 }
+
+test "mod v14 structured-cfg def_init allows in-loop fold without zero-init while guarding br-skipped writes" {
+    // Part A: Local 1 is written AFTER an early-exit br_if inside a Block, and ONLY read after that write!
+    // Structured-CFG def_init proves local 1 is NEVER read uninitialized -> inlines into loop with 0 zero-inits!
+    let m1 = empty_test_module()
+    m1.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m1.funcs.push(make_func(0, [ValType.I32], [
+        Instr.Block { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.I32Eqz, Instr.BrIf { depth: 0 },
+            Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 3 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+            Instr.LocalGet { idx: 1 }, Instr.Return,
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    m1.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.LocalTee { idx: 0 },
+            Instr.I32Const { v: 10 }, Instr.I32LtS, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    m1.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+    assert pass_inlining(mut m1, OptLevel.Oz)
+    assert m1.funcs.len() == 1
+    let z1: u32 = 0
+    for pc in 1..m1.funcs[0].code.len() {
+        if m1.funcs[0].code[pc - 1] == (Instr.I32Const { v: 0 }) && (m1.funcs[0].code[pc] is Instr.LocalSet { .. }) {
+            z1 += 1
+        }
+    }
+    assert z1 == 0
+
+    // Part B (NEGATIVE SOUNDNESS): Local 1 is written AFTER br_if inside a Block, then READ AFTER the Block!
+    // Because br_if can skip the write, structured-CFG def_init MUST mark local 1 uninit and emit zero-init in loop!
+    let m2 = empty_test_module()
+    m2.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m2.funcs.push(make_func(0, [ValType.I32], [
+        Instr.Block { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.I32Eqz, Instr.BrIf { depth: 0 },
+            Instr.I32Const { v: 7 }, Instr.LocalSet { idx: 1 },
+        Instr.End,
+        Instr.LocalGet { idx: 1 }, Instr.End
+    ]))
+    m2.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.LocalTee { idx: 0 },
+            Instr.I32Const { v: 10 }, Instr.I32LtS, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    m2.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+    assert pass_inlining(mut m2, OptLevel.Oz)
+    let z2: u32 = 0
+    for pc in 1..m2.funcs[0].code.len() {
+        if m2.funcs[0].code[pc - 1] == (Instr.I32Const { v: 0 }) && (m2.funcs[0].code[pc] is Instr.LocalSet { .. }) {
+            z2 += 1
+        }
+    }
+    assert z2 == 1
+}
