@@ -314,16 +314,18 @@ priv fn build_pgo_branch_code(gb: u32) -> Vec<Instr> {
     code
 }
 
-priv fn push_i32_store_const(mut code: Vec<Instr>, off: u32, val: i32) {
+priv fn push_i32_store_val(mut code: Vec<Instr>, off: u32, is_global: bool, val: i32) {
     push_lget(mut code, 0)
-    push_i32c(mut code, val)
-    code.push(Instr.I32Store { align: 2, offset: off })
+    if is_global { push_gget(mut code, val.to_u32()) } else { push_i32c(mut code, val) }
+    push_mem(mut code, 1u32, 2u32, off)
+}
+
+priv fn push_i32_store_const(mut code: Vec<Instr>, off: u32, val: i32) {
+    push_i32_store_val(mut code, off, false, val)
 }
 
 priv fn push_i32_store_global(mut code: Vec<Instr>, off: u32, gidx: u32) {
-    push_lget(mut code, 0)
-    push_gget(mut code, gidx)
-    code.push(Instr.I32Store { align: 2, offset: off })
+    push_i32_store_val(mut code, off, true, gidx.to_i32())
 }
 
 priv fn emit_top2_flush_stores(mut ptr_code: Vec<Instr>, base_off: u64, sites: Vec<u64>, gbase: u32) {

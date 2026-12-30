@@ -61,20 +61,12 @@ priv fn sra_is_free_export_name(name: str) -> bool {
 priv fn identify_alloc_free(m: Module) -> (Vec<u8>, Vec<u8>) {
     let n = m.funcs.len()
     let num_imp = m.num_imported_funcs()
-    let alloc_k: Vec<u8> = Vec.with_capacity<u8>(n)
-    let free_k: Vec<u8> = Vec.with_capacity<u8>(n)
-    let has_grow: Vec<bool> = Vec.with_capacity<bool>(n)
-    let has_loop: Vec<bool> = Vec.with_capacity<bool>(n)
-    let has_write: Vec<bool> = Vec.with_capacity<bool>(n)
-    let writes_exp_g: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n {
-        alloc_k.push(0)
-        free_k.push(0)
-        has_grow.push(false)
-        has_loop.push(false)
-        has_write.push(false)
-        writes_exp_g.push(false)
-    }
+    let alloc_k = mod_vec_u8(n, 0)
+    let free_k = mod_vec_u8(n, 0)
+    let has_grow = mod_vec_bool(n, false)
+    let has_loop = mod_vec_bool(n, false)
+    let has_write = mod_vec_bool(n, false)
+    let writes_exp_g = mod_vec_bool(n, false)
 
     for di in 0..n {
         let code = m.funcs[di].code
@@ -90,9 +82,8 @@ priv fn identify_alloc_free(m: Module) -> (Vec<u8>, Vec<u8>) {
     }
 
     // Export-name hints (always verified against exact Wasm signature!)
-    let exp_alloc: Vec<bool> = Vec.with_capacity<bool>(n)
-    let exp_free: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { exp_alloc.push(false); exp_free.push(false) }
+    let exp_alloc = mod_vec_bool(n, false)
+    let exp_free = mod_vec_bool(n, false)
     for ei in 0..m.exports.len() {
         let ex = m.exports[ei]
         if ex.kind == ExportKind.Func && ex.index >= num_imp {
@@ -183,8 +174,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
     if total_locs + 8 > 112 { return false }
 
     // Count total LocalSet/LocalTee per local in this function so we only pick single-def locals
-    let set_cnt: Vec<u32> = Vec.with_capacity<u32>(total_locs)
-    for _ in 0..total_locs { set_cnt.push(0) }
+    let set_cnt = mod_vec_u32(total_locs, 0)
     for pc in 0..clen {
         match f_code[pc] {
             Instr.LocalSet { idx } => { if idx.to_u64() < total_locs { set_cnt[idx.to_u64()] = set_cnt[idx.to_u64()] + 1 } }
@@ -227,7 +217,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
 
             // Verify zero uses of `p_loc` BEFORE `alloc_start`
             let used_before = for k in 0..alloc_start {
-                if f_code[k] == (Instr.LocalGet { idx: p_loc }) { break true }
+                if eq_lget(f_code[k], p_loc) { break true }
             } else {
                 false
             }
@@ -268,7 +258,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                     _ => ()
                 }
 
-                if op == (Instr.LocalGet { idx: p_loc }) {
+                if eq_lget(op, p_loc) {
                     // Check 1: `LocalGet p; Call $free` (1-arg free)
                     if q + 1 < clen {
                         if f_code[q + 1] is Instr.Call { func_idx: fidx } {
@@ -283,7 +273,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                         }
                     }
                     // Check 2: `LocalGet p; I32Const K; Call $free` (2-arg free)
-                    if q + 2 < clen && f_code[q + 1] == (Instr.I32Const { v: alloc_size.to_i32() }) {
+                    if q + 2 < clen && eq_i32c(f_code[q + 1], alloc_size.to_i32()) {
                         if f_code[q + 2] is Instr.Call { func_idx: fidx } {
                             if fidx >= num_imp {
                                 let fdi = (fidx - num_imp).to_u64()
@@ -297,8 +287,8 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                     }
                     // Check 3: `LocalGet p; I32Const 0; I32Const K; MemoryFill`
                     if q + 3 < clen && !zero_filled && sl_ow.is_empty()
-                        && f_code[q + 1] == (Instr.I32Const { v: 0 })
-                        && f_code[q + 2] == (Instr.I32Const { v: alloc_size.to_i32() })
+                        && eq_i32c(f_code[q + 1], 0)
+                        && eq_i32c(f_code[q + 2], alloc_size.to_i32())
                         && (f_code[q + 3] is Instr.MemoryFill { .. })
                     {
                         fill_start = q
@@ -328,7 +318,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                     let matched_st = false
                     while sq < clen {
                         let sop = f_code[sq]
-                        if sop == (Instr.LocalGet { idx: p_loc }) { break }
+                        if eq_lget(sop, p_loc) { break }
                         if sra_store_spec(sop) is .Some((vt, off, w)) {
                             if stk_h == 2 && off.to_u64() + w.to_u64() <= alloc_size {
                                 if sra_find_or_add_slot(mut sl_ow, mut sl_ml, off, w, vt, true, zero_filled) is .Some(si) {
@@ -361,7 +351,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
 
             // Verify zero uses of `p_loc` AFTER `free_end` anywhere in the function
             let used_after = for k in free_end..clen {
-                if f_code[k] == (Instr.LocalGet { idx: p_loc }) { break true }
+                if eq_lget(f_code[k], p_loc) { break true }
             } else {
                 false
             }

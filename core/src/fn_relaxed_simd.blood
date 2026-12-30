@@ -16,9 +16,10 @@ priv fn is_pure_v128_leaf(op: Instr) -> bool {
     (op is Instr.LocalGet { .. }) || (op is Instr.SimdConst { sub: SIMD_V128_CONST, .. })
 }
 
-// Returns length (1 or 2) of a simple `(0 -> 1)` v128 operand ending at `out[ol - 1]`:
+// Returns length (1, 2, or 4) of a simple `(0 -> 1)` v128 operand ending at `out[ol - 1]`:
 //   - len 1: `LocalGet`, `v128.const`
 //   - len 2: `<LocalGet|I32Const>; v128.load` or `<LocalGet|const>; *.splat`
+//   - len 4: `<LocalGet|I32Const>; <LocalGet|I32Const>; i32.add; v128.load`
 priv fn v128_c_operand_len(out: Vec<Instr>, ol: u64) -> u64 {
     if ol >= 1 && is_pure_v128_leaf(out[ol - 1]) { return 1 }
     if ol >= 2 {
@@ -32,6 +33,14 @@ priv fn v128_c_operand_len(out: Vec<Instr>, ol: u64) -> u64 {
         if is_expr_leaf(p0) && p1 is Instr.SimdOp { sub } && sub >= 15u32 && sub <= 20u32 {
             return 2
         }
+    }
+    if ol >= 4
+        && ((out[ol - 4] is Instr.LocalGet { .. }) || (out[ol - 4] is Instr.I32Const { .. }))
+        && ((out[ol - 3] is Instr.LocalGet { .. }) || (out[ol - 3] is Instr.I32Const { .. }))
+        && (out[ol - 2] is Instr.I32Add)
+        && out[ol - 1] is Instr.SimdMem { sub: 0, .. }
+    {
+        return 4
     }
     0
 }

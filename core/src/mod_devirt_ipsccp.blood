@@ -67,8 +67,7 @@ priv fn build_closed_table_slots(m: Module) -> (Vec<bool>, Vec<Vec<u32>>) {
             // Cap static table reconstruction to 8192 slots to prevent huge allocations on sparse tables
             if def_t.elem_type == ValType.FuncRef && def_t.limits.min <= 8192 {
                 is_closed.push(true)
-                let s: Vec<u32> = Vec.with_capacity<u32>(def_t.limits.min.to_u64())
-                for _ in 0..def_t.limits.min { s.push(NO_INDEX) }
+                let s = mod_vec_u32(def_t.limits.min.to_u64(), NO_INDEX)
                 slots_all.push(move s)
             } else {
                 is_closed.push(false)
@@ -167,6 +166,30 @@ priv fn lookup_pgo_icp(pgo: PgoProfile, func_idx: u32, site_ord: u32) -> Option<
     .None
 }
 
+priv fn devirt_resolve_slot(m: Module, tbl: Vec<u32>, slot: u64, want_ft: FuncType) -> u32 {
+    if slot >= tbl.len() { return NO_INDEX }
+    let tgt = tbl[slot]
+    if tgt == NO_INDEX { return NO_INDEX }
+    if m.func_type_idx(tgt) is .Some(tt_idx) {
+        if tt_idx.to_u64() < m.types.len() && func_type_eq(want_ft, m.types[tt_idx.to_u64()]) {
+            return tgt
+        }
+    }
+    NO_INDEX
+}
+
+priv fn devirt_const_ci_target(m: Module, is_closed: Vec<bool>, slots_all: Vec<Vec<u32>>, prev_op: Instr, ci_op: Instr) -> u32 {
+    if ci_op is Instr.CallIndirect { type_idx, table_idx } {
+        let ti = table_idx.to_u64()
+        if ti < is_closed.len() && is_closed[ti] && type_idx.to_u64() < m.types.len() {
+            if prev_op is Instr.I32Const { v } {
+                return devirt_resolve_slot(m, slots_all[ti], v.to_u32().to_u64(), m.types[type_idx.to_u64()])
+            }
+        }
+    }
+    NO_INDEX
+}
+
 priv fn devirt_tables_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
     if m.tables.is_empty() {
         return false
@@ -189,57 +212,20 @@ priv fn devirt_tables_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bo
         let code = m.funcs[fi].code
         let clen = code.len()
         let hits = for pc in 1..clen {
-            if code[pc] is Instr.CallIndirect { type_idx, table_idx } {
-                let ti = table_idx.to_u64()
-                if ti < is_closed.len() && is_closed[ti] {
-                    if code[pc - 1] is Instr.I32Const { v } {
-                        let slot = v.to_u32().to_u64()
-                        if slot < slots_all[ti].len() {
-                            let target = slots_all[ti][slot]
-                            if target != NO_INDEX {
-                                if m.func_type_idx(target) is .Some(tt_idx) {
-                                    if type_idx.to_u64() < m.types.len() && tt_idx.to_u64() < m.types.len() {
-                                        if func_type_eq(m.types[type_idx.to_u64()], m.types[tt_idx.to_u64()]) {
-                                            break true
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            false
-        }
+            if devirt_const_ci_target(m, is_closed, slots_all, code[pc - 1], code[pc]) != NO_INDEX { break true }
+        } else { false }
         if !hits { continue }
 
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let pc: u64 = 0
         while pc < clen {
             if pc + 1 < clen {
-                if code[pc + 1] is Instr.CallIndirect { type_idx, table_idx } {
-                    let ti = table_idx.to_u64()
-                    if ti < is_closed.len() && is_closed[ti] {
-                        if code[pc] is Instr.I32Const { v } {
-                            let slot = v.to_u32().to_u64()
-                            if slot < slots_all[ti].len() {
-                                let target = slots_all[ti][slot]
-                                if target != NO_INDEX {
-                                    if m.func_type_idx(target) is .Some(tt_idx) {
-                                        if type_idx.to_u64() < m.types.len() && tt_idx.to_u64() < m.types.len() {
-                                            if func_type_eq(m.types[type_idx.to_u64()], m.types[tt_idx.to_u64()]) {
-                                                push_call(mut new_code, target)
-                                                pc += 2
-                                                changed = true
-                                                continue
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let target = devirt_const_ci_target(m, is_closed, slots_all, code[pc], code[pc + 1])
+                if target != NO_INDEX {
+                    push_call(mut new_code, target)
+                    pc += 2
+                    changed = true
+                    continue
                 }
             }
             new_code.push(code[pc])
@@ -299,48 +285,27 @@ priv fn devirt_tables_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bo
                             let slot1: u32 = NO_INDEX
                             let tgt1: u32 = NO_INDEX
 
-                            // JIT-cost-gated PGO top-1..2 runtime targets (>= 256 hits, >= 50% top1, caller budget OK!)
                             if has_pgo_icp && orig_di != NO_INDEX && my_ord != NO_INDEX {
                                 if lookup_pgo_icp(pgo, orig_di, my_ord) is .Some(ps) {
                                     if jit_allow_icp(caller_jit, ps.top1_hits.to_u32(), ps.total_hits.to_u32(), large_mod) {
-                                        let s0 = ps.top1_slot.to_u64()
-                                        if s0 < tbl.len() && tbl[s0] != NO_INDEX {
-                                            if m.func_type_idx(tbl[s0]) is .Some(tt0) {
-                                                if tt0.to_u64() < m.types.len() && func_type_eq(ft, m.types[tt0.to_u64()]) {
-                                                    slot0 = ps.top1_slot
-                                                    tgt0 = tbl[s0]
-                                                }
-                                            }
-                                        }
+                                        let t0 = devirt_resolve_slot(m, tbl, ps.top1_slot.to_u64(), ft)
+                                        if t0 != NO_INDEX { slot0 = ps.top1_slot; tgt0 = t0 }
                                         if tgt0 != NO_INDEX && ps.top2_hits * 4u64 >= ps.total_hits && ps.top2_slot != ps.top1_slot {
-                                            let s1 = ps.top2_slot.to_u64()
-                                            if s1 < tbl.len() && tbl[s1] != NO_INDEX {
-                                                if m.func_type_idx(tbl[s1]) is .Some(tt1) {
-                                                    if tt1.to_u64() < m.types.len() && func_type_eq(ft, m.types[tt1.to_u64()]) {
-                                                        slot1 = ps.top2_slot
-                                                        tgt1 = tbl[s1]
-                                                    }
-                                                }
-                                            }
+                                            let t1 = devirt_resolve_slot(m, tbl, ps.top2_slot.to_u64(), ft)
+                                            if t1 != NO_INDEX { slot1 = ps.top2_slot; tgt1 = t1 }
                                         }
                                     }
                                 }
                             }
 
-                            // Otherwise static closed-table monomorphic 1-target ICP in -O3
-                            // (polymorphic Top-1..2 ICP above is driven by exact PGO runtime hotness!)
                             if tgt0 == NO_INDEX && level == OptLevel.O3 {
                                 let mc: u32 = 0
                                 for s in 0..tbl.len() {
-                                    let tgt = tbl[s]
+                                    let tgt = devirt_resolve_slot(m, tbl, s, ft)
                                     if tgt != NO_INDEX {
-                                        if m.func_type_idx(tgt) is .Some(tt_idx) {
-                                            if tt_idx.to_u64() < m.types.len() && func_type_eq(ft, m.types[tt_idx.to_u64()]) {
-                                                if mc == 0 { slot0 = s.to_u32(); tgt0 = tgt }
-                                                mc += 1
-                                                if mc > 1 { tgt0 = NO_INDEX; break }
-                                            }
-                                        }
+                                        if mc == 0 { slot0 = s.to_u32(); tgt0 = tgt }
+                                        mc += 1
+                                        if mc > 1 { tgt0 = NO_INDEX; break }
                                     }
                                 }
                             }
@@ -629,8 +594,8 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
         let code = m.funcs[fi].code
         let clen = code.len()
         let replace_op: Vec<Instr> = Vec.with_capacity<Instr>(clen)
-        let replace_flag: Vec<u8> = Vec.with_capacity<u8>(clen)
-        for _ in 0..clen { replace_op.push(Instr.Nop); replace_flag.push(0) }
+        let replace_flag = mod_vec_u8(clen, 0)
+        for _ in 0..clen { replace_op.push(Instr.Nop) }
 
         let fn_changed = false
         let min_safe_pc: u64 = 0
@@ -830,12 +795,8 @@ priv fn specialize_hot_loop_const_calls_pgo(mut m: Module, pgo: PgoProfile) -> b
 
     // Select up to `max_clones` highest-impact specializations (1 per callee_di!)
     let ord = sort_indices_desc_u64(sc_score)
-    let callee_spec_ci: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-    let callee_new_idx: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-    for _ in 0..n_funcs {
-        callee_spec_ci.push(NO_INDEX)
-        callee_new_idx.push(NO_INDEX)
-    }
+    let callee_spec_ci = mod_vec_u32(n_funcs, NO_INDEX)
+    let callee_new_idx = mod_vec_u32(n_funcs, NO_INDEX)
 
     let n_chosen: u64 = 0
     for oi in 0..ord.len() {
@@ -881,8 +842,7 @@ priv fn specialize_hot_loop_const_calls_pgo(mut m: Module, pgo: PgoProfile) -> b
         let code = m.funcs[fi].code
         let clen = code.len()
         // new_target: NO_INDEX=keep, 0xFFFF_FFFE=delete, else Call{new_target}
-        let new_target: Vec<u32> = Vec.with_capacity<u32>(clen)
-        for _ in 0..clen { new_target.push(NO_INDEX) }
+        let new_target = mod_vec_u32(clen, NO_INDEX)
         let fn_ch = false
         let min_safe: u64 = 0
         for pc in 0..clen {

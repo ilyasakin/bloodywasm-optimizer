@@ -74,26 +74,6 @@ priv fn unpack_callee_info(a: u64, b: u64) -> CalleeInfo {
 // Per-parameter substitution mode stored in flat `sub_mode: Vec<u8>` + `sub_op: Vec<Instr>`
 // (eliminates `Vec<ParamSub>` and nested `Vec<InlineSite>` drop glue!):
 //   0 = STACK, 1 = DEAD, 2 = SUBST
-priv fn compute_trap_funcs(m: Module) -> Vec<bool> {
-    let n = m.funcs.len()
-    let is_trap: Vec<bool> = Vec.with_capacity<bool>(n)
-    for di in 0..n {
-        let code = m.funcs[di].code
-        let clen = code.len()
-        if clen < 2 || !(code[clen - 1] is Instr.End) || !(code[clen - 2] is Instr.Unreachable) {
-            is_trap.push(false)
-            continue
-        }
-        let has_ret = for pc in 0..(clen - 1) {
-            if code[pc] is Instr.Return { break true }
-        } else {
-            false
-        }
-        is_trap.push(!has_ret)
-    }
-    is_trap
-}
-
 priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bool>) -> CalleeInfo {
     let f = m.funcs[def_i]
     let self_idx = num_imp + def_i.to_u32()
@@ -208,7 +188,7 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
     let direct_stack_params = false
     if n_params >= 1 && n_params <= 4 && !needs_wrapper && eff_body_len >= n_params.to_u64() {
         let ok = for p in 0..n_params {
-            if f.code[p.to_u64()] != (Instr.LocalGet { idx: p }) {
+            if !eq_lget(f.code[p.to_u64()], p) {
                 break false
             }
         } else {
@@ -662,11 +642,9 @@ priv fn inline_call_into_buf(
     let n_locals = info.n_locals
     let total_callee_locals = n_params + n_locals
 
-    let loc_map: Vec<u32> = Vec.with_capacity<u32>(total_callee_locals.to_u64())
-    for _ in 0..total_callee_locals { loc_map.push(NO_INDEX) }
+    let loc_map = mod_vec_u32(total_callee_locals.to_u64(), NO_INDEX)
 
-    let used_in_site: Vec<bool> = Vec.with_capacity<bool>(sp.pool.len() + 8)
-    for _ in 0..sp.pool.len() { used_in_site.push(false) }
+    let used_in_site = mod_vec_bool(sp.pool.len(), false)
 
     let start_pc: u64 = 0
     if info.direct_stack_params {
@@ -777,12 +755,8 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
         let pinned = compute_pinned_funcs(m)
         let is_trap_func = compute_trap_funcs(m)
 
-        let call_counts: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-        let called_in_loop: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
-        for _ in 0..n_funcs {
-            call_counts.push(0)
-            called_in_loop.push(false)
-        }
+        let call_counts = mod_vec_u32(n_funcs, 0)
+        let called_in_loop = mod_vec_bool(n_funcs, false)
         let scan_loops: Vec<bool> = []
         for fi in 0..n_funcs {
             let code = m.funcs[fi].code
@@ -855,6 +829,13 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
             _ => 32
         }
 
+        let site_pc: Vec<u64> = []
+        let site_cdi_lp: Vec<u64> = [] // (in_loop << 32) | cdi
+        let site_sub_base: Vec<u64> = []
+        let sub_mode: Vec<u8> = []
+        let sub_op: Vec<Instr> = []
+        let block_is_loop: Vec<bool> = []
+
         for caller_di in 0..n_funcs {
             if elig_tier[caller_di] != 0 {
                 continue
@@ -904,14 +885,9 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
             // Pass 1: Plan all inline sites & mark deleted pure/substituted arg pushes.
             // Because sequential inline sites REUSE the scratch local pool, local count grows
             // only by `max(site_scratch)` rather than `sum(site_scratch)`!
-            let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
-            for _ in 0..clen { delete_mask.push(false) }
-            let site_pc: Vec<u64> = []
-            let site_cdi_lp: Vec<u64> = [] // (in_loop << 32) | cdi
-            let site_sub_base: Vec<u64> = []
-            let sub_mode: Vec<u8> = []
-            let sub_op: Vec<Instr> = []
-            let block_is_loop: Vec<bool> = []
+            let delete_mask = mod_vec_bool(clen, false)
+            site_pc.clear(); site_cdi_lp.clear(); site_sub_base.clear()
+            sub_mode.clear(); sub_op.clear(); block_is_loop.clear()
             let loop_depth: u32 = 0
             let min_safe_pc: u64 = 0
 

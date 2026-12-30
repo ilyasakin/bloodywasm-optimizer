@@ -700,9 +700,8 @@ priv fn run_static_global_scalarize(mut m: Module, size_mode: bool) -> bool {
         let code = m.funcs[fi].code
         let clen = code.len()
         if clen < 2 { continue }
-        let act: Vec<u8> = Vec.with_capacity<u8>(clen)
-        let act_sid: Vec<u32> = Vec.with_capacity<u32>(clen)
-        for _ in 0..clen { act.push(0u8); act_sid.push(0u32) }
+        let act = mod_vec_u8(clen, 0u8)
+        let act_sid = mod_vec_u32(clen, 0u32)
         let fn_ch = false
 
         for pc in 0..clen {

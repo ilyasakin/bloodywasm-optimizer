@@ -53,26 +53,6 @@ priv fn tsp_hash4(a: u32, b: u32, c: u32, d: u32) -> u32 {
     h ^ (h >> 16)
 }
 
-priv fn wire_detect_cold_funcs(m: Module) -> Vec<bool> {
-    let n = m.funcs.len()
-    let cold: Vec<bool> = Vec.with_capacity<bool>(n)
-    for di in 0..n {
-        let code = m.funcs[di].code
-        let clen = code.len()
-        if clen < 2 || !(code[clen - 1] is Instr.End) || !(code[clen - 2] is Instr.Unreachable) {
-            cold.push(false)
-            continue
-        }
-        let has_ret = for pc in 0..(clen - 1) {
-            if code[pc] is Instr.Return { break true }
-        } else {
-            false
-        }
-        cold.push(!has_ret)
-    }
-    cold
-}
-
 priv fn apply_def_func_permutation(mut m: Module, perm: Vec<u32>) -> bool {
     let n_funcs = m.funcs.len()
     let is_ident = for i in 0..n_funcs {
@@ -103,7 +83,7 @@ pub fn run_hfsort_c3_layout_pgo(mut m: Module, pgo: PgoProfile) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs <= 2 { return false }
     let num_imp = m.num_imported_funcs()
-    let is_cold = wire_detect_cold_funcs(m)
+    let is_cold = compute_trap_funcs(m)
     let has_pgo = !pgo.func_counts.is_empty()
 
     let sizes: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
@@ -332,14 +312,9 @@ priv fn wire_cluster_tsp(
         }
 
         // Flat intrusive linked-list inverted index over 16,384 4-gram buckets
-        let head: Vec<u32> = Vec.with_capacity<u32>(TSP_BUCKETS)
-        let b_cnt: Vec<u8> = Vec.with_capacity<u8>(TSP_BUCKETS)
-        let seen_stamp: Vec<u32> = Vec.with_capacity<u32>(TSP_BUCKETS)
-        for _ in 0..TSP_BUCKETS {
-            head.push(NO_INDEX)
-            b_cnt.push(0u8)
-            seen_stamp.push(0u32)
-        }
+        let head = mod_vec_u32(TSP_BUCKETS, NO_INDEX)
+        let b_cnt = mod_vec_u8(TSP_BUCKETS, 0u8)
+        let seen_stamp = mod_vec_u32(TSP_BUCKETS, 0u32)
         let ent_fn: Vec<u32> = Vec.with_capacity<u32>(w_len * 32)
         let ent_next: Vec<u32> = Vec.with_capacity<u32>(w_len * 32)
         let fn_g_off: Vec<u32> = Vec.with_capacity<u32>(w_len)
@@ -404,9 +379,8 @@ priv fn wire_cluster_tsp(
         }
 
         // Greedy Nearest-Neighbor Jaccard TSP walk
-        let visited: Vec<bool> = Vec.with_capacity<bool>(w_len)
-        let ov_cnt: Vec<u32> = Vec.with_capacity<u32>(w_len)
-        for _ in 0..w_len { visited.push(false); ov_cnt.push(0u32) }
+        let visited = mod_vec_bool(w_len, false)
+        let ov_cnt = mod_vec_u32(w_len, 0u32)
         let touched: Vec<u32> = []
 
         let cur: u64 = 0
@@ -609,7 +583,7 @@ pub fn pass_wire_cluster(mut m: Module, opts: OptOptions) -> bool {
         return false
     }
     let num_imp = m.num_imported_funcs()
-    let is_cold = wire_detect_cold_funcs(m)
+    let is_cold = compute_trap_funcs(m)
     let perm: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
 
     if opts.optimize_for_wire {

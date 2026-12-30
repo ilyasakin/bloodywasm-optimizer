@@ -2396,7 +2396,7 @@ test "overdrive_v8_scev_simd_brtable" {
         Instr.I32Store { align: 2, offset: 12 }
         Instr.End
     ])
-    assert pass_loop_sroa_and_simd(mut m_slp, OptLevel.O3)
+    assert pass_tree_slp_vectorize(mut m_slp, OptLevel.O3)
     assert m_slp.funcs[0].code.len() == 5
     assert m_slp.funcs[0].code[2] == (Instr.SimdOp { sub: SIMD_I32X4_SPLAT })
 
@@ -2441,12 +2441,12 @@ test "overdrive_v9_simd_and_bpgo_v2" {
         Instr.End,
         Instr.End,
     ])
-    assert pass_loop_sroa_and_simd(mut m_zip, OptLevel.O3)
+    assert pass_vplan_auto_simd(mut m_zip, OptLevel.O3, false)
     let has_f32x4_add = for op in m_zip.funcs[0].code {
         if op == (Instr.SimdOp { sub: SIMD_F32X4_ADD }) { break true }
     } else { false }
     assert has_f32x4_add
-    assert !pass_loop_sroa_and_simd(mut m_zip, OptLevel.O3)
+    assert !pass_vplan_auto_simd(mut m_zip, OptLevel.O3, false)
 
     // 2. 2-Array 16-Byte `i8x16` Byte Transform (`dst[i] = src[i] ^ 0x5A`)!
     let m_bmap = make_test_module([ValType.I32, ValType.I32, ValType.I64], [], [], [
@@ -2464,7 +2464,7 @@ test "overdrive_v9_simd_and_bpgo_v2" {
         Instr.End,
         Instr.End,
     ])
-    assert pass_loop_sroa_and_simd(mut m_bmap, OptLevel.O3)
+    assert pass_vplan_auto_simd(mut m_bmap, OptLevel.O3, false)
     let has_v128_xor = for op in m_bmap.funcs[0].code {
         if op == (Instr.SimdOp { sub: SIMD_V128_XOR }) { break true }
     } else { false }
@@ -2487,12 +2487,12 @@ test "overdrive_v9_simd_and_bpgo_v2" {
         Instr.LocalGet { idx: 3 },
         Instr.End,
     ])
-    assert pass_loop_sroa_and_simd(mut m_dot, OptLevel.O3)
+    assert pass_vplan_auto_simd(mut m_dot, OptLevel.O3, false)
     let has_extract = for op in m_dot.funcs[0].code {
         if op is Instr.SimdLane { sub: SIMD_I32X4_EXTRACT_LANE, .. } { break true }
     } else { false }
     assert has_extract
-    assert !pass_loop_sroa_and_simd(mut m_dot, OptLevel.O3)
+    assert !pass_vplan_auto_simd(mut m_dot, OptLevel.O3, false)
 
     // 4. 16-Byte `i8x16` `memcmp` Byte-Comparison Fast-Skip!
     let m_mcmp = make_test_module([ValType.I32, ValType.I32, ValType.I64], [ValType.I32], [], [
@@ -3062,12 +3062,12 @@ test "overdrive_v13_simd_v3_and_tree_slp" {
         Instr.End,
         Instr.End,
     ])
-    assert pass_loop_sroa_and_simd(mut m_pred, OptLevel.O3)
+    assert pass_vplan_auto_simd(mut m_pred, OptLevel.O3, false)
     let has_bitsel = for op in m_pred.funcs[0].code {
         if op == (Instr.SimdOp { sub: SIMD_V128_BITSELECT }) { break true }
     } else { false }
     assert has_bitsel
-    assert !pass_loop_sroa_and_simd(mut m_pred, OptLevel.O3)
+    assert !pass_vplan_auto_simd(mut m_pred, OptLevel.O3, false)
 
     // 2. SIMD128 v3 `i8x16.swizzle` 16-Byte LUT Loop (`dst[i] = lut[src[i] & 15]`)!
     let m_swiz = make_test_module([ValType.I32, ValType.I32, ValType.I32, ValType.I64], [], [], [
@@ -3435,4 +3435,114 @@ test "overdrive_v16_extreme_static_speed_weapons" {
     let has_rmin = for op in m6.funcs[0].code { if op == (Instr.SimdOp { sub: SIMD_F32X4_RELAXED_MIN }) { break true } } else { false }
     let has_rswiz = for op in m6.funcs[0].code { if op == (Instr.SimdOp { sub: SIMD_I8X16_RELAXED_SWIZZLE }) { break true } } else { false }
     assert has_madd && has_rmin && has_rswiz
+}
+
+test "overdrive_v17_vplan_auto_simd_and_slp" {
+    // 1. Family A (LLVM LSR negative-offset): `saxpy_f32` (`dst[iv] = a * x[iv] + y[iv]`) -> `f32x4` + Relaxed FMA!
+    let m_saxpy = make_test_module([ValType.I32, ValType.I32, ValType.I32, ValType.F32, ValType.I32], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 4 }, Instr.LocalGet { idx: 0 }, Instr.I32Add,
+        Instr.LocalGet { idx: 3 },
+        Instr.LocalGet { idx: 4 }, Instr.LocalGet { idx: 1 }, Instr.I32Add, Instr.F32Load { align: 2, offset: 0 },
+        Instr.F32Mul,
+        Instr.LocalGet { idx: 4 }, Instr.LocalGet { idx: 2 }, Instr.I32Add, Instr.F32Load { align: 2, offset: 0 },
+        Instr.F32Add,
+        Instr.F32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 4 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalTee { idx: 4 }, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_vplan_auto_simd(mut m_saxpy, OptLevel.O3, false)
+    assert !pass_vplan_auto_simd(mut m_saxpy, OptLevel.O3, false)
+    assert pass_relaxed_simd_fuse(mut m_saxpy, OptLevel.O3)
+    let has_fma = for op in m_saxpy.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_F32X4_RELAXED_MADD }) { break true }
+    } else { false }
+    assert has_fma
+
+    // 2. Family C (i64-indexed Blood slice loop with lifted in-loop bounds check `if (i >= len) unreachable`!)
+    let m_bce = make_test_module([ValType.I32, ValType.I32, ValType.I64, ValType.I64], [], [ValType.I64], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 4 }, Instr.LocalGet { idx: 3 }, Instr.I64GeU,
+        Instr.If { bt: BlockType.Empty }, Instr.Unreachable, Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 4 }, Instr.I32WrapI64, Instr.I32Const { v: 2 }, Instr.I32Shl, Instr.I32Add,
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 4 }, Instr.I32WrapI64, Instr.I32Const { v: 2 }, Instr.I32Shl, Instr.I32Add, Instr.I32Load { align: 2, offset: 0 },
+        Instr.I32Const { v: 1 }, Instr.I32Add,
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 4 }, Instr.I64Const { v: 1 }, Instr.I64Add, Instr.LocalTee { idx: 4 },
+        Instr.LocalGet { idx: 2 }, Instr.I64LtU, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_vplan_auto_simd(mut m_bce, OptLevel.O3, false)
+    let has_i32x4_add = for op in m_bce.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_I32X4_ADD }) { break true }
+    } else { false }
+    assert has_i32x4_add
+
+    // 3. `blooddoom #195` (`i32` countdown `memcmp`) + `blooddoom #384` (`strlen`) Auto-SIMD!
+    let m_doom_cmp = make_test_module([ValType.I32, ValType.I32, ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.I32Load8U { align: 0, offset: 0 }, Instr.LocalTee { idx: 3 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Load8U { align: 0, offset: 0 }, Instr.LocalTee { idx: 4 },
+        Instr.I32Ne, Instr.BrIf { depth: 1 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: -1 }, Instr.I32Add, Instr.LocalTee { idx: 2 },
+        Instr.I32Eqz, Instr.BrIf { depth: 2 },
+        Instr.Br { depth: 0 },
+        Instr.End,
+        Instr.End,
+        Instr.LocalGet { idx: 3 }, Instr.LocalGet { idx: 4 }, Instr.I32Sub, Instr.Return,
+        Instr.End,
+        Instr.I32Const { v: 0 },
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_doom_cmp, OptLevel.O3)
+    assert !pass_loop_sroa_and_simd(mut m_doom_cmp, OptLevel.O3)
+
+    let m_strlen = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Add,
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalTee { idx: 2 }, Instr.LocalSet { idx: 1 },
+        Instr.I32Load8U { align: 0, offset: 0 }, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: -1 }, Instr.I32Add,
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_strlen, OptLevel.O3)
+    assert !pass_loop_sroa_and_simd(mut m_strlen, OptLevel.O3)
+
+    // 4. Horizontal 4-lane `f32x4` dot-product SLP (IEEE-754 exact)!
+    let m_dot4 = make_test_module([ValType.I32, ValType.I32], [ValType.F32], [], [
+        Instr.LocalGet { idx: 0 }, Instr.F32Load { align: 2, offset: 12 }, Instr.LocalGet { idx: 1 }, Instr.F32Load { align: 2, offset: 12 }, Instr.F32Mul,
+        Instr.LocalGet { idx: 0 }, Instr.F32Load { align: 2, offset: 8 }, Instr.LocalGet { idx: 1 }, Instr.F32Load { align: 2, offset: 8 }, Instr.F32Mul,
+        Instr.LocalGet { idx: 0 }, Instr.F32Load { align: 2, offset: 0 }, Instr.LocalGet { idx: 1 }, Instr.F32Load { align: 2, offset: 0 }, Instr.F32Mul,
+        Instr.LocalGet { idx: 0 }, Instr.F32Load { align: 2, offset: 4 }, Instr.LocalGet { idx: 1 }, Instr.F32Load { align: 2, offset: 4 }, Instr.F32Mul,
+        Instr.F32Add, Instr.F32Add, Instr.F32Add,
+        Instr.End,
+    ])
+    assert pass_tree_slp_vectorize(mut m_dot4, OptLevel.O3)
+    let has_f32x4_mul = for op in m_dot4.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_F32X4_MUL }) { break true }
+    } else { false }
+    assert has_f32x4_mul
+
+    // 5. Negative Soundness: float `add` reduction MUST be rejected when `tnh == false` (IEEE-754 reassociation!)
+    let m_fsum = make_test_module([ValType.I32, ValType.I32], [ValType.F32], [ValType.F32], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 2 },
+        Instr.LocalGet { idx: 0 }, Instr.F32Load { align: 2, offset: 0 },
+        Instr.F32Add,
+        Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Sub, Instr.LocalTee { idx: 1 }, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 2 },
+        Instr.End,
+    ])
+    assert !pass_vplan_auto_simd(mut m_fsum, OptLevel.O3, false)
+    assert pass_vplan_auto_simd(mut m_fsum, OptLevel.O3, true)
 }

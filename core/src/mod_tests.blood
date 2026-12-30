@@ -1907,3 +1907,50 @@ test "mod v16 mega-func decompose rejects outer-br, sp-mutating, and multi-liveo
     assert !pass_mega_func_decompose(mut m, OptLevel.O3)
     assert m.funcs.len() == 2
 }
+
+test "mod v17 mega-func extracted hot loop preserves canonical Block-Loop shape and dense locals for vplan simd" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32, ValType.I32], results: [ValType.I32] }) // dst, src, n
+    m.memories.push(Limits { min: 1, max: .None })
+    let locs: Vec<ValType> = []
+    for _ in 0..64 { locs.push(ValType.I32) } // total_locs = 67 (>= 64 -> triggers hot loop extraction!)
+    // Self-contained counted memory-map loop `Block(Empty) { Loop(Empty) { ... } } End` (>= 40 ops)
+    // using local 0 (dst), local 1 (src), local 2 (n), local 3 (iv, live-out), local 4 (scratch)
+    let body: Vec<Instr> = [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 3 }, Instr.LocalGet { idx: 2 }, Instr.I32GeU, Instr.BrIf { depth: 1 },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 3 }, Instr.I32Const { v: 2 }, Instr.I32Shl, Instr.I32Add,
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 3 }, Instr.I32Const { v: 2 }, Instr.I32Shl, Instr.I32Add,
+        Instr.I32Load { align: 2, offset: 0 },
+        Instr.I32Const { v: 3 }, Instr.I32Mul,
+        Instr.I32Const { v: 7 }, Instr.I32Add,
+        Instr.LocalTee { idx: 4 },
+        Instr.I32Store { align: 2, offset: 0 },
+    ]
+    // Pad body to >= 64 ops with pure arithmetic on scratch local 4
+    for _ in 0..10 {
+        body.push(Instr.LocalGet { idx: 4 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Xor); body.push(Instr.LocalSet { idx: 4 })
+    }
+    body.push(Instr.LocalGet { idx: 3 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Add); body.push(Instr.LocalSet { idx: 3 })
+    body.push(Instr.Br { depth: 0 })
+    body.push(Instr.End)
+    body.push(Instr.End)
+    body.push(Instr.LocalGet { idx: 3 })
+    body.push(Instr.End)
+
+    m.funcs.push(make_func(0, move locs, move body))
+    m.exports.push(ExportEntry { name: "kernel_mega", kind: ExportKind.Func, index: 0 })
+
+    assert pass_mega_func_decompose(mut m, OptLevel.O3)
+    assert m.funcs.len() == 2
+    // Extracted helper must start immediately with canonical Block(Empty) -> Loop(Empty) and dense locals!
+    let h = m.funcs[1]
+    assert h.code[0] == (Instr.Block { bt: BlockType.Empty })
+    assert h.code[1] == (Instr.Loop { bt: BlockType.Empty })
+    assert m.func_param_count(1) == 4 && h.locals.len() == 1
+    // Must encode & decode cleanly
+    let enc = encode_module(m)
+    let ok = try { let _ = decode_module(enc)?; true } catch { DecodeError { .. } => false }
+    assert ok
+}

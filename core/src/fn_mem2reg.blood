@@ -274,7 +274,7 @@ priv fn unalias_frame_pointers(mut func: FuncBody, fl: u32, frame_size: u32, num
                             break
                         }
                     }
-                    if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx }) { break }
+                    if is_mem2reg_ctrl(ck) || eq_lget(ck, idx) { break }
                     if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
                         let pi = pops.to_i32()
                         let pu = pushes.to_i32()
@@ -518,7 +518,7 @@ priv fn compute_callee_param_spans(m: Module, at: ArityTables) -> Vec<Vec<u32>> 
                                     break
                                 }
                             }
-                            if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx }) { break }
+                            if is_mem2reg_ctrl(ck) || eq_lget(ck, idx) { break }
                             if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
                                 let pi = pops.to_i32()
                                 let pu = pushes.to_i32()

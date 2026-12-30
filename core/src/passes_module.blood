@@ -18,6 +18,50 @@ namespace bloodywasm_opt
 // Shared Deterministic Helpers
 // ============================================================================
 
+pub fn mod_vec_bool(n: u64, val: bool) -> Vec<bool> {
+    let v: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0..n { v.push(val) }
+    v
+}
+
+pub fn mod_vec_u8(n: u64, val: u8) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { v.push(val) }
+    v
+}
+
+pub fn mod_vec_u32(n: u64, val: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0..n { v.push(val) }
+    v
+}
+
+pub fn mod_vec_u64(n: u64, val: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { v.push(val) }
+    v
+}
+
+pub fn compute_trap_funcs(m: Module) -> Vec<bool> {
+    let n = m.funcs.len()
+    let is_trap: Vec<bool> = Vec.with_capacity<bool>(n)
+    for di in 0..n {
+        let code = m.funcs[di].code
+        let clen = code.len()
+        if clen < 2 || !(code[clen - 1] is Instr.End) || !(code[clen - 2] is Instr.Unreachable) {
+            is_trap.push(false)
+            continue
+        }
+        let has_ret = for pc in 0..(clen - 1) {
+            if code[pc] is Instr.Return { break true }
+        } else {
+            false
+        }
+        is_trap.push(!has_ret)
+    }
+    is_trap
+}
+
 pub fn clone_func_body(f: FuncBody) -> FuncBody {
     let bt: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(f.br_tables.len())
     for i in 0..f.br_tables.len() { bt.push(f.br_tables[i].clone()) }
@@ -264,71 +308,27 @@ priv fn instr_uses_mem0(op: Instr) -> bool {
     }
 }
 
-priv fn mark_func_live(
-    idx: u32,
-    num_imp_funcs: u32,
-    mut func_live: Vec<bool>,
-    mut func_wl: Vec<u32>,
-) {
-    if idx < num_imp_funcs {
-        return ()
-    }
-    let def_i = (idx - num_imp_funcs).to_u64()
-    if def_i < func_live.len() && !func_live[def_i] {
-        func_live[def_i] = true
-        func_wl.push(def_i.to_u32())
+priv fn mark_wl_live(idx: u32, num_imp: u32, mut live: Vec<bool>, mut wl: Vec<u32>) {
+    if idx < num_imp { return () }
+    let d = (idx - num_imp).to_u64()
+    if d < live.len() && !live[d] {
+        live[d] = true
+        wl.push(d.to_u32())
     }
 }
 
-priv fn mark_global_live(
-    idx: u32,
-    num_imp_globals: u32,
-    mut global_live: Vec<bool>,
-    mut global_wl: Vec<u32>,
-) {
-    if idx < num_imp_globals {
-        return ()
-    }
-    let def_i = (idx - num_imp_globals).to_u64()
-    if def_i < global_live.len() && !global_live[def_i] {
-        global_live[def_i] = true
-        global_wl.push(def_i.to_u32())
-    }
+priv fn mark_flag_live(idx: u32, num_imp: u32, mut live: Vec<bool>) {
+    if idx < num_imp { return () }
+    let d = (idx - num_imp).to_u64()
+    if d < live.len() { live[d] = true }
 }
 
-priv fn mark_table_live(idx: u32, num_imp_tables: u32, mut table_live: Vec<bool>) {
-    if idx < num_imp_tables {
-        return ()
-    }
-    let def_i = (idx - num_imp_tables).to_u64()
-    if def_i < table_live.len() {
-        table_live[def_i] = true
-    }
-}
-
-priv fn mark_mem_live(idx: u32, num_imp_mems: u32, mut mem_live: Vec<bool>) {
-    if idx < num_imp_mems {
-        return ()
-    }
-    let def_i = (idx - num_imp_mems).to_u64()
-    if def_i < mem_live.len() {
-        mem_live[def_i] = true
-    }
-}
-
-priv fn mark_elem_live(idx: u32, mut elem_live: Vec<bool>, mut elem_wl: Vec<u32>) {
-    if idx.to_u64() < elem_live.len() && !elem_live[idx.to_u64()] {
-        elem_live[idx.to_u64()] = true
-        elem_wl.push(idx)
-    }
-}
-
-priv fn mark_data_live(idx: u32, mut data_live: Vec<bool>, mut data_wl: Vec<u32>) {
-    if idx.to_u64() < data_live.len() && !data_live[idx.to_u64()] {
-        data_live[idx.to_u64()] = true
-        data_wl.push(idx)
-    }
-}
+priv fn mark_func_live(idx: u32, num_imp: u32, mut live: Vec<bool>, mut wl: Vec<u32>) { mark_wl_live(idx, num_imp, mut live, mut wl) }
+priv fn mark_global_live(idx: u32, num_imp: u32, mut live: Vec<bool>, mut wl: Vec<u32>) { mark_wl_live(idx, num_imp, mut live, mut wl) }
+priv fn mark_table_live(idx: u32, num_imp: u32, mut live: Vec<bool>) { mark_flag_live(idx, num_imp, mut live) }
+priv fn mark_mem_live(idx: u32, num_imp: u32, mut live: Vec<bool>) { mark_flag_live(idx, num_imp, mut live) }
+priv fn mark_elem_live(idx: u32, mut live: Vec<bool>, mut wl: Vec<u32>) { mark_wl_live(idx, 0u32, mut live, mut wl) }
+priv fn mark_data_live(idx: u32, mut live: Vec<bool>, mut wl: Vec<u32>) { mark_wl_live(idx, 0u32, mut live, mut wl) }
 
 priv fn scan_const_expr_refs(
     expr: Vec<Instr>,
@@ -370,20 +370,13 @@ pub fn pass_module_dce(mut m: Module) -> bool {
     let n_data = m.data.len()
     let total_funcs = num_imp_funcs.to_u64() + n_funcs
 
-    let func_live: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
-    for _ in 0..n_funcs { func_live.push(false) }
-    let global_live: Vec<bool> = Vec.with_capacity<bool>(n_globals)
-    for _ in 0..n_globals { global_live.push(false) }
-    let table_live: Vec<bool> = Vec.with_capacity<bool>(n_tables)
-    for _ in 0..n_tables { table_live.push(false) }
-    let mem_live: Vec<bool> = Vec.with_capacity<bool>(n_mems)
-    for _ in 0..n_mems { mem_live.push(false) }
-    let elem_live: Vec<bool> = Vec.with_capacity<bool>(n_elems)
-    for _ in 0..n_elems { elem_live.push(false) }
-    let data_live: Vec<bool> = Vec.with_capacity<bool>(n_data)
-    for _ in 0..n_data { data_live.push(false) }
-    let ref_func_seen: Vec<bool> = Vec.with_capacity<bool>(total_funcs)
-    for _ in 0..total_funcs { ref_func_seen.push(false) }
+    let func_live = mod_vec_bool(n_funcs, false)
+    let global_live = mod_vec_bool(n_globals, false)
+    let table_live = mod_vec_bool(n_tables, false)
+    let mem_live = mod_vec_bool(n_mems, false)
+    let elem_live = mod_vec_bool(n_elems, false)
+    let data_live = mod_vec_bool(n_data, false)
+    let ref_func_seen = mod_vec_bool(total_funcs, false)
 
     let func_wl: Vec<u32> = []
     let global_wl: Vec<u32> = []
@@ -473,43 +466,20 @@ pub fn pass_module_dce(mut m: Module) -> bool {
                         mark_mem_live(0, num_imp_mems, mut mem_live)
                     }
                     match op {
-                        Instr.Call { func_idx } => {
-                            mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
-                        }
-                        Instr.ReturnCall { func_idx } => {
+                        Instr.Call { func_idx } | Instr.ReturnCall { func_idx } => {
                             mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
                         }
                         Instr.RefFunc { func_idx } => {
                             mark_func_live(func_idx, num_imp_funcs, mut func_live, mut func_wl)
-                            if func_idx.to_u64() < total_funcs {
-                                ref_func_seen[func_idx.to_u64()] = true
-                            }
+                            if func_idx.to_u64() < total_funcs { ref_func_seen[func_idx.to_u64()] = true }
                         }
-                        Instr.GlobalGet { idx } => {
+                        Instr.GlobalGet { idx } | Instr.GlobalSet { idx } => {
                             mark_global_live(idx, num_imp_globals, mut global_live, mut global_wl)
                         }
-                        Instr.GlobalSet { idx } => {
-                            mark_global_live(idx, num_imp_globals, mut global_live, mut global_wl)
-                        }
-                        Instr.CallIndirect { table_idx, .. } => {
-                            mark_table_live(table_idx, num_imp_tables, mut table_live)
-                        }
-                        Instr.ReturnCallIndirect { table_idx, .. } => {
-                            mark_table_live(table_idx, num_imp_tables, mut table_live)
-                        }
-                        Instr.TableGet { table_idx } => {
-                            mark_table_live(table_idx, num_imp_tables, mut table_live)
-                        }
-                        Instr.TableSet { table_idx } => {
-                            mark_table_live(table_idx, num_imp_tables, mut table_live)
-                        }
-                        Instr.TableGrow { table_idx } => {
-                            mark_table_live(table_idx, num_imp_tables, mut table_live)
-                        }
-                        Instr.TableSize { table_idx } => {
-                            mark_table_live(table_idx, num_imp_tables, mut table_live)
-                        }
-                        Instr.TableFill { table_idx } => {
+                        Instr.CallIndirect { table_idx, .. } | Instr.ReturnCallIndirect { table_idx, .. }
+                        | Instr.TableGet { table_idx } | Instr.TableSet { table_idx }
+                        | Instr.TableGrow { table_idx } | Instr.TableSize { table_idx }
+                        | Instr.TableFill { table_idx } => {
                             mark_table_live(table_idx, num_imp_tables, mut table_live)
                         }
                         Instr.TableCopy { dst_table, src_table } => {
@@ -520,16 +490,8 @@ pub fn pass_module_dce(mut m: Module) -> bool {
                             mark_table_live(table_idx, num_imp_tables, mut table_live)
                             mark_elem_live(elem_idx, mut elem_live, mut elem_wl)
                         }
-                        Instr.ElemDrop { elem_idx } => {
-                            mark_elem_live(elem_idx, mut elem_live, mut elem_wl)
-                        }
-                        Instr.MemorySize { mem_idx } => {
-                            mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
-                        }
-                        Instr.MemoryGrow { mem_idx } => {
-                            mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
-                        }
-                        Instr.MemoryFill { mem_idx } => {
+                        Instr.ElemDrop { elem_idx } => mark_elem_live(elem_idx, mut elem_live, mut elem_wl)
+                        Instr.MemorySize { mem_idx } | Instr.MemoryGrow { mem_idx } | Instr.MemoryFill { mem_idx } => {
                             mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
                         }
                         Instr.MemoryCopy { dst_mem, src_mem } => {
@@ -540,9 +502,7 @@ pub fn pass_module_dce(mut m: Module) -> bool {
                             mark_mem_live(mem_idx, num_imp_mems, mut mem_live)
                             mark_data_live(data_idx, mut data_live, mut data_wl)
                         }
-                        Instr.DataDrop { data_idx } => {
-                            mark_data_live(data_idx, mut data_live, mut data_wl)
-                        }
+                        Instr.DataDrop { data_idx } => mark_data_live(data_idx, mut data_live, mut data_wl)
                         _ => ()
                     }
                 }
@@ -802,8 +762,7 @@ pub fn pass_dedup_types(mut m: Module) -> bool {
     }
 
     // Step 1: Count exact references per type index
-    let counts: Vec<u64> = Vec.with_capacity<u64>(n_types)
-    for _ in 0..n_types { counts.push(0) }
+    let counts = mod_vec_u64(n_types, 0)
 
     for i in 0..m.imports.len() {
         if m.imports[i].desc is ImportDesc.Func { type_idx } {
@@ -889,8 +848,7 @@ pub fn pass_dedup_types(mut m: Module) -> bool {
 
     // Step 3: Sort canonical types by usage frequency descending (keeps hottest types < 64 for 1-byte s33/u32 LEB128!)
     let order = sort_indices_desc_u64(canon_counts)
-    let canon_to_new: Vec<u32> = Vec.with_capacity<u32>(canon_types.len())
-    for _ in 0..canon_types.len() { canon_to_new.push(0) }
+    let canon_to_new = mod_vec_u32(canon_types.len(), 0)
     let final_types: Vec<FuncType> = Vec.with_capacity<FuncType>(canon_types.len())
     for new_i in 0..order.len() {
         let cid = order[new_i].to_u64()
@@ -1055,8 +1013,7 @@ pub fn pass_simplify_globals(mut m: Module) -> bool {
     }
 
     let changed = false
-    let drop_writes: Vec<bool> = Vec.with_capacity<bool>(n_globals)
-    for _ in 0..n_globals { drop_writes.push(false) }
+    let drop_writes = mod_vec_bool(n_globals, false)
 
     // Step 1: Promote internal mutable globals that are never written (or only written with init value) to immutable
     for i in 0..n_globals {
@@ -1461,8 +1418,7 @@ priv fn build_locality_hot_order(freq: Vec<u64>, num_imp: u32) -> (Vec<u32>, boo
 
     let slots = (128u32 - num_imp).to_u64()
     let ranked = sort_indices_desc_u64(freq)
-    let is_hot: Vec<bool> = Vec.with_capacity<bool>(n)
-    for _ in 0..n { is_hot.push(false) }
+    let is_hot = mod_vec_bool(n, false)
 
     let limit = if slots < n { slots } else { n }
     for r in 0..limit {
@@ -1498,8 +1454,7 @@ pub fn pass_reorder_funcs_globals(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     let num_imp_f = m.num_imported_funcs()
     if num_imp_f.to_u64() + n_funcs > 128 && num_imp_f < 128 {
-        let freq_f: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
-        for _ in 0..n_funcs { freq_f.push(0) }
+        let freq_f = mod_vec_u64(n_funcs, 0)
 
         for i in 0..n_funcs {
             let code = m.funcs[i].code
@@ -1588,8 +1543,7 @@ pub fn pass_reorder_funcs_globals(mut m: Module) -> bool {
         }
 
         if !has_inter_dep {
-            let freq_g: Vec<u64> = Vec.with_capacity<u64>(n_globals)
-            for _ in 0..n_globals { freq_g.push(0) }
+            let freq_g = mod_vec_u64(n_globals, 0)
 
             for i in 0..m.funcs.len() {
                 let code = m.funcs[i].code

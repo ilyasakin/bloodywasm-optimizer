@@ -337,8 +337,7 @@ pub fn pass_icf_exact(mut m: Module) -> bool {
         any_changed = true
         // Compact surviving canonical functions and build full remap table
         let total_f = num_imp.to_u64() + n_funcs
-        let surviving_new_idx: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-        for _ in 0..n_funcs { surviving_new_idx.push(NO_INDEX) }
+        let surviving_new_idx = mod_vec_u32(n_funcs, NO_INDEX)
 
         let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs)
         let next_idx = num_imp
@@ -459,8 +458,7 @@ priv fn merge_similar_funcs(mut m: Module) -> bool {
     }
 
     let order = sort_indices_asc_u64(skel_hashes)
-    let visited: Vec<bool> = Vec.with_capacity<bool>(n_orig)
-    for _ in 0..n_orig { visited.push(false) }
+    let visited = mod_vec_bool(n_orig, false)
 
     let changed = false
     let start: u64 = 0

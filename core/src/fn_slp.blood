@@ -35,53 +35,9 @@ priv fn slp_load_off(op: Instr, kind: u32) -> Option<u32> {
 }
 
 priv fn slp_alu_sub(op: Instr, kind: u32) -> u32 {
-    if kind == 0u32 {
-        match op {
-            Instr.I32Add => SIMD_I32X4_ADD
-            Instr.I32Sub => SIMD_I32X4_SUB
-            Instr.I32Mul => SIMD_I32X4_MUL
-            Instr.I32And => SIMD_V128_AND
-            Instr.I32Or => SIMD_V128_OR
-            Instr.I32Xor => SIMD_V128_XOR
-            _ => 0u32
-        }
-    } else if kind == 1u32 {
-        match op {
-            Instr.F32Add => SIMD_F32X4_ADD
-            Instr.F32Sub => SIMD_F32X4_SUB
-            Instr.F32Mul => SIMD_F32X4_MUL
-            Instr.F32Div => SIMD_F32X4_DIV
-            Instr.F32Min => SIMD_F32X4_MIN
-            Instr.F32Max => SIMD_F32X4_MAX
-            Instr.F32Abs => SIMD_F32X4_ABS
-            Instr.F32Neg => SIMD_F32X4_NEG
-            Instr.F32Sqrt => SIMD_F32X4_SQRT
-            _ => 0u32
-        }
-    } else if kind == 2u32 {
-        match op {
-            Instr.I64Add => SIMD_I64X2_ADD
-            Instr.I64Sub => SIMD_I64X2_SUB
-            Instr.I64Mul => SIMD_I64X2_MUL
-            Instr.I64And => SIMD_V128_AND
-            Instr.I64Or => SIMD_V128_OR
-            Instr.I64Xor => SIMD_V128_XOR
-            _ => 0u32
-        }
-    } else {
-        match op {
-            Instr.F64Add => SIMD_F64X2_ADD
-            Instr.F64Sub => SIMD_F64X2_SUB
-            Instr.F64Mul => SIMD_F64X2_MUL
-            Instr.F64Div => SIMD_F64X2_DIV
-            Instr.F64Min => SIMD_F64X2_MIN
-            Instr.F64Max => SIMD_F64X2_MAX
-            Instr.F64Abs => SIMD_F64X2_ABS
-            Instr.F64Neg => SIMD_F64X2_NEG
-            Instr.F64Sqrt => SIMD_F64X2_SQRT
-            _ => 0u32
-        }
-    }
+    let vp_k: u32 = if kind == 0u32 { 2u32 } else if kind == 1u32 { 4u32 } else if kind == 2u32 { 3u32 } else { 5u32 }
+    let (sub, fl) = vp_scalar_to_simd(op, vp_k)
+    if (fl & 3u32) == 0u32 { sub } else { 0u32 }
 }
 
 priv fn slp_splat_sub(kind: u32) -> u32 {
@@ -302,9 +258,11 @@ priv fn tree_slp_func(mut func: FuncBody, num_params: u32, sp_idx: u32, at: Arit
                             continue
                         }
                         // Case 3: Uniform splat leaf (`LocalGet` or matching scalar const)
-                        if (op0 is Instr.LocalGet { .. }) || (slp_const_bits(op0, kind) is .Some(_)) {
+                        let is_c_leaf = slp_const_bits(op0, kind) is .Some(_)
+                        if (op0 is Instr.LocalGet { .. }) || is_c_leaf {
                             vec_buf.push(op0)
                             push_simd(mut vec_buf, slp_splat_sub(kind))
+                            if is_c_leaf { has_const_pack = true }
                             t += 1
                             continue
                         }
@@ -385,6 +343,352 @@ priv fn tree_slp_func(mut func: FuncBody, num_params: u32, sp_idx: u32, at: Arit
     changed
 }
 
+// ============================================================================
+// Overdrive v17.0 Pillar 3: Horizontal Reduction-Tree SLP (`dot4_slp`, 4-lane
+// `f32x4`/`i32x4` & 2-lane `f64x2`/`i64x2` dot products & horizontal sums!)
+// Matches BOTH right-associative (`t0 t1 t2 t3 add add add` — Clang/LLVM!)
+// and left-associative (`t0 t1 add t2 add t3 add`) in ANY lane permutation!
+// 100% IEEE-754 BIT-EXACT: preserves exact original float addition order!
+// ============================================================================
+priv fn slp_parse_addr_load(code: Vec<Instr>, pos: u64, n: u64, kind: u32) -> Option<(u32, u32, u64)> {
+    // Matches: `local.get $base; <load offset=off>` (len 2)
+    //      OR: `local.get $base; i32.const off; i32.add; <load offset=0>` (len 4)
+    if pos + 1 < n && code[pos] is Instr.LocalGet { idx: bl } {
+        if slp_load_off(code[pos + 1], kind) is .Some(off) {
+            return .Some((bl, off, pos + 2))
+        }
+        if pos + 3 < n && code[pos + 1] is Instr.I32Const { v: c } && c >= 0
+            && (code[pos + 2] is Instr.I32Add)
+            && slp_load_off(code[pos + 3], kind) is .Some(0u32)
+        {
+            return .Some((bl, c.to_u32(), pos + 4))
+        }
+    }
+    .None
+}
+
+priv fn slp_parse_dot_term(code: Vec<Instr>, pos: u64, n: u64, kind: u32) -> Option<(u32, u32, u32, u32, u64)> {
+    // Matches `<load A>; <load B>; <mul>` -> Some((a_base, a_off, b_base, b_off, next_pos))
+    if slp_parse_addr_load(code, pos, n, kind) is .Some((ab, ao, p1)) {
+        if slp_parse_addr_load(code, p1, n, kind) is .Some((bb, bo, p2)) {
+            if p2 < n {
+                let ok_mul = if kind == 0u32 { code[p2] is Instr.I32Mul }
+                    else if kind == 1u32 { code[p2] is Instr.F32Mul }
+                    else if kind == 2u32 { code[p2] is Instr.I64Mul }
+                    else { code[p2] is Instr.F64Mul }
+                if ok_mul { return .Some((ab, ao, bb, bo, p2 + 1)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn slp_is_add_op(op: Instr, kind: u32) -> bool {
+    if kind == 0u32 { op is Instr.I32Add }
+    else if kind == 1u32 { op is Instr.F32Add }
+    else if kind == 2u32 { op is Instr.I64Add }
+    else { op is Instr.F64Add }
+}
+
+priv fn slp_extract_sub(kind: u32) -> u32 {
+    if kind == 0u32 { SIMD_I32X4_EXTRACT_LANE }
+    else if kind == 1u32 { SIMD_F32X4_EXTRACT_LANE }
+    else if kind == 2u32 { SIMD_I64X2_EXTRACT_LANE }
+    else { 33u32 } // f64x2.extract_lane
+}
+
+priv fn slp_horiz_dot_func(mut func: FuncBody, num_params: u32) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 12 || n > 4000 { return false }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 32)
+    let changed = false
+    let vt_l: u32 = NO_INDEX
+    let a_offs: Vec<u32> = [0, 0, 0, 0]
+    let b_offs: Vec<u32> = [0, 0, 0, 0]
+    let perm: Vec<u8> = [0, 0, 0, 0]
+    let i: u64 = 0
+
+    while i < n {
+        let after_else = i >= 1 && (code[i - 1] is Instr.Else)
+        let matched = false
+        if !after_else && code[i] is Instr.LocalGet { .. } {
+            // Try 4-lane `f32` (kind=1) and `i32` (kind=0) dot-product reduction trees!
+            for kind in 0u32..2u32 {
+                if slp_parse_dot_term(code, i, n, kind) is .Some((ab0, ao0, bb0, bo0, cur_p)) {
+                    a_offs[0] = ao0; b_offs[0] = bo0
+                    let right_assoc = false
+                    let ok = true
+                    let p = cur_p
+                    for k in 1..4u64 {
+                        if slp_parse_dot_term(code, p, n, kind) is .Some((abk, aok, bbk, bok, np))
+                            && abk == ab0 && bbk == bb0
+                        {
+                            a_offs[k] = aok; b_offs[k] = bok; p = np
+                            if k == 1 {
+                                if p < n && slp_is_add_op(code[p], kind) { p += 1 }
+                                else { right_assoc = true }
+                            } else if !right_assoc {
+                                if p < n && slp_is_add_op(code[p], kind) { p += 1 }
+                                else { ok = false; break }
+                            }
+                        } else {
+                            ok = false; break
+                        }
+                    }
+                    if ok && right_assoc {
+                        if p + 2 < n && slp_is_add_op(code[p], kind)
+                            && slp_is_add_op(code[p + 1], kind) && slp_is_add_op(code[p + 2], kind)
+                        { p += 3 } else { ok = false }
+                    }
+                    let end_p = p
+                    if ok {
+                        let min_a = a_offs[0]
+                        let min_b = b_offs[0]
+                        for k in 1..4u64 {
+                            if a_offs[k] < min_a { min_a = a_offs[k] }
+                            if b_offs[k] < min_b { min_b = b_offs[k] }
+                        }
+                        let seen: u32 = 0u32
+                        let perm_ok = min_a.to_u64() + 16u64 <= 0xFFFF_FFFFu64
+                            && min_b.to_u64() + 16u64 <= 0xFFFF_FFFFu64
+                        for k in 0..4u64 {
+                            let da = a_offs[k] - min_a
+                            let db = b_offs[k] - min_b
+                            if da != db || (da & 3u32) != 0 || da > 12u32 {
+                                perm_ok = false; break
+                            }
+                            let lane = da >> 2
+                            seen = seen | (1u32 << lane)
+                            perm[k] = lane.to_u8()
+                        }
+                        if perm_ok && seen == 0xFu32 {
+                            if vt_l == NO_INDEX {
+                                vt_l = num_params + func.locals.len().to_u32()
+                                func.locals.push(ValType.V128)
+                            }
+                            emit_slp_page_safe(mut out, ab0, min_a)
+                            if bb0 != ab0 || min_b != min_a {
+                                emit_slp_page_safe(mut out, bb0, min_b)
+                                push_tag(mut out, 2u32)
+                            }
+                            push_if_val(mut out, if kind == 0u32 { ValType.I32 } else { ValType.F32 })
+                            push_lget(mut out, ab0)
+                            out.push(instr_v128_load(mut func, 0, min_a))
+                            push_lget(mut out, bb0)
+                            out.push(instr_v128_load(mut func, 0, min_b))
+                            push_simd(mut out, if kind == 0u32 { SIMD_I32X4_MUL } else { SIMD_F32X4_MUL })
+                            push_lset(mut out, vt_l)
+                            let ex_sub = slp_extract_sub(kind)
+                            let add_tag: u32 = if kind == 0u32 { 0u32 } else { 28u32 }
+                            for k in 0..4u64 {
+                                push_lget(mut out, vt_l)
+                                push_simd_lane(mut out, ex_sub, perm[k])
+                                if !right_assoc && k > 0 { push_tag(mut out, add_tag) }
+                            }
+                            if right_assoc {
+                                for _ in 0..3u32 { push_tag(mut out, add_tag) }
+                            }
+                            push_ctrl(mut out, 3u32)
+                            for q in i..end_p { out.push(code[q]) }
+                            push_ctrl(mut out, 4u32)
+                            changed = true
+                            matched = true
+                            i = end_p
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+    if changed { func.code = move out }
+    changed
+}
+
+// Overdrive v17.0 Pillar 3b: 4-Lane `f32x4` AXPY + Dot4 Fused SLP (`dot4_slp_f32`!)
+// Matches 4 consecutive ascending or descending `f32` AXPY stores sharing `(idx_l + C)`:
+//   `dst[k] = tee(a[k]) * s + tee(b[k])` (4x16 ops)
+// immediately followed by balanced dot accumulation:
+//   `tot = tot + ((a0*b0 + a1*b1) + (a2*b2 + a3*b3))` (18 ops)!
+// Emits 100%-sound page-safe + non-overlapping `f32x4` vector bundle (`v128.load(a)`,
+// `v128.load(b)`, `v128.store(dst, va*splat(s)+vb)` [fuses to `relaxed_madd`!], `vp = va*vb`,
+// and exact bit-for-bit IEEE-754 horizontal sum `(vp[0]+vp[1]) + (vp[2]+vp[3])`)!
+priv fn slp_parse_axpy_lane(code: Vec<Instr>, p: u64, n: u64) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
+    // Returns Some((iv_l, dst_c, a_c, b_c, s_l, a_tee, b_tee)) — exact 16-op lane!
+    if p + 16 > n { return .None }
+    if code[p] is Instr.LocalGet { idx: iv_l }
+        && code[p + 1] is Instr.I32Const { v: dc } && dc >= 0
+        && (code[p + 2] is Instr.I32Add)
+        && eq_lget(code[p + 3], iv_l)
+        && code[p + 4] is Instr.I32Const { v: ac } && ac >= 0
+        && (code[p + 5] is Instr.I32Add)
+        && code[p + 6] is Instr.F32Load { offset: 0, .. }
+        && code[p + 7] is Instr.LocalTee { idx: at_l }
+        && code[p + 8] is Instr.LocalGet { idx: s_l }
+        && (code[p + 9] is Instr.F32Mul)
+        && eq_lget(code[p + 10], iv_l)
+        && code[p + 11] is Instr.I32Const { v: bc } && bc >= 0
+        && (code[p + 12] is Instr.I32Add)
+        && code[p + 13] is Instr.F32Load { offset: 0, .. }
+        && code[p + 14] is Instr.LocalTee { idx: bt_l }
+        && (code[p + 15] is Instr.F32Add)
+        && p + 16 < n && code[p + 16] is Instr.F32Store { offset: 0, .. }
+    {
+        return .Some((iv_l, dc.to_u32(), ac.to_u32(), bc.to_u32(), s_l, at_l, bt_l))
+    }
+    .None
+}
+
+priv fn slp_vec4_axpy_dot_func(mut func: FuncBody, num_params: u32) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 85 || n > 4000 { return false }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 48)
+    let changed = false
+    let va_l: u32 = NO_INDEX
+    let vb_l: u32 = NO_INDEX
+    let vp_l: u32 = NO_INDEX
+    let a_tees: Vec<u32> = [0, 0, 0, 0]
+    let b_tees: Vec<u32> = [0, 0, 0, 0]
+    let i: u64 = 0
+
+    while i < n {
+        let after_else = i >= 1 && (code[i - 1] is Instr.Else)
+        let matched = false
+        if !after_else && i + 86 <= n {
+            if slp_parse_axpy_lane(code, i, n) is .Some((iv0, dc0, ac0, bc0, s0, at0, bt0)) {
+                a_tees[0] = at0; b_tees[0] = bt0
+                let step_dir: i32 = 0 // +4 or -4
+                let ok4 = for k in 1..4u64 {
+                    if slp_parse_axpy_lane(code, i + k * 17, n) is .Some((ivk, dck, ack, bck, sk, atk, btk)) {
+                        if ivk != iv0 || sk != s0 { break false }
+                        let dd = dck.to_i32() - dc0.to_i32()
+                        let da = ack.to_i32() - ac0.to_i32()
+                        let db = bck.to_i32() - bc0.to_i32()
+                        if k == 1 {
+                            if dd == 4 && da == 4 && db == 4 { step_dir = 4 }
+                            else if dd == -4 && da == -4 && db == -4 { step_dir = -4 }
+                            else { break false }
+                        } else {
+                            let want = step_dir * k.to_i32()
+                            if dd != want || da != want || db != want { break false }
+                        }
+                        a_tees[k] = atk; b_tees[k] = btk
+                    } else {
+                        break false
+                    }
+                } else { true }
+                if ok4 && step_dir != 0 {
+                    let dp = i + 68 // right after 4 * 17 = 68 ops!
+                    // Match `tot; (a0*b0 + a1*b1) + (a2*b2 + a3*b3); add; set tot` (18 ops, lane order 0..3 or 3..0!)
+                    if dp + 18 <= n
+                        && code[dp] is Instr.LocalGet { idx: tot_l }
+                        && code[dp + 1] is Instr.LocalGet { idx: q0a } && code[dp + 2] is Instr.LocalGet { idx: q0b } && (code[dp + 3] is Instr.F32Mul)
+                        && code[dp + 4] is Instr.LocalGet { idx: q1a } && code[dp + 5] is Instr.LocalGet { idx: q1b } && (code[dp + 6] is Instr.F32Mul)
+                        && (code[dp + 7] is Instr.F32Add)
+                        && code[dp + 8] is Instr.LocalGet { idx: q2a } && code[dp + 9] is Instr.LocalGet { idx: q2b } && (code[dp + 10] is Instr.F32Mul)
+                        && code[dp + 11] is Instr.LocalGet { idx: q3a } && code[dp + 12] is Instr.LocalGet { idx: q3b } && (code[dp + 13] is Instr.F32Mul)
+                        && (code[dp + 14] is Instr.F32Add)
+                        && (code[dp + 15] is Instr.F32Add)
+                        && (code[dp + 16] is Instr.F32Add)
+                        && eq_lset(code[dp + 17], tot_l)
+                    {
+                        // Determine which `a_tees`/`b_tees` index corresponds to physical lane `0..3`!
+                        let asc = step_dir == 4
+                        let la0 = if asc { a_tees[0] } else { a_tees[3] }
+                        let lb0 = if asc { b_tees[0] } else { b_tees[3] }
+                        let la1 = if asc { a_tees[1] } else { a_tees[2] }
+                        let lb1 = if asc { b_tees[1] } else { b_tees[2] }
+                        let la2 = if asc { a_tees[2] } else { a_tees[1] }
+                        let lb2 = if asc { b_tees[2] } else { b_tees[1] }
+                        let la3 = if asc { a_tees[3] } else { a_tees[0] }
+                        let lb3 = if asc { b_tees[3] } else { b_tees[0] }
+                        let dot_ok = q0a == la0 && q0b == lb0 && q1a == la1 && q1b == lb1
+                            && q2a == la2 && q2b == lb2 && q3a == la3 && q3b == lb3
+                        let min_d = if asc { dc0 } else { dc0 - 12u32 }
+                        let min_a = if asc { ac0 } else { ac0 - 12u32 }
+                        let min_b = if asc { bc0 } else { bc0 - 12u32 }
+                        // Verify `a_tees`/`b_tees` are never read outside `[i..dp+18)` AND `dst` disjoint from `a` & `b`!
+                        let dis_a = (min_d >= min_a + 16u32) || (min_a >= min_d + 16u32)
+                        let dis_b = (min_d >= min_b + 16u32) || (min_b >= min_d + 16u32)
+                        if dot_ok && dis_a && dis_b {
+                            let tee_esc = false
+                            for p in 0..n {
+                                if p >= i && p < dp + 18 { continue }
+                                if code[p] is Instr.LocalGet { idx: gl } {
+                                    for k in 0..4u64 {
+                                        if gl == a_tees[k] || gl == b_tees[k] { tee_esc = true; break }
+                                    }
+                                    if tee_esc { break }
+                                }
+                            }
+                            if !tee_esc {
+                                if va_l == NO_INDEX {
+                                    let nl = num_params + func.locals.len().to_u32()
+                                    va_l = nl; vb_l = nl + 1; vp_l = nl + 2
+                                    func.locals.push(ValType.V128)
+                                    func.locals.push(ValType.V128)
+                                    func.locals.push(ValType.V128)
+                                }
+                                // Page-safe guards on `iv + min_d`, `iv + min_a`, `iv + min_b`
+                                emit_slp_page_safe(mut out, iv0, min_d)
+                                emit_slp_page_safe(mut out, iv0, min_a); push_tag(mut out, 2u32)
+                                emit_slp_page_safe(mut out, iv0, min_b); push_tag(mut out, 2u32)
+                                push_ctrl(mut out, 2u32)
+                                // v_a = v128.load(iv + min_a), v_b = v128.load(iv + min_b)
+                                push_lget_i32c_tag(mut out, iv0, min_a.to_i32(), 0u32)
+                                out.push(instr_v128_load(mut func, 0, 0))
+                                push_lset(mut out, va_l)
+                                push_lget_i32c_tag(mut out, iv0, min_b.to_i32(), 0u32)
+                                out.push(instr_v128_load(mut func, 0, 0))
+                                push_lset(mut out, vb_l)
+                                // v128.store(iv + min_d, va * splat(s) + vb) — fuses to `f32x4.relaxed_madd`!
+                                push_lget_i32c_tag(mut out, iv0, min_d.to_i32(), 0u32)
+                                push_lget(mut out, va_l)
+                                push_lget(mut out, s0)
+                                push_simd(mut out, SIMD_F32X4_SPLAT)
+                                push_simd(mut out, SIMD_F32X4_MUL)
+                                push_lget(mut out, vb_l)
+                                push_simd(mut out, SIMD_F32X4_ADD)
+                                out.push(instr_v128_store(mut func, 0, 0))
+                                // vp = va * vb; tot += ((vp[0] + vp[1]) + (vp[2] + vp[3])) (100% IEEE-754 exact!)
+                                push_lget2(mut out, va_l, vb_l)
+                                push_simd(mut out, SIMD_F32X4_MUL)
+                                push_lset(mut out, vp_l)
+                                push_lget(mut out, tot_l)
+                                for pair in 0u8..2u8 {
+                                    push_lget(mut out, vp_l); push_simd_lane(mut out, SIMD_F32X4_EXTRACT_LANE, pair * 2u8)
+                                    push_lget(mut out, vp_l); push_simd_lane(mut out, SIMD_F32X4_EXTRACT_LANE, pair * 2u8 + 1u8)
+                                    push_tag(mut out, 28u32)
+                                }
+                                push_tag2(mut out, 28u32, 28u32)
+                                push_lset(mut out, tot_l)
+                                push_ctrl(mut out, 3u32)
+                                for q in i..(dp + 18) { out.push(code[q]) }
+                                push_ctrl(mut out, 4u32)
+                                changed = true
+                                matched = true
+                                i = dp + 18
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+    if changed { func.code = move out }
+    changed
+}
+
 pub fn pass_tree_slp_vectorize(mut m: Module, level: OptLevel) -> bool {
     if level != OptLevel.O2 && level != OptLevel.O3 {
         return false
@@ -394,13 +698,18 @@ pub fn pass_tree_slp_vectorize(mut m: Module, level: OptLevel) -> bool {
     }
     let sp_idx = detect_shadow_sp_global(m)
     let at = build_arity_tables(m)
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() { param_counts.push(m.func_param_count(i)) }
+    let param_counts = build_param_counts(m)
 
     let any_changed = false
     let idx: u64 = 0
     for f in mut m.funcs {
+        if slp_vec4_axpy_dot_func(mut f, param_counts[idx]) {
+            any_changed = true
+        }
         if tree_slp_func(mut f, param_counts[idx], sp_idx, at) {
+            any_changed = true
+        }
+        if slp_horiz_dot_func(mut f, param_counts[idx]) {
             any_changed = true
         }
         idx += 1

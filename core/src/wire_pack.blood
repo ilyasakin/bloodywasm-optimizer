@@ -174,7 +174,7 @@ priv fn pack_body_into(
     if pos != body_end || depth != 0 { fail wire_err(2) }
 }
 
-pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+priv fn pack_wire_wasm_into(wasm: Vec<u8>, mut out: Vec<u8>, mut streams: Vec<Vec<u8>>) fails { DecodeError } {
     let n = wasm.len()
     if n < 8 || wasm[0] != 0x00 || wasm[1] != 0x61 || wasm[2] != 0x73 || wasm[3] != 0x6D
         || wasm[4] != 0x01 || wasm[5] != 0x00 || wasm[6] != 0x00 || wasm[7] != 0x00
@@ -204,7 +204,6 @@ pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
         pos = s_end
     }
 
-    let out = Vec.with_capacity<u8>(n + 128)
     out.push(0x42); out.push(0x57); out.push(0x41); out.push(0x53); out.push(0x4D); out.push(0x01)
 
     if !found_code {
@@ -212,10 +211,9 @@ pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
         write_u32_leb(mut out, n.to_u32())
         wire_append_slice(wasm, 0, n, mut out)
         write_u32_leb(mut out, 0u32)
-        return out
+        return ()
     }
 
-    let streams: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(NUM_WIRE_STREAMS)
     for _ in 0..NUM_WIRE_STREAMS { streams.push([]) }
 
     let sec_payload_len = (code_sec_end - code_payload_start).to_u32()
@@ -256,6 +254,12 @@ pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
 
     for si in 0..NUM_WIRE_STREAMS { write_u32_leb(mut out, streams[si].len().to_u32()) }
     for si in 0..NUM_WIRE_STREAMS { wire_append_slice(streams[si], 0, streams[si].len(), mut out) }
+}
+
+pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+    let out = Vec.with_capacity<u8>(wasm.len() + 128)
+    let streams: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(NUM_WIRE_STREAMS)
+    pack_wire_wasm_into(wasm, mut out, mut streams)?
     out
 }
 
@@ -367,7 +371,14 @@ priv fn unpack_body_into(
     fail wire_err(1)
 }
 
-pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+priv fn unpack_wire_wasm_into(
+    bwasm: Vec<u8>,
+    mut s_pos: Vec<u64>,
+    mut s_end: Vec<u64>,
+    mut code_payload: Vec<u8>,
+    mut body: Vec<u8>,
+    mut out: Vec<u8>,
+) fails { DecodeError } {
     if !is_wire_wasm(bwasm) { fail wire_err(0) }
     let n = bwasm.len()
     let flags = bwasm[6]
@@ -385,9 +396,8 @@ pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
 
     if (flags & BWASM_FLAG_HAS_CODE) == 0 {
         if pos != n { fail wire_err(2) }
-        let out = Vec.with_capacity<u8>(prefix_len)
         wire_append_slice(bwasm, prefix_start, prefix_start + prefix_len, mut out)
-        return out
+        return ()
     }
 
     let num_funcs = wire_read_u32_leb(bwasm, mut pos, n)?
@@ -405,27 +415,22 @@ pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
         raw_fcnt_end = pos
     }
 
-    let s_lens: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
-    for _ in 0..NUM_WIRE_STREAMS { s_lens.push(wire_read_u32_leb(bwasm, mut pos, n)?.to_u64()) }
-    let s_pos: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
-    let s_end: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
+    for _ in 0..NUM_WIRE_STREAMS { s_end.push(wire_read_u32_leb(bwasm, mut pos, n)?.to_u64()) }
     for si in 0..NUM_WIRE_STREAMS {
-        let sl = s_lens[si]
+        let sl = s_end[si]
         if sl > n - pos { fail wire_err(1) }
         s_pos.push(pos)
         pos += sl
-        s_end.push(pos)
+        s_end[si] = pos
     }
     if pos != n { fail wire_err(2) }
 
-    let code_payload = Vec.with_capacity<u8>(n - prefix_len - suffix_len + num_funcs.to_u64() * 2 + 32)
     if has_raw_hdr {
         wire_append_slice(bwasm, raw_fcnt_start, raw_fcnt_end, mut code_payload)
     } else {
         write_u32_leb(mut code_payload, num_funcs)
     }
 
-    let body = Vec.with_capacity<u8>(256)
     let has_raw_bl = (flags & BWASM_FLAG_RAW_BODY_LENS) != 0
     for _ in 0..num_funcs {
         body.clear()
@@ -443,7 +448,6 @@ pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
         if s_pos[si] != s_end[si] { fail wire_err(2) }
     }
 
-    let out = Vec.with_capacity<u8>(prefix_len + 8 + code_payload.len() + suffix_len)
     wire_append_slice(bwasm, prefix_start, prefix_start + prefix_len, mut out)
     out.push(0x0A)
     if has_raw_hdr {
@@ -453,5 +457,14 @@ pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
     }
     wire_append_slice(code_payload, 0, code_payload.len(), mut out)
     wire_append_slice(bwasm, suffix_start, suffix_start + suffix_len, mut out)
+}
+
+pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+    let s_pos: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
+    let s_end: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
+    let code_payload = Vec.with_capacity<u8>(bwasm.len())
+    let body = Vec.with_capacity<u8>(256)
+    let out = Vec.with_capacity<u8>(bwasm.len() + 64)
+    unpack_wire_wasm_into(bwasm, mut s_pos, mut s_end, mut code_payload, mut body, mut out)?
     out
 }

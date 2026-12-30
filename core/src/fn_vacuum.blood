@@ -230,7 +230,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                         continue
                     } else {
                         // Restore const if non-empty block type without else (shouldn't happen in valid Wasm)
-                        out.push(Instr.I32Const { v })
+                        push_i32c(mut out, v)
                     }
                 }
             }
@@ -323,9 +323,9 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                 } else if !out2.is_empty() && invert_int_cmp(out2[out2.len() - 1]) is .Some(inv) {
                     out2[out2.len() - 1] = inv
                 } else {
-                    out2.push(Instr.I32Eqz)
+                    push_tag(mut out2, 4u32)
                 }
-                out2.push(Instr.If { bt: BlockType.Empty })
+                push_ctrl(mut out2, 2u32)
                 changed = true
                 j += 2
                 continue

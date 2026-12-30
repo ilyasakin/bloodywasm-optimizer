@@ -57,14 +57,15 @@ pub fn OptOptions.for_level(level: OptLevel) -> OptOptions {
 }
 
 pub fn opt_level_name(level: OptLevel) -> str {
-    match level {
-        OptLevel.O0 => "O0"
-        OptLevel.O1 => "O1"
-        OptLevel.O2 => "O2"
-        OptLevel.O3 => "O3"
-        OptLevel.Os => "Os"
-        OptLevel.Oz => "Oz"
+    let idx: u32 = match level {
+        OptLevel.O0 => 0
+        OptLevel.O1 => 1
+        OptLevel.O2 => 2
+        OptLevel.O3 => 3
+        OptLevel.Os => 4
+        OptLevel.Oz => 5
     }
+    pipe_token_str("O0|O1|O2|O3|Os|Oz", idx)
 }
 
 // Shared Wasm/CLI/SDK bitflag decoder:
@@ -145,6 +146,7 @@ priv enum PassId {
     PgoInstrument
     RelaxedSimd
     MegaSplit
+    VplanSimd
 }
 
 priv struct PipeState {
@@ -194,8 +196,9 @@ priv fn pass_id_name(id: PassId, is_post: bool) -> str {
         PassId.PgoInstrument => 35
         PassId.RelaxedSimd => 36
         PassId.MegaSplit => 37
+        PassId.VplanSimd => 38
     }
-    let tbl = "strip-custom|simplify-globals|module-dce|gufa-global-effects|devirt-rodata-ipsccp|ip-souper-global-scalarize|tail-recursion-elim|sret-scalarize|traps-never-happen|vacuum-dce-tnh|escape-sra|mem2reg|vacuum-dce|souper-dataflow|aegraph|precompute-peephole|simplify-control-flow|simplify-locals|bce-fusion|loop-sroa-simd|gvn-rle-dse-licm|tree-slp-vectorize|coalesce-reorder-locals|dedup-types|dae|hot-cold-split|inlining|inlining-post-devirt|icf|cross-func-outlining|tail-call-opt|memory-packing|reorder-funcs-globals|wire-cluster|wire-align-canon|pgo-instrument|relaxed-simd-fuse|mega-func-decompose"
+    let tbl = "strip-custom|simplify-globals|module-dce|gufa-global-effects|devirt-rodata-ipsccp|ip-souper-global-scalarize|tail-recursion-elim|sret-scalarize|traps-never-happen|vacuum-dce-tnh|escape-sra|mem2reg|vacuum-dce|souper-dataflow|aegraph|precompute-peephole|simplify-control-flow|simplify-locals|bce-fusion|loop-sroa-simd|gvn-rle-dse-licm|tree-slp-vectorize|coalesce-reorder-locals|dedup-types|dae|hot-cold-split|inlining|inlining-post-devirt|icf|cross-func-outlining|tail-call-opt|memory-packing|reorder-funcs-globals|wire-cluster|wire-align-canon|pgo-instrument|relaxed-simd-fuse|mega-func-decompose|vplan-auto-simd"
     let base = pipe_token_str(tbl, idx)
     if is_post { "$base-post" } else { base }
 }
@@ -265,6 +268,7 @@ priv fn exec_pass(
         PassId.PgoInstrument => pass_pgo_instrument(mut m)
         PassId.RelaxedSimd => pass_relaxed_simd_fuse(mut m, lvl)
         PassId.MegaSplit => pass_mega_func_decompose(mut m, lvl)
+        PassId.VplanSimd => pass_vplan_auto_simd(mut m, lvl, opts.traps_never_happen)
     }
     let before = st.cur_bytes
     if ch {
@@ -322,6 +326,7 @@ priv fn run_func_round(
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.GvnLicm, is_post)
         if speed_mode {
             let _ = exec_pass(mut m, opts, pgo, mut st, PassId.TreeSlp, is_post)
+            let _ = exec_pass(mut m, opts, pgo, mut st, PassId.VplanSimd, is_post)
         }
         if opts.enable_relaxed_simd {
             let _ = exec_pass(mut m, opts, pgo, mut st, PassId.RelaxedSimd, is_post)

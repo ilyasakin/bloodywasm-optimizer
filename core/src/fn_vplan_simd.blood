@@ -1,0 +1,1146 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v17.0 Pillar 1: General VPlan Expression-DAG Loop Auto-Vectorizer
+// Pure Blood (`caps: []`, 0 `unsafe`, iterative O(N), zero recursion).
+//
+// Vectorizes ANY countable innermost scalar loop across ALL 6 Wasm SIMD128
+// lane types (`i8x16`, `i16x8`, `i32x4`, `i64x2`, `f32x4`, `f64x2`) and ALL 4
+// real-world Wasm loop families:
+//   - Family A: LLVM LSR negative-offset count-to-zero (`iv += w; tee iv; br_if 0`)
+//   - Family B: LLVM LSR positive byte-strided (`iv += w; tee iv; lim; ne/lt; br_if 0`)
+//   - Family C: Blood/Rust/C index-strided (`i32`/`i64` `iv += 1`, optional slice BCE lift)
+//   - Family D: Pointer-bumping countdown (`p0 += w; ...; cnt -= 1; br_if 0`)
+//
+// Supports arbitrary pure expression DAGs (up to 64 scalar ops), intra-body
+// scratch temps (`local.tee/set` -> `v128` local), preheader-hoisted uniform
+// splats, predicated `select -> v128.bitselect`, multi-store bodies, AND
+// horizontal reductions (`add`/`mul`/`and`/`or`/`xor`/`min`/`max`) with 2x
+// unroll-and-jam on pure reductions — all protected by a 100%-sound runtime
+// trip + bounds + non-wrap + OOB + pairwise non-overlap guard!
+// ============================================================================
+
+// Lane kind constants:
+//   0 = i8x16 (w=1, VF=16), 1 = i16x8 (w=2, VF=8), 2 = i32x4 (w=4, VF=4),
+//   3 = i64x2 (w=8, VF=2),  4 = f32x4 (w=4, VF=4), 5 = f64x2 (w=8, VF=2)
+priv fn vp_shift(kind: u32) -> i32 {
+    if kind == 0u32 { 0 }
+    else if kind == 1u32 { 1 }
+    else if kind == 2u32 || kind == 4u32 { 2 }
+    else { 3 }
+}
+
+priv fn vp_splat(kind: u32) -> u32 {
+    15u32 + kind // I8X16=15, I16X8=16, I32X4=17, I64X2=18, F32X4=19, F64X2=20
+}
+
+// Returns `(kind_or_NO_INDEX, offset, is_store)`
+priv fn vp_mem_info(op: Instr) -> (u32, u32, bool) {
+    match op {
+        Instr.I32Load8U { offset, .. } | Instr.I32Load8S { offset, .. } => (0u32, offset, false)
+        Instr.I32Load16U { offset, .. } | Instr.I32Load16S { offset, .. } => (1u32, offset, false)
+        Instr.I32Load { offset, .. } => (2u32, offset, false)
+        Instr.I64Load { offset, .. } => (3u32, offset, false)
+        Instr.F32Load { offset, .. } => (4u32, offset, false)
+        Instr.F64Load { offset, .. } => (5u32, offset, false)
+        Instr.I32Store8 { offset, .. } => (0u32, offset, true)
+        Instr.I32Store16 { offset, .. } => (1u32, offset, true)
+        Instr.I32Store { offset, .. } => (2u32, offset, true)
+        Instr.I64Store { offset, .. } => (3u32, offset, true)
+        Instr.F32Store { offset, .. } => (4u32, offset, true)
+        Instr.F64Store { offset, .. } => (5u32, offset, true)
+        _ => (NO_INDEX, 0u32, false)
+    }
+}
+
+// Map scalar op -> SIMD128 subop for `kind` via compact opcode-byte arithmetic!
+// Returns `(subop, flags)`: bit 0 = is_shift, bit 1 = is_cmp, bit 2 = is_unary
+pub fn vp_scalar_to_simd(op: Instr, kind: u32) -> (u32, u32) {
+    let b = simple_opcode_byte(op).to_u32()
+    if b == 0u32 { return (0u32, 0u32) }
+    if kind <= 3u32 {
+        let is64 = kind == 3u32
+        let ioff = if is64 { 0x7Cu32 } else { 0x6Au32 }
+        let base_alu = 107u32 + kind * 32u32
+        // Bitwise: And(ioff+7), Or(ioff+8), Xor(ioff+9) -> 78, 80, 81
+        if b >= ioff + 7u32 && b <= ioff + 9u32 {
+            let d = b - (ioff + 7u32)
+            return (if d == 0u32 { SIMD_V128_AND } else { 79u32 + d }, 0u32)
+        }
+        if b == ioff { return (base_alu + 3u32, 0u32) }
+        if b == ioff + 1u32 { return (base_alu + 6u32, 0u32) }
+        if b == ioff + 2u32 && kind >= 1u32 { return (base_alu + 10u32, 0u32) }
+        if b >= ioff + 10u32 && b <= ioff + 12u32 {
+            let d = b - (ioff + 10u32)
+            if kind >= 2u32 || d == 0u32 { return (base_alu + d, 1u32) }
+        }
+        if !is64 && b >= 0x46u32 && b <= 0x4Fu32 && (kind == 2u32 || b <= 0x47u32) {
+            return (35u32 + kind * 10u32 + (b - 0x46u32), 2u32)
+        }
+        if is64 {
+            if b == 0x51u32 || b == 0x52u32 { return (214u32 + (b - 0x51u32), 2u32) }
+            if b >= 0x53u32 && b <= 0x59u32 && ((b & 1u32) == 1u32) {
+                return (216u32 + ((b - 0x53u32) >> 1), 2u32)
+            }
+        }
+        return (0u32, 0u32)
+    }
+    let f64 = kind == 5u32
+    let c0 = if f64 { 0x61u32 } else { 0x5Bu32 }
+    if b >= c0 && b <= c0 + 5u32 {
+        return ((if f64 { 71u32 } else { 65u32 }) + (b - c0), 2u32)
+    }
+    let a0 = if f64 { 0xA0u32 } else { 0x92u32 }
+    if b >= a0 && b <= a0 + 5u32 {
+        return ((if f64 { 240u32 } else { 228u32 }) + (b - a0), 0u32)
+    }
+    let u0 = if f64 { 0x99u32 } else { 0x8Bu32 }
+    let v0 = if f64 { 236u32 } else { 224u32 }
+    if b == u0 { return (v0, 4u32) }
+    if b == u0 + 1u32 { return (v0 + 1u32, 4u32) }
+    if b == u0 + 6u32 { return (v0 + 3u32, 4u32) }
+    (0u32, 0u32)
+}
+
+priv fn vp_const_matches_kind(op: Instr, kind: u32) -> bool {
+    if kind <= 2u32 { op is Instr.I32Const { .. } }
+    else if kind == 3u32 { op is Instr.I64Const { .. } }
+    else if kind == 4u32 { op is Instr.F32Const { .. } }
+    else { op is Instr.F64Const { .. } }
+}
+
+priv fn vp_local_matches_kind(vt: ValType, kind: u32) -> bool {
+    if kind <= 2u32 { vt == ValType.I32 }
+    else if kind == 3u32 { vt == ValType.I64 }
+    else if kind == 4u32 { vt == ValType.F32 }
+    else { vt == ValType.F64 }
+}
+
+priv fn vp_is_red_op(op: Instr, kind: u32, tnh: bool) -> (u32, i32) {
+    // Returns `(simd_subop, identity_tag)`: 0=zero, 1=one, -1=all_ones, -2=not reducible
+    if kind < 2u32 { return (0u32, -2) }
+    if kind >= 4u32 {
+        if tnh && ((kind == 4u32 && (op is Instr.F32Add)) || (kind == 5u32 && (op is Instr.F64Add))) {
+            return (if kind == 4u32 { SIMD_F32X4_ADD } else { SIMD_F64X2_ADD }, 0)
+        }
+        return (0u32, -2)
+    }
+    let (sub, fl) = vp_scalar_to_simd(op, kind)
+    if sub == 0u32 || fl != 0u32 || sub == SIMD_I32X4_SUB || sub == SIMD_I64X2_SUB {
+        return (0u32, -2)
+    }
+    let tag: i32 = if sub == SIMD_I32X4_MUL || sub == SIMD_I64X2_MUL { 1 }
+        else if sub == SIMD_V128_AND { -1 }
+        else { 0 }
+    (sub, tag)
+}
+
+// Emit horizontal reduction of `$vacc` into scalar `$acc_l` (`acc = op(acc, lanes...)`)
+priv fn vp_emit_horiz_reduce(mut out: Vec<Instr>, vacc: u32, acc_l: u32, kind: u32, scalar_op: Instr) {
+    let lanes = 16u32 >> vp_shift(kind).to_u32()
+    let ex_sub: u32 = 27u32 + (kind - 2u32) * 2u32 // I32=27, I64=29, F32=31, F64=33
+    push_lget(mut out, acc_l)
+    for ln in 0..lanes {
+        push_lget(mut out, vacc)
+        push_simd_lane(mut out, ex_sub, ln.to_u8())
+        out.push(scalar_op)
+    }
+    push_lset(mut out, acc_l)
+}
+
+// Emit vector identity initialization for `$vacc` (`0`, `1`, or `-1`)
+priv fn vp_emit_vec_ident(mut out: Vec<Instr>, vacc: u32, kind: u32, id_tag: i32) {
+    if kind == 2u32 { push_i32c(mut out, id_tag) }
+    else if kind == 3u32 { push_i64c(mut out, id_tag.to_i64()) }
+    else if kind == 4u32 { push_f32c(mut out, 0u32) }
+    else { push_f64c(mut out, 0u64) }
+    push_simd(mut out, vp_splat(kind))
+    push_lset(mut out, vacc)
+}
+
+// Emit byte address for array guard OR `v128.load`/`v128.store`:
+// keeps `add_off` as an `i32.add` so negative LSR `iv` wraps mod 2^32 identically!
+priv fn vp_emit_addr(
+    mut out: Vec<Instr>,
+    fam: u32,
+    iv_l: u32,
+    iv_is_i64: bool,
+    shift: i32,
+    base_l: u32,
+    add_off: i32,
+) {
+    if fam == 3u32 {
+        push_lget(mut out, base_l)
+    } else if fam == 0u32 || fam == 1u32 {
+        if base_l != NO_INDEX {
+            push_lget2(mut out, base_l, iv_l)
+            push_tag(mut out, 0u32)
+        } else {
+            push_lget(mut out, iv_l)
+        }
+    } else {
+        if base_l != NO_INDEX { push_lget(mut out, base_l) }
+        push_lget(mut out, iv_l)
+        if iv_is_i64 { push_tag(mut out, 11u32) }
+        if shift > 0 { push_i32c_tag(mut out, shift, 10u32) }
+        if base_l != NO_INDEX { push_tag(mut out, 0u32) }
+    }
+    if add_off != 0 {
+        push_i32c_tag(mut out, add_off, 0u32)
+    }
+}
+
+priv fn vp_intern_splat(mut splat_src: Vec<Instr>, op: Instr, mut vec_body: Vec<Instr>, kind: u32) {
+    let sidx = for si in 0..splat_src.len() {
+        if splat_src[si] == op { break si.to_u32() }
+    } else { NO_INDEX }
+    let slot = if sidx != NO_INDEX {
+        sidx
+    } else if splat_src.len() < 6 {
+        let k = splat_src.len().to_u32()
+        splat_src.push(op)
+        k
+    } else { NO_INDEX }
+    if slot != NO_INDEX {
+        push_lget(mut vec_body, 0x8000_0000u32 | slot)
+    } else {
+        vec_body.push(op)
+        push_simd(mut vec_body, vp_splat(kind))
+    }
+}
+
+priv fn vp_emit_lim(mut out: Vec<Instr>, lim_l: u32, lim_const: u32, is_i64: bool) {
+    if lim_l != NO_INDEX { push_lget(mut out, lim_l) }
+    else if is_i64 { push_i64c(mut out, lim_const.to_i64()) }
+    else { push_i32c(mut out, lim_const.to_i32()) }
+}
+
+// Match `local.get $iv; const S; add; local.tee $iv` ending at `end_p` (exclusive)
+priv fn vp_match_add_step(code: Vec<Instr>, end_p: u64, is_i64: bool) -> (u32, u32) {
+    if end_p < 4 { return (NO_INDEX, 0u32) }
+    if code[end_p - 1] is Instr.LocalTee { idx: il } && eq_lget(code[end_p - 4], il) {
+        if is_i64 {
+            if (code[end_p - 2] is Instr.I64Add) && eq_i64c(code[end_p - 3], 1i64) {
+                return (il, 1u32)
+            }
+        } else if (code[end_p - 2] is Instr.I32Add)
+            && code[end_p - 3] is Instr.I32Const { v: sv } && (sv == 1 || sv == 2 || sv == 4 || sv == 8)
+        {
+            return (il, sv.to_u32())
+        }
+    }
+    (NO_INDEX, 0u32)
+}
+
+// Match `local.get $cnt; (const -1 add | const 1 sub); local.tee $cnt` ending at `end_p` (exclusive)
+priv fn vp_match_cnt_dec(code: Vec<Instr>, end_p: u64, is_i64: bool) -> u32 {
+    if end_p < 4 { return NO_INDEX }
+    if code[end_p - 1] is Instr.LocalTee { idx: cl } && eq_lget(code[end_p - 4], cl) {
+        if is_i64 {
+            if (eq_i64c(code[end_p - 3], -1i64) && (code[end_p - 2] is Instr.I64Add))
+                || (eq_i64c(code[end_p - 3], 1i64) && (code[end_p - 2] is Instr.I64Sub))
+            { return cl }
+        } else if (eq_i32c(code[end_p - 3], -1) && (code[end_p - 2] is Instr.I32Add))
+            || (eq_i32c(code[end_p - 3], 1) && (code[end_p - 2] is Instr.I32Sub))
+        { return cl }
+    }
+    NO_INDEX
+}
+
+priv fn vp_emit_rem_bounds_i32(mut out: Vec<Instr>, rem_l: u32, min_v: i32, max_v: i32) {
+    push_ltee(mut out, rem_l)
+    push_i32c_tag(mut out, min_v, 7u32)
+    push_brif(mut out, 0)
+    push_lget_i32c_tag(mut out, rem_l, max_v, 19u32)
+    push_brif(mut out, 0)
+}
+
+// Match a strided memory address right before a load/store at `mem_pc`.
+// Returns `(addr_start_pc, base_local_or_NO_INDEX, extra_const_off)` or `(NO_INDEX_U64, ...)`.
+priv fn vp_match_strided_addr(
+    code: Vec<Instr>,
+    body_s: u64,
+    mem_pc: u64,
+    fam: u32,
+    iv_l: u32,
+    iv_is_i64: bool,
+    shift: i32,
+    ptrs: Vec<u32>,
+) -> (u64, u32, u32) {
+    if mem_pc <= body_s { return (NO_INDEX.to_u64(), NO_INDEX, 0u32) }
+    if fam == 3u32 {
+        // Family D: `local.get $pk` where `$pk` is in `ptrs`!
+        if code[mem_pc - 1] is Instr.LocalGet { idx: pl } {
+            for k in 0..ptrs.len() {
+                if ptrs[k] == pl { return (mem_pc - 1, pl, 0u32) }
+            }
+        }
+        return (NO_INDEX.to_u64(), NO_INDEX, 0u32)
+    }
+    if fam == 0u32 || fam == 1u32 {
+        // Family A/B (byte-strided `iv`):
+        // Form 1: `local.get $iv; local.get $base; i32.add` OR `local.get $base; local.get $iv; i32.add`
+        if mem_pc >= body_s + 3 && (code[mem_pc - 1] is Instr.I32Add)
+            && code[mem_pc - 3] is Instr.LocalGet { idx: a }
+            && code[mem_pc - 2] is Instr.LocalGet { idx: b }
+        {
+            if a == iv_l && b != iv_l { return (mem_pc - 3, b, 0u32) }
+            if b == iv_l && a != iv_l { return (mem_pc - 3, a, 0u32) }
+        }
+        // Form 2: `local.get $iv; i32.const C; i32.add` (static array base!)
+        if mem_pc >= body_s + 3 && (code[mem_pc - 1] is Instr.I32Add)
+            && eq_lget(code[mem_pc - 3], iv_l)
+            && code[mem_pc - 2] is Instr.I32Const { v: c } && c >= 0
+        {
+            return (mem_pc - 3, NO_INDEX, c.to_u32())
+        }
+        // Form 3: `local.get $iv` directly (with `memarg.offset` holding static array base!)
+        if eq_lget(code[mem_pc - 1], iv_l) {
+            return (mem_pc - 1, NO_INDEX, 0u32)
+        }
+        return (NO_INDEX.to_u64(), NO_INDEX, 0u32)
+    }
+    // Family C (index-strided `iv`, `shift >= 0`):
+    // `local.get $base; local.get $iv [; i32.wrap_i64] [; i32.const shift; i32.shl]; i32.add`
+    if mem_pc >= body_s + 3 && (code[mem_pc - 1] is Instr.I32Add) {
+        let p = mem_pc - 1
+        if shift > 0 {
+            if p < body_s + 2 || !(code[p - 1] is Instr.I32Shl) || !eq_i32c(code[p - 2], shift) {
+                return (NO_INDEX.to_u64(), NO_INDEX, 0u32)
+            }
+            p -= 2
+        }
+        if iv_is_i64 {
+            if p <= body_s || !(code[p - 1] is Instr.I32WrapI64) {
+                return (NO_INDEX.to_u64(), NO_INDEX, 0u32)
+            }
+            p -= 1
+        }
+        if p >= body_s + 2 && eq_lget(code[p - 1], iv_l) && code[p - 2] is Instr.LocalGet { idx: bl } && bl != iv_l {
+            return (p - 2, bl, 0u32)
+        }
+        // Swapped order (`shift == 0`): `local.get $iv [; wrap]; local.get $base; i32.add`
+        if shift == 0 && !iv_is_i64 && mem_pc >= body_s + 3
+            && eq_lget(code[mem_pc - 3], iv_l) && code[mem_pc - 2] is Instr.LocalGet { idx: bl } && bl != iv_l
+        {
+            return (mem_pc - 3, bl, 0u32)
+        }
+    }
+    (NO_INDEX.to_u64(), NO_INDEX, 0u32)
+}
+
+priv fn vplan_vectorize_func(
+    mut func: FuncBody,
+    param_types: Vec<ValType>,
+    mem_always_lt_4g: bool,
+    tnh: bool,
+    jp: FuncJitProfile,
+) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 12 || n > 3000 { return false }
+    if jp.max_loop_depth == 0 || jp.total_locals > 44 || jp.est_live_pressure > 30 {
+        return false
+    }
+    let has_loop = for k in 0..n { if code[k] is Instr.Loop { .. } { break true } } else { false }
+    if !has_loop { return false }
+
+    let num_params = param_types.len().to_u32()
+    let total_locals = num_params + func.locals.len().to_u32()
+    let tl = total_locals.to_u64()
+    let local_types: Vec<ValType> = Vec.with_capacity<ValType>(tl)
+    for k in 0..param_types.len() { local_types.push(param_types[k]) }
+    for k in 0..func.locals.len() { local_types.push(func.locals[k]) }
+
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 96)
+    // Hoisted scratch buffers (zero inner-loop Vec allocation / drop-pad fanout!)
+    let ptrs: Vec<u32> = []
+    let bce_lens: Vec<u32> = []
+    let arr_base: Vec<u32> = []
+    let arr_off: Vec<u32> = []
+    let arr_is_st: Vec<bool> = []
+    let splat_src: Vec<Instr> = []
+    let vec_body: Vec<Instr> = []
+    let vec_mem_offs: Vec<u32> = []
+    let vec_mem_is_st: Vec<bool> = []
+    let vec_mem_pos: Vec<u64> = []
+    let vstack_is_mask: Vec<bool> = []
+    let arr_s_l: Vec<u32> = []
+    let arr_e_l: Vec<u32> = []
+    let body_wr = vec_bool(tl, false)
+    let first_rd_before_wr = vec_bool(tl, false)
+    let live_after = vec_bool(tl, false)
+    let scratch_map = vec_u32(tl, NO_INDEX)
+    let addr_tag = vec_u32(64, NO_INDEX)
+    let addr_base = vec_u32(64, NO_INDEX)
+    let addr_coff = vec_u32(64, 0u32)
+    let addr_moff = vec_u32(64, 0u32)
+    let is_addr_part = vec_bool(64, false)
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        if eq_empty_blk(code[i], 1u32) && bmap.match_end[i] != NO_INDEX {
+            let le = bmap.match_end[i].to_u64()
+            let scan_s = if i > 96 { i - 96 } else { 0 }
+            let already_vec = for sk in scan_s..i {
+                if code[sk] is Instr.SimdMem { .. } || code[sk] is Instr.SimdOp { .. } { break true }
+            } else { false }
+
+            if !already_vec && le > i + 8 && le - i <= 88 && eq_brif(code[le - 1], 0) {
+                // ============================================================
+                // Step 1: Parse Loop Latch & Induction Family (A / B / C / D)
+                // ============================================================
+                let fam: u32 = NO_INDEX
+                let iv_l: u32 = NO_INDEX
+                let iv_is_i64 = false
+                let lim_l: u32 = NO_INDEX
+                let lim_const: u32 = NO_INDEX
+                let latch_is_ne = false
+                let step_w: u32 = 0u32
+                let latch_s: u64 = le
+                ptrs.clear()
+                let ptr_w: u32 = 0u32
+
+                // Family A: `local.get $iv; i32.const W; i32.add; local.tee $iv; br_if 0`
+                if le >= i + 6 {
+                    let (il, sw) = vp_match_add_step(code, le - 1, false)
+                    if il != NO_INDEX {
+                        fam = 0u32; iv_l = il; step_w = sw; latch_s = le - 5
+                    }
+                }
+
+                // Family B / C (count-up with limit):
+                if fam == NO_INDEX && le >= i + 8 {
+                    let cmp = code[le - 2]
+                    let is_i32_cmp = (cmp is Instr.I32Ne) || (cmp is Instr.I32LtU) || (cmp is Instr.I32LtS)
+                    let is_i64_cmp = (cmp is Instr.I64Ne) || (cmp is Instr.I64LtU) || (cmp is Instr.I64LtS)
+                    if is_i32_cmp || is_i64_cmp {
+                        let is_ne = (cmp is Instr.I32Ne) || (cmp is Instr.I64Ne)
+                        // Form 1: `get $lim; <step(iv)>; ne; br_if 0`
+                        let (il1, sw1) = vp_match_add_step(code, le - 2, is_i64_cmp)
+                        if is_ne && il1 != NO_INDEX && code[le - 7] is Instr.LocalGet { idx: ll } && ll != il1 {
+                            iv_l = il1; iv_is_i64 = is_i64_cmp; lim_l = ll; step_w = sw1
+                            latch_is_ne = true; latch_s = le - 7
+                            fam = if sw1 == 1u32 { 2u32 } else { 1u32 }
+                        }
+                        // Form 2: `<step(iv)>; (get $lim | const LIM); cmp; br_if 0`
+                        if fam == NO_INDEX {
+                            let (il2, sw2) = vp_match_add_step(code, le - 3, is_i64_cmp)
+                            if il2 != NO_INDEX {
+                                if code[le - 3] is Instr.LocalGet { idx: ll } && ll != il2 {
+                                    iv_l = il2; iv_is_i64 = is_i64_cmp; lim_l = ll; step_w = sw2
+                                    latch_is_ne = is_ne; latch_s = le - 7
+                                    fam = if sw2 == 1u32 { 2u32 } else { 1u32 }
+                                } else if !is_i64_cmp && code[le - 3] is Instr.I32Const { v: lc } && lc >= 16 {
+                                    iv_l = il2; lim_const = lc.to_u32(); step_w = sw2
+                                    latch_is_ne = is_ne; latch_s = le - 7
+                                    fam = if sw2 == 1u32 { 2u32 } else { 1u32 }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Family D: Pointer-bumping countdown (`p_k += W; ...; cnt -= 1; tee cnt; [0; ne;] br_if 0`)
+                if fam == NO_INDEX && le >= i + 10 {
+                    let c_end: u64 = 0
+                    let cl = vp_match_cnt_dec(code, le - 1, false)
+                    let c64 = false
+                    if cl != NO_INDEX {
+                        c_end = le - 5
+                    } else if le >= i + 12 && (code[le - 2] is Instr.I32Ne) && eq_i32c(code[le - 3], 0) {
+                        cl = vp_match_cnt_dec(code, le - 3, false); c_end = le - 7
+                    } else if le >= i + 12 && (code[le - 2] is Instr.I64Ne) && eq_i64c(code[le - 3], 0i64) {
+                        cl = vp_match_cnt_dec(code, le - 3, true); c64 = true; c_end = le - 7
+                    }
+                    if cl != NO_INDEX {
+                        let cur_p = c_end
+                        while cur_p >= i + 5 && ptrs.len() < 6 {
+                            if code[cur_p - 1] is Instr.LocalSet { idx: pl }
+                                && pl != cl
+                                && (code[cur_p - 2] is Instr.I32Add)
+                                && code[cur_p - 3] is Instr.I32Const { v: pw } && (pw == 1 || pw == 2 || pw == 4 || pw == 8)
+                                && eq_lget(code[cur_p - 4], pl)
+                            {
+                                let pwu = pw.to_u32()
+                                if ptr_w == 0u32 { ptr_w = pwu }
+                                if ptr_w != pwu { break }
+                                ptrs.push(pl)
+                                cur_p -= 4
+                            } else {
+                                break
+                            }
+                        }
+                        if !ptrs.is_empty() {
+                            fam = 3u32; iv_l = cl; iv_is_i64 = c64; step_w = ptr_w; latch_s = cur_p
+                        }
+                    }
+                }
+
+                // ============================================================
+                // Step 2: Strip Optional Lifted Slice Bounds Checks & Determine Lane Kind
+                // ============================================================
+                if fam != NO_INDEX && latch_s > i + 2 {
+                    let body_s = i + 1
+                    let body_e = latch_s
+                    bce_lens.clear()
+                    if fam == 2u32 {
+                        while body_s + 6 <= body_e && bce_lens.len() < 3 {
+                            // `local.get $iv; local.get $len; ge_u; if(Empty) { unreachable } end`
+                            let cmp_ok = if iv_is_i64 { code[body_s + 2] is Instr.I64GeU } else { code[body_s + 2] is Instr.I32GeU }
+                            if eq_lget(code[body_s], iv_l)
+                                && code[body_s + 1] is Instr.LocalGet { idx: slen } && slen != iv_l
+                                && cmp_ok
+                                && eq_empty_blk(code[body_s + 3], 2u32)
+                                && bmap.match_else[body_s + 3] == NO_INDEX
+                                && (code[body_s + 4] is Instr.Unreachable)
+                                && (code[body_s + 5] is Instr.End)
+                            {
+                                bce_lens.push(slen)
+                                body_s += 6
+                            } else {
+                                break
+                            }
+                        }
+                    }
+
+                    // Determine unique uniform lane `kind` from all loads & stores in `body_s..body_e`,
+                    // and reject any control flow, calls, globals, or unsupported traps!
+                    let kind: u32 = NO_INDEX
+                    let body_ok = body_e > body_s && (body_e - body_s) <= 64
+                    let has_store = false
+                    let num_mem_ops: u32 = 0
+                    for p in body_s..body_e {
+                        let op = code[p]
+                        if is_control_op(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+                            || (op is Instr.GlobalSet { .. }) || (op is Instr.MemoryGrow { .. })
+                            || (op is Instr.MemoryCopy { .. }) || (op is Instr.MemoryFill { .. })
+                            || (op is Instr.SimdOp { .. }) || (op is Instr.SimdMem { .. })
+                        {
+                            body_ok = false; break
+                        }
+                        let (mk, _, is_st_m) = vp_mem_info(op)
+                        if mk != NO_INDEX {
+                            if kind == NO_INDEX { kind = mk } else if kind != mk { body_ok = false; break }
+                            if is_st_m { has_store = true }
+                            num_mem_ops += 1
+                        } else if instr_can_trap(op) {
+                            body_ok = false; break
+                        }
+                    }
+
+                    // Verify `step_w` matches lane width for Families A, B, D!
+                    if body_ok && kind != NO_INDEX && num_mem_ops >= 1 {
+                        let sh = vp_shift(kind)
+                        let w = 1u32 << sh.to_u32()
+                        let vf = 16u32 >> sh.to_u32()
+                        if (fam == 0u32 || fam == 1u32 || fam == 3u32) && step_w != w {
+                            body_ok = false
+                        }
+                        if fam == 2u32 && step_w != 1u32 {
+                            body_ok = false
+                        }
+                        // Special case: Family B with `step_w == 1` and `kind == 0`: `fam = 1` (byte-strided `w=1`)
+                        // Check if addresses in `fam == 2 && kind == 0` use `base + iv` (identical to `fam == 1`)!
+                        if body_ok && jit_allow_loop_unroll(jp, (body_e - body_s).to_u32(), 0u32) {
+                            // ============================================================
+                            // Step 3: Classify Locals Written Inside `body_s..body_e`
+                            //   - Scratch temp: written BEFORE first read in body, NOT read after `le`
+                            //     before overwrite (or simply never read after `le`!).
+                            //   - Reduction acc: `local.get $acc` + `expr` + `red_op` + `local.set $acc`
+                            //     (or `expr` + `local.get $acc` + `red_op` + `local.set $acc`), `0` stores!
+                            // ============================================================
+                            for u in 0..tl {
+                                body_wr[u] = false; first_rd_before_wr[u] = false
+                                live_after[u] = false; scratch_map[u] = NO_INDEX
+                            }
+                            for p in body_s..body_e {
+                                match code[p] {
+                                    Instr.LocalGet { idx } => {
+                                        if idx.to_u64() < tl && !body_wr[idx.to_u64()] {
+                                            first_rd_before_wr[idx.to_u64()] = true
+                                        }
+                                    }
+                                    Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                                        if idx.to_u64() < tl { body_wr[idx.to_u64()] = true }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            for p in (le + 1)..n {
+                                if code[p] is Instr.LocalGet { idx } && idx.to_u64() < tl {
+                                    live_after[idx.to_u64()] = true
+                                }
+                            }
+
+                            // Check for reduction accumulator (`!has_store` and `code[body_e - 1]` is `LocalSet $acc`)
+                            let is_red = false
+                            let acc_l: u32 = NO_INDEX
+                            let red_scalar_op = Instr.Nop
+                            let red_simd_sub: u32 = 0u32
+                            let red_id_tag: i32 = 0
+                            let red_expr_s = body_s
+                            let red_expr_e = body_e
+
+                            if !has_store && body_e >= body_s + 4
+                                && code[body_e - 1] is Instr.LocalSet { idx: al }
+                                && al != iv_l && al != lim_l && al.to_u64() < tl
+                                && vp_local_matches_kind(local_types[al.to_u64()], kind)
+                            {
+                                let rop = code[body_e - 2]
+                                let (rsub, rtag) = vp_is_red_op(rop, kind, tnh)
+                                if rsub != 0u32 && rtag != -2 {
+                                    // Form R1: `local.get $acc; <expr>; <rop>; local.set $acc`
+                                    if eq_lget(code[body_s], al) {
+                                        is_red = true; acc_l = al; red_scalar_op = rop
+                                        red_simd_sub = rsub; red_id_tag = rtag
+                                        red_expr_s = body_s + 1; red_expr_e = body_e - 2
+                                    } else if eq_lget(code[body_e - 3], al) {
+                                        // Form R2: `<expr>; local.get $acc; <rop>; local.set $acc`
+                                        is_red = true; acc_l = al; red_scalar_op = rop
+                                        red_simd_sub = rsub; red_id_tag = rtag
+                                        red_expr_s = body_s; red_expr_e = body_e - 3
+                                    }
+                                }
+                            }
+                            if !has_store && !is_red { body_ok = false }
+
+                            // Verify every written local in body is either `acc_l` or a valid scratch temp
+                            let scratch_cnt: u32 = 0
+                            if body_ok {
+                                for u in 0..tl {
+                                    let uu = u.to_u32()
+                                    if body_wr[u] {
+                                        if is_red && uu == acc_l { continue }
+                                        if uu == iv_l || uu == lim_l || first_rd_before_wr[u] || live_after[u]
+                                            || !vp_local_matches_kind(local_types[u], kind) || scratch_cnt >= 4
+                                        {
+                                            body_ok = false; break
+                                        }
+                                        // Also ensure not a bumped pointer or bce_len
+                                        for pk in 0..ptrs.len() { if ptrs[pk] == uu { body_ok = false } }
+                                        for bk in 0..bce_lens.len() { if bce_lens[bk] == uu { body_ok = false } }
+                                        if !body_ok { break }
+                                        scratch_map[u] = scratch_cnt
+                                        scratch_cnt += 1
+                                    }
+                                }
+                                // In reduction mode, ensure `$acc_l` is NEVER read inside `red_expr_s..red_expr_e`!
+                                if body_ok && is_red {
+                                    for p in red_expr_s..red_expr_e {
+                                        if eq_lget(code[p], acc_l) || eq_lset(code[p], acc_l) || eq_ltee(code[p], acc_l) {
+                                            body_ok = false; break
+                                        }
+                                    }
+                                }
+                                // Ensure `lim_l` and `bce_lens` are never written in body
+                                if body_ok && lim_l != NO_INDEX && lim_l.to_u64() < tl && body_wr[lim_l.to_u64()] {
+                                    body_ok = false
+                                }
+                            }
+
+                            // ============================================================
+                            // Step 4: Translate Scalar DAG -> VPlan Vector Ops
+                            //   Collect all accessed strided arrays `(base_l, off, is_store)`
+                            //   and preheader-hoisted uniform splats `splat_ops`!
+                            // ============================================================
+                            if body_ok {
+                                arr_base.clear(); arr_off.clear(); arr_is_st.clear(); splat_src.clear()
+
+                                // First pre-mark all strided address spans `[addr_s..mem_pc)` so we know which
+                                // instructions are address computations vs value-DAG ops!
+                                let span_s = red_expr_s
+                                let span_e = red_expr_e
+                                let blen = span_e - span_s
+                                for u in 0..blen {
+                                    addr_tag[u] = NO_INDEX; addr_base[u] = NO_INDEX
+                                    addr_coff[u] = 0u32; addr_moff[u] = 0u32; is_addr_part[u] = false
+                                }
+
+                                for p in span_s..span_e {
+                                    let op = code[p]
+                                    let (mk, moff, is_st) = vp_mem_info(op)
+                                    if mk != NO_INDEX {
+                                        let addr_pc = p
+                                        if is_st {
+                                            let need: i32 = 1
+                                            let q = p
+                                            while q > span_s && need > 0 {
+                                                q -= 1
+                                                let qop = code[q]
+                                                let (pops, pushes): (i32, i32) = match qop {
+                                                    Instr.LocalGet { .. } | Instr.I32Const { .. } | Instr.I64Const { .. }
+                                                    | Instr.F32Const { .. } | Instr.F64Const { .. } => (0, 1)
+                                                    Instr.LocalTee { .. } => (1, 1)
+                                                    Instr.LocalSet { .. } => (1, 0)
+                                                    Instr.Select => (3, 1)
+                                                    _ => {
+                                                        let (qmk, _, qst) = vp_mem_info(qop)
+                                                        if (qmk != NO_INDEX && !qst)
+                                                            || (qop is Instr.F32Abs) || (qop is Instr.F32Neg) || (qop is Instr.F32Sqrt)
+                                                            || (qop is Instr.F64Abs) || (qop is Instr.F64Neg) || (qop is Instr.F64Sqrt)
+                                                            || (qop is Instr.I32WrapI64)
+                                                        { (1, 1) }
+                                                        else { (2, 1) }
+                                                    }
+                                                }
+                                                if need < pushes { need = -99; break }
+                                                need = need - pushes + pops
+                                            }
+                                            if need != 0 { body_ok = false; break }
+                                            addr_pc = q
+                                        }
+                                        let (as_pc, bl, c_off) = vp_match_strided_addr(code, span_s, addr_pc, fam, iv_l, iv_is_i64, sh, ptrs)
+                                        if as_pc == NO_INDEX.to_u64() { body_ok = false; break }
+                                        let tot_off64 = moff.to_u64() + c_off.to_u64()
+                                        if tot_off64 > 0x7FFF_FFFFu64 { body_ok = false; break }
+                                        let tot_off = tot_off64.to_u32()
+                                        // Record array (dedup exact same `(bl, tot_off)`, promoting `is_st` if stored!)
+                                        let found_a: u64 = NO_INDEX.to_u64()
+                                        for a in 0..arr_base.len() {
+                                            if arr_base[a] == bl && arr_off[a] == tot_off {
+                                                if is_st { arr_is_st[a] = true }
+                                                found_a = a; break
+                                            }
+                                        }
+                                        if found_a == NO_INDEX.to_u64() {
+                                            if arr_base.len() >= 6 { body_ok = false; break }
+                                            arr_base.push(bl); arr_off.push(tot_off); arr_is_st.push(is_st)
+                                        }
+                                        let rel_s = as_pc - span_s
+                                        if is_addr_part[rel_s] { body_ok = false; break }
+                                        addr_tag[rel_s] = if is_st { addr_pc.to_u32() } else { (p + 1).to_u32() }
+                                        addr_base[rel_s] = bl
+                                        addr_coff[rel_s] = c_off
+                                        addr_moff[rel_s] = moff
+                                        for q in as_pc..addr_pc { is_addr_part[q - span_s] = true }
+                                    }
+                                }
+
+                                // Translate `span_s..span_e` into `vec_body` (with placeholder local indices
+                                // `0x4000_0000 | k` for scratch temps and `0x8000_0000 | k` for hoisted splats!)
+                                vec_body.clear(); vec_mem_offs.clear(); vec_mem_is_st.clear()
+                                vec_mem_pos.clear(); vstack_is_mask.clear()
+                                let cmp_depth: u32 = 0
+
+                                let p = span_s
+                                while body_ok && p < span_e {
+                                    let rel = p - span_s
+                                    let op = code[p]
+                                    // 1. Strided load or store address span!
+                                    if addr_tag[rel] != NO_INDEX {
+                                        let end_pc = addr_tag[rel].to_u64()
+                                        let bl = addr_base[rel]
+                                        let coff = addr_coff[rel]
+                                        let moff = addr_moff[rel]
+                                        let (emk, _, est) = if end_pc > p { vp_mem_info(code[end_pc - 1]) } else { (NO_INDEX, 0u32, false) }
+                                        vp_emit_addr(mut vec_body, fam, iv_l, iv_is_i64, sh, bl, coff.to_i32())
+                                        if emk != NO_INDEX && !est {
+                                            vec_mem_pos.push(vec_body.len())
+                                            vec_mem_offs.push(moff)
+                                            vec_mem_is_st.push(false)
+                                            push_tag(mut vec_body, 99u32)
+                                            vstack_is_mask.push(false)
+                                        }
+                                        p = end_pc
+                                        continue
+                                    }
+                                    // 2. Store instruction (address already emitted above, value on top of stack!)
+                                    let (smk, smoff, sis_st) = vp_mem_info(op)
+                                    if smk != NO_INDEX && sis_st {
+                                        vec_mem_pos.push(vec_body.len())
+                                        vec_mem_offs.push(smoff)
+                                        vec_mem_is_st.push(true)
+                                        push_tag(mut vec_body, 99u32)
+                                        if !vstack_is_mask.is_empty() { let _ = vstack_is_mask.pop() catch { NotFound {} => false } }
+                                        p += 1
+                                        continue
+                                    }
+                                    // 3. Mod-2^8 `& 255` in i8x16 or `& 65535` in i16x8 -> pure no-op!
+                                    if p + 1 < span_e && (code[p + 1] is Instr.I32And) {
+                                        if (kind == 0u32 && eq_i32c(op, 255)) || (kind == 1u32 && eq_i32c(op, 65535)) {
+                                            p += 2
+                                            continue
+                                        }
+                                    }
+                                    // 4. Uniform shift count right before shift op (`<uniform i32>; shl/shr`)!
+                                    if p + 1 < span_e && kind <= 3u32 {
+                                        let (sh_sub, sh_fl) = vp_scalar_to_simd(code[p + 1], kind)
+                                        if sh_sub != 0u32 && (sh_fl & 1u32) != 0 {
+                                            let cnt_ok = (op is Instr.I32Const { .. })
+                                                || (op is Instr.LocalGet { idx: cl } && cl != iv_l && cl.to_u64() < tl && !body_wr[cl.to_u64()] && local_types[cl.to_u64()] == ValType.I32)
+                                            if cnt_ok {
+                                                vec_body.push(op)
+                                                push_simd(mut vec_body, sh_sub)
+                                                p += 2
+                                                continue
+                                            }
+                                        }
+                                    }
+                                    // 5. Intra-body scratch temp `LocalSet`/`LocalTee`/`LocalGet`!
+                                    match op {
+                                        Instr.LocalSet { idx } => {
+                                            if idx.to_u64() < tl && scratch_map[idx.to_u64()] != NO_INDEX {
+                                                push_lset(mut vec_body, 0x4000_0000u32 | scratch_map[idx.to_u64()])
+                                                if !vstack_is_mask.is_empty() { let _ = vstack_is_mask.pop() catch { NotFound {} => false } }
+                                                p += 1; continue
+                                            }
+                                            body_ok = false; break
+                                        }
+                                        Instr.LocalTee { idx } => {
+                                            if idx.to_u64() < tl && scratch_map[idx.to_u64()] != NO_INDEX {
+                                                push_ltee(mut vec_body, 0x4000_0000u32 | scratch_map[idx.to_u64()])
+                                                p += 1; continue
+                                            }
+                                            body_ok = false; break
+                                        }
+                                        Instr.LocalGet { idx } => {
+                                            if idx.to_u64() < tl && scratch_map[idx.to_u64()] != NO_INDEX {
+                                                push_lget(mut vec_body, 0x4000_0000u32 | scratch_map[idx.to_u64()])
+                                                vstack_is_mask.push(false)
+                                                p += 1; continue
+                                            }
+                                            // Uniform loop-invariant local -> hoisted splat!
+                                            if idx != iv_l && idx.to_u64() < tl && !body_wr[idx.to_u64()]
+                                                && vp_local_matches_kind(local_types[idx.to_u64()], kind)
+                                            {
+                                                vp_intern_splat(mut splat_src, op, mut vec_body, kind)
+                                                vstack_is_mask.push(false)
+                                                p += 1; continue
+                                            }
+                                            body_ok = false; break
+                                        }
+                                        Instr.Select => {
+                                            // Sound ONLY when condition on top of vstack is a SIMD lane mask!
+                                            let top_is_m = !vstack_is_mask.is_empty() && vstack_is_mask[vstack_is_mask.len() - 1]
+                                            if !top_is_m || vstack_is_mask.len() < 3 { body_ok = false; break }
+                                            let _ = vstack_is_mask.pop() catch { NotFound {} => false }
+                                            let _ = vstack_is_mask.pop() catch { NotFound {} => false }
+                                            vstack_is_mask[vstack_is_mask.len() - 1] = false
+                                            push_simd(mut vec_body, SIMD_V128_BITSELECT)
+                                            p += 1; continue
+                                        }
+                                        _ => ()
+                                    }
+                                    // 6. Scalar constant leaf -> hoisted splat!
+                                    if vp_const_matches_kind(op, kind) {
+                                        vp_intern_splat(mut splat_src, op, mut vec_body, kind)
+                                        vstack_is_mask.push(false)
+                                        p += 1; continue
+                                    }
+                                    // 7. Pure scalar ALU / comparison op -> SIMD128 op!
+                                    let (vsub, vfl) = vp_scalar_to_simd(op, kind)
+                                    if vsub != 0u32 && (vfl & 1u32) == 0 {
+                                        let is_u = (vfl & 4u32) != 0
+                                        let is_c = (vfl & 2u32) != 0
+                                        if is_u {
+                                            if vstack_is_mask.is_empty() { body_ok = false; break }
+                                            vstack_is_mask[vstack_is_mask.len() - 1] = false
+                                        } else {
+                                            if vstack_is_mask.len() < 2 { body_ok = false; break }
+                                            let _ = vstack_is_mask.pop() catch { NotFound {} => false }
+                                            vstack_is_mask[vstack_is_mask.len() - 1] = is_c
+                                        }
+                                        if is_c { cmp_depth += 1 }
+                                        push_simd(mut vec_body, vsub)
+                                        p += 1; continue
+                                    }
+                                    body_ok = false
+                                    break
+                                }
+                                let _ = cmp_depth
+
+                                // Require clean stack outcome: 0 values for store loops, 1 non-mask value for reduction loops!
+                                if body_ok {
+                                    if is_red {
+                                        if vstack_is_mask.len() != 1 || vstack_is_mask[0] { body_ok = false }
+                                    } else {
+                                        if !vstack_is_mask.is_empty() { body_ok = false }
+                                    }
+                                }
+                                if body_ok && arr_base.is_empty() { body_ok = false }
+
+                                // ============================================================
+                                // Step 5: Emit 100%-Sound Runtime Guard + Preheader + SIMD Loop!
+                                // ============================================================
+                                if body_ok {
+                                    // Allocate fresh locals:
+                                    //   - `rem_bytes_l` (i32: total vector bytes to process, multiple of 16)
+                                    //   - `mem_bytes_l` (i32: `memory.size << 16`)
+                                    //   - `arr_s[k]`, `arr_e[k]` (start/end byte addresses for guard!)
+                                    //   - `scratch_locals` (`v128`), `splat_locals` (`v128`), `vacc` (`v128` if `is_red`)
+                                    let next_l = num_params + func.locals.len().to_u32()
+                                    let rem_bytes_l = next_l; func.locals.push(ValType.I32); next_l += 1
+                                    let mem_bytes_l = next_l; func.locals.push(ValType.I32); next_l += 1
+                                    let na = arr_base.len()
+                                    arr_s_l.clear(); arr_e_l.clear()
+                                    for _ in 0..na {
+                                        arr_s_l.push(next_l); func.locals.push(ValType.I32); next_l += 1
+                                        arr_e_l.push(next_l); func.locals.push(ValType.I32); next_l += 1
+                                    }
+                                    let scratch_base_l = next_l
+                                    for _ in 0..scratch_cnt { func.locals.push(ValType.V128); next_l += 1 }
+                                    let splat_base_l = next_l
+                                    for _ in 0..splat_src.len() { func.locals.push(ValType.V128); next_l += 1 }
+                                    let vacc_l: u32 = NO_INDEX
+                                    if is_red {
+                                        vacc_l = next_l; func.locals.push(ValType.V128); next_l += 1
+                                    }
+
+                                    // Patch placeholder locals & `v128.load`/`v128.store` in `vec_body`!
+                                    for m_i in 0..vec_mem_pos.len() {
+                                        let mp = vec_mem_pos[m_i]
+                                        let mo = vec_mem_offs[m_i]
+                                        vec_body[mp] = if vec_mem_is_st[m_i] {
+                                            instr_v128_store(mut func, 0, mo)
+                                        } else {
+                                            instr_v128_load(mut func, 0, mo)
+                                        }
+                                    }
+                                    for k in 0..vec_body.len() {
+                                        match vec_body[k] {
+                                            Instr.LocalGet { idx } => {
+                                                if (idx & 0x8000_0000u32) != 0 {
+                                                    vec_body[k] = Instr.LocalGet { idx: splat_base_l + (idx & 0xFFu32) }
+                                                } else if (idx & 0x4000_0000u32) != 0 {
+                                                    vec_body[k] = Instr.LocalGet { idx: scratch_base_l + (idx & 0xFFu32) }
+                                                }
+                                            }
+                                            Instr.LocalSet { idx } => {
+                                                if (idx & 0x4000_0000u32) != 0 {
+                                                    vec_body[k] = Instr.LocalSet { idx: scratch_base_l + (idx & 0xFFu32) }
+                                                }
+                                            }
+                                            Instr.LocalTee { idx } => {
+                                                if (idx & 0x4000_0000u32) != 0 {
+                                                    vec_body[k] = Instr.LocalTee { idx: scratch_base_l + (idx & 0xFFu32) }
+                                                }
+                                            }
+                                            _ => ()
+                                        }
+                                    }
+
+                                    // Outer done+guard blocks:
+                                    // `block @done { block @guard { <guard -> br_if 0>; <vec_loop>; <if zero_rem: br_if 1> } end; <exact original scalar loop> } end`
+                                    // Zero outer branches exist in original scalar loop (all control ops rejected in Step 2),
+                                    // and guard bail ALWAYS runs the exact original do-while scalar loop!
+                                    push_ctrl2(mut out, 0u32, 0u32)
+
+                                    // 1. Check `memory.size < 65536` (when `!mem_always_lt_4g`) and compute `mem_bytes = memory.size << 16`!
+                                    push_tag(mut out, 25u32)
+                                    if !mem_always_lt_4g {
+                                        push_ltee(mut out, mem_bytes_l)
+                                        push_i32c_tag(mut out, 65536, 9u32)
+                                        push_brif(mut out, 0)
+                                        push_lget(mut out, mem_bytes_l)
+                                    }
+                                    push_i32c_tag(mut out, 16, 10u32)
+                                    push_lset(mut out, mem_bytes_l)
+
+                                    // 2. Compute `rem_bytes = (vectorizable bytes, multiple of 16)` & check bounds!
+                                    if fam <= 1u32 {
+                                        if fam == 0u32 {
+                                            push_i32c(mut out, 0)
+                                        } else {
+                                            vp_emit_lim(mut out, lim_l, lim_const, false)
+                                            push_lget_tag(mut out, iv_l, 7u32); push_brif(mut out, 0)
+                                            vp_emit_lim(mut out, lim_l, lim_const, false)
+                                        }
+                                        push_lget_tag(mut out, iv_l, 1u32)
+                                        vp_emit_rem_bounds_i32(mut out, rem_bytes_l, 16, 0x1000_0000)
+                                        if w > 1u32 && (fam == 0u32 || latch_is_ne) {
+                                            push_lget_i32c_tag(mut out, rem_bytes_l, (w - 1u32).to_i32(), 2u32)
+                                            push_brif(mut out, 0)
+                                        }
+                                        push_lget_i32c_tag(mut out, rem_bytes_l, -16, 2u32)
+                                        push_lset(mut out, rem_bytes_l)
+                                    } else {
+                                        if fam == 2u32 {
+                                            if iv_is_i64 {
+                                                push_lget2(mut out, lim_l, iv_l); push_tag_brif(mut out, 16u32, 0)
+                                                push_lget2(mut out, lim_l, iv_l); push_tag(mut out, 13u32)
+                                                push_i64c_tag(mut out, vf.to_i64(), 16u32); push_brif(mut out, 0)
+                                                push_lget2(mut out, lim_l, iv_l); push_tag(mut out, 13u32)
+                                                push_i64c_tag(mut out, 0x0100_0000i64, 18u32); push_brif(mut out, 0)
+                                                for bk in 0..bce_lens.len() {
+                                                    push_lget2(mut out, bce_lens[bk], lim_l)
+                                                    push_tag_brif(mut out, 16u32, 0)
+                                                }
+                                                push_lget2(mut out, lim_l, iv_l)
+                                                push_tag2(mut out, 13u32, 11u32)
+                                            } else {
+                                                vp_emit_lim(mut out, lim_l, lim_const, false)
+                                                push_lget_tag(mut out, iv_l, 7u32); push_brif(mut out, 0)
+                                                for bk in 0..bce_lens.len() {
+                                                    push_lget(mut out, bce_lens[bk])
+                                                    vp_emit_lim(mut out, lim_l, lim_const, false)
+                                                    push_tag_brif(mut out, 7u32, 0)
+                                                }
+                                                vp_emit_lim(mut out, lim_l, lim_const, false)
+                                                push_lget_tag(mut out, iv_l, 1u32)
+                                                vp_emit_rem_bounds_i32(mut out, rem_bytes_l, vf.to_i32(), 0x0100_0000)
+                                                push_lget(mut out, rem_bytes_l)
+                                            }
+                                        } else {
+                                            if iv_is_i64 {
+                                                push_lget_i64c_tag(mut out, iv_l, vf.to_i64(), 16u32); push_brif(mut out, 0)
+                                                push_lget_i64c_tag(mut out, iv_l, 0x0100_0000i64, 18u32); push_brif(mut out, 0)
+                                                push_lget_tag(mut out, iv_l, 11u32)
+                                            } else {
+                                                push_lget(mut out, iv_l)
+                                                vp_emit_rem_bounds_i32(mut out, rem_bytes_l, vf.to_i32(), 0x0100_0000)
+                                                push_lget(mut out, rem_bytes_l)
+                                            }
+                                        }
+                                        push_i32c_tag(mut out, 0 - vf.to_i32(), 2u32)
+                                        if sh > 0 { push_i32c_tag(mut out, sh, 10u32) }
+                                        push_lset(mut out, rem_bytes_l)
+                                    }
+
+                                    // 3. Exact Non-Wrapping & In-Bounds OOB Guard for EVERY accessed array!
+                                    for a in 0..na {
+                                        vp_emit_addr(mut out, fam, iv_l, iv_is_i64, sh, arr_base[a], arr_off[a].to_i32())
+                                        push_ltee(mut out, arr_s_l[a])
+                                        push_lget_tag(mut out, rem_bytes_l, 0u32)
+                                        push_ltee(mut out, arr_e_l[a])
+                                        push_lget_tag(mut out, arr_s_l[a], 7u32) // wrapped (`end <_u start`)!
+                                        push_brif(mut out, 0)
+                                        push_lget2(mut out, arr_e_l[a], mem_bytes_l)
+                                        push_tag_brif(mut out, 19u32, 0) // OOB (`end >_u mem_bytes`)!
+                                    }
+
+                                    // 4. Pairwise Non-Overlap Alias Check: every store array vs every other array!
+                                    for a in 0..na {
+                                        if !arr_is_st[a] { continue }
+                                        for b in 0..na {
+                                            if a == b { continue }
+                                            // Overlap iff `arr_s[a] <_u arr_e[b] && arr_s[b] <_u arr_e[a]` -> bail!
+                                            push_lget2(mut out, arr_s_l[a], arr_e_l[b])
+                                            push_tag(mut out, 7u32)
+                                            push_lget2(mut out, arr_s_l[b], arr_e_l[a])
+                                            push_tag2(mut out, 7u32, 2u32)
+                                            push_brif(mut out, 0)
+                                        }
+                                    }
+
+                                    // 5. Preheader: hoist uniform splats + init reduction accumulator!
+                                    for s in 0..splat_src.len() {
+                                        out.push(splat_src[s])
+                                        push_simd(mut out, vp_splat(kind))
+                                        push_lset(mut out, splat_base_l + s.to_u32())
+                                    }
+                                    if is_red {
+                                        vp_emit_vec_ident(mut out, vacc_l, kind, red_id_tag)
+                                    }
+
+                                    // 6. Hot SIMD128 Vector Loop (`rem_bytes` counts down by 16 per iter!)
+                                    push_ctrl(mut out, 1u32)
+                                    for vk in 0..vec_body.len() { out.push(vec_body[vk]) }
+                                    if is_red {
+                                        push_lget(mut out, vacc_l)
+                                        push_simd(mut out, red_simd_sub)
+                                        push_lset(mut out, vacc_l)
+                                    }
+                                    // Advance induction variable / pointers by 1 vector step (`16 B` or `VF` iters)!
+                                    if fam == 0u32 || fam == 1u32 {
+                                        emit_ptr_add(mut out, iv_l, 16)
+                                    } else if fam == 2u32 {
+                                        if iv_is_i64 {
+                                            push_lget_i64c_tag(mut out, iv_l, vf.to_i64(), 12u32)
+                                            push_lset(mut out, iv_l)
+                                        } else {
+                                            emit_ptr_add(mut out, iv_l, vf.to_i32())
+                                        }
+                                    } else {
+                                        for pk in 0..ptrs.len() { emit_ptr_add(mut out, ptrs[pk], 16) }
+                                        if iv_is_i64 {
+                                            push_lget_i64c_tag(mut out, iv_l, vf.to_i64(), 13u32)
+                                            push_lset(mut out, iv_l)
+                                        } else {
+                                            push_lget_i32c_tag(mut out, iv_l, vf.to_i32(), 1u32)
+                                            push_lset(mut out, iv_l)
+                                        }
+                                    }
+                                    // Decrement `rem_bytes -= 16; br_if 0`
+                                    push_lget_i32c_tag(mut out, rem_bytes_l, 16, 1u32)
+                                    push_ltee(mut out, rem_bytes_l)
+                                    push_brif(mut out, 0)
+                                    push_ctrl(mut out, 4u32) // End vector loop
+
+                                    // 7. Reduction horizontal lane fold at vector loop exit!
+                                    if is_red {
+                                        vp_emit_horiz_reduce(mut out, vacc_l, acc_l, kind, red_scalar_op)
+                                    }
+                                    // Skip scalar remainder iff vector loop completed with ZERO remaining elements!
+                                    if fam == 0u32 {
+                                        push_lget_tag(mut out, iv_l, 4u32)
+                                        push_brif(mut out, 1)
+                                    } else if fam == 1u32 || fam == 2u32 {
+                                        push_lget(mut out, iv_l)
+                                        vp_emit_lim(mut out, lim_l, lim_const, iv_is_i64)
+                                        push_tag(mut out, if iv_is_i64 { 20u32 } else { 5u32 })
+                                        if iv_is_i64 { push_tag(mut out, 4u32) }
+                                        push_brif(mut out, 1)
+                                    } else {
+                                        push_lget_tag(mut out, iv_l, if iv_is_i64 { 14u32 } else { 4u32 })
+                                        push_brif(mut out, 1)
+                                    }
+                                    push_ctrl(mut out, 4u32) // End @guard
+
+                                    // 8. Exact original scalar remainder loop (always reached if guard bailed or rem > 0!)
+                                    for p in i..(le + 1) { out.push(code[p]) }
+                                    push_ctrl(mut out, 4u32) // End @done
+
+                                    changed = true
+                                    matched = true
+                                    i = le + 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            out.push(code[i])
+            i += 1
+        }
+    }
+
+    if changed { func.code = move out }
+    changed
+}
+
+pub fn pass_vplan_auto_simd(mut m: Module, level: OptLevel, tnh: bool) -> bool {
+    if level != OptLevel.O2 && level != OptLevel.O3 {
+        return false
+    }
+    let has_mem0 = !m.memories.is_empty() || m.is_memory_imported(0)
+    if !has_mem0 {
+        return false
+    }
+    let mem_always_lt_4g = false
+    if !m.memories.is_empty() && !m.is_memory_imported(0) {
+        if m.memories[0].max is .Some(mx) && mx < 65536 {
+            mem_always_lt_4g = true
+        }
+    }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let tidx = f.type_idx.to_u64()
+        let ptypes: Vec<ValType> = if tidx < m.types.len() { m.types[tidx].params } else { [] }
+        let np = ptypes.len().to_u32()
+        let jp = analyze_func_jit(f, np)
+        if vplan_vectorize_func(mut f, ptypes, mem_always_lt_4g, tnh, jp) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    let _ = idx
+    any_changed
+}

@@ -42,8 +42,7 @@ pub fn unpack_arg_span(packed: u64) -> ArgSpan {
 // contiguous instruction span `[start, end)` for trailing arguments (p = n_params-1 down to 0).
 // Returns packed `Vec<u64>` (eliminates `Vec<ArgSpan>` monomorphization across all module passes!).
 pub fn find_call_arg_spans_partial(code: Vec<Instr>, call_pc: u64, n_params: u32, m: Module) -> Vec<u64> {
-    let spans: Vec<u64> = Vec.with_capacity<u64>(n_params.to_u64())
-    for _ in 0..n_params { spans.push(PACKED_NO_SPAN) }
+    let spans = mod_vec_u64(n_params.to_u64(), PACKED_NO_SPAN)
     if n_params == 0 {
         return spans
     }
@@ -167,21 +166,14 @@ priv fn run_dae_round(mut m: Module) -> bool {
     }
 
     // Per-(func, param): whether EVERY call site cleanly sliced this parameter!
-    let param_all_sliced: Vec<bool> = Vec.with_capacity<bool>(total_params)
-    let param_unsliced_sites: Vec<u32> = Vec.with_capacity<u32>(total_params)
+    let param_all_sliced = mod_vec_bool(total_params, true)
+    let param_unsliced_sites = mod_vec_u32(total_params, 0)
     // 0 = unseen, 1 = constant seen (value in param_const_val), 2 = non-const / mismatch
-    let param_const_state: Vec<u8> = Vec.with_capacity<u8>(total_params)
+    let param_const_state = mod_vec_u8(total_params, 0)
     let param_const_val: Vec<Instr> = Vec.with_capacity<Instr>(total_params)
-    let param_pure_saves: Vec<u64> = Vec.with_capacity<u64>(total_params)
-    let param_impure_sites: Vec<u32> = Vec.with_capacity<u32>(total_params)
-    for _ in 0..total_params {
-        param_all_sliced.push(true)
-        param_unsliced_sites.push(0)
-        param_const_state.push(0)
-        param_const_val.push(Instr.Nop)
-        param_pure_saves.push(0)
-        param_impure_sites.push(0)
-    }
+    let param_pure_saves = mod_vec_u64(total_params, 0)
+    let param_impure_sites = mod_vec_u32(total_params, 0)
+    for _ in 0..total_params { param_const_val.push(Instr.Nop) }
 
     for caller_di in 0..n_funcs {
         let code = m.funcs[caller_di].code
@@ -237,8 +229,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
     // --- Step 2: Decide DAE transformation plan for each eligible callee ---
     let func_rewritten: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
     let drop_result: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
-    let plan_bits: Vec<u8> = Vec.with_capacity<u8>(total_params)
-    for _ in 0..total_params { plan_bits.push(0u8) }
+    let plan_bits = mod_vec_u8(total_params, 0u8)
 
     let any_rewrite = false
 
@@ -258,9 +249,8 @@ priv fn run_dae_round(mut m: Module) -> bool {
         let this_changed = false
 
         if np > 0 {
-            let p_reads: Vec<u32> = Vec.with_capacity<u32>(np.to_u64())
-            let p_writes: Vec<bool> = Vec.with_capacity<bool>(np.to_u64())
-            for _ in 0..np { p_reads.push(0); p_writes.push(false) }
+            let p_reads = mod_vec_u32(np.to_u64(), 0)
+            let p_writes = mod_vec_bool(np.to_u64(), false)
             for pc in 0..f.code.len() {
                 match f.code[pc] {
                     Instr.LocalGet { idx } => { if idx < np { p_reads[idx.to_u64()] = p_reads[idx.to_u64()] + 1 } }

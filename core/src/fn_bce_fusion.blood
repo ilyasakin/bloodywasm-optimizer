@@ -367,7 +367,7 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
                 push_lget_i64c_tag(mut fast_body, idx_l, 16, 12u32)
                 push_ltee(mut fast_body, idx_l)
                 push_lget(mut fast_body, end_l)
-                fast_body.push(Instr.I64Eq)
+                push_tag(mut fast_body, 29u32)
                 push_brif(mut fast_body, 2) // exact multiple of 16 -> skip tail!
                 push_lget2(mut fast_body, end_l, idx_l)
                 push_tag(mut fast_body, 13u32)
@@ -904,7 +904,7 @@ priv fn emit_fused_le_load(
     push_i32c_tag(mut out, 3, 2u32)
     push_tag(mut out, 4u32)
     let vt = if is_i64_sh32 { ValType.I64 } else { ValType.I32 }
-    out.push(Instr.If { bt: BlockType.Value { vt } })
+    push_if_val(mut out, vt)
     push_lget(mut out, ptr_tmp)
     out.push(load_op)
     if is_i64_sh32 {
@@ -1389,10 +1389,7 @@ pub fn pass_bce_and_load_store_fusion(mut m: Module, level: OptLevel) -> bool {
     }
 
     let at = build_arity_tables(m)
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
-    }
+    let param_counts = build_param_counts(m)
 
     let any_changed = false
     let idx: u64 = 0

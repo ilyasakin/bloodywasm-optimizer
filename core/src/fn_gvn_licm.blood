@@ -99,7 +99,7 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                                     push_i32c_tag(mut out, lo, 1u32)
                                 }
                                 push_i32c(mut out, span)
-                                out.push(if is_and { Instr.I32LeU } else { Instr.I32GtU })
+                                push_tag(mut out, if is_and { 8u32 } else { 19u32 })
                                 changed = true
                                 i += 7
                                 continue
@@ -123,7 +123,7 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
                                     push_i64c_tag(mut out, lo, 13u32)
                                 }
                                 push_i64c(mut out, span)
-                                out.push(if is_and { Instr.I64LeU } else { Instr.I64GtU })
+                                push_tag(mut out, if is_and { 17u32 } else { 31u32 })
                                 changed = true
                                 i += 7
                                 continue
@@ -1645,7 +1645,7 @@ priv fn hoist_simd_splats_func(mut func: FuncBody, num_params: u32) -> bool {
                             if !h_is_splat[c] && h_op[c] == op { break true }
                         } else { false }
                         if !dup {
-                            h_is_splat.push(false); h_arg.push(Instr.Nop); h_op.push(op); h_loc.push(next_l)
+                            h_is_splat.push(false); push_tag(mut h_arg, 99u32); h_op.push(op); h_loc.push(next_l)
                             next_l += 1
                         }
                     }
@@ -1715,10 +1715,7 @@ pub fn run_gvn_rle_dse_licm_ctx(
     let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let is_o3 = level == OptLevel.O3
     let at = build_arity_tables(m)
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
-    }
+    let param_counts = build_param_counts(m)
 
     let any_changed = false
     let idx: u64 = 0

@@ -101,23 +101,23 @@ priv fn push_simple_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
         push_pipe_token(mut b, sat, fc.to_u32())
         return true
     }
-    let name = match op {
-        Instr.Unreachable => "unreachable"
-        Instr.Nop => "nop"
-        Instr.Else => "else"
-        Instr.End => "end"
-        Instr.Return => "return"
-        Instr.Drop => "drop"
-        Instr.Select => "select"
-        Instr.MemorySize { .. } => "memory.size"
-        Instr.MemoryGrow { .. } => "memory.grow"
-        Instr.MemoryCopy { .. } => "memory.copy"
-        Instr.MemoryFill { .. } => "memory.fill"
-        Instr.RefIsNull => "ref.is_null"
-        _ => ""
+    let idx: u32 = match op {
+        Instr.Unreachable => 0
+        Instr.Nop => 1
+        Instr.Else => 2
+        Instr.End => 3
+        Instr.Return => 4
+        Instr.Drop => 5
+        Instr.Select => 6
+        Instr.MemorySize { .. } => 7
+        Instr.MemoryGrow { .. } => 8
+        Instr.MemoryCopy { .. } => 9
+        Instr.MemoryFill { .. } => 10
+        Instr.RefIsNull => 11
+        _ => 99
     }
-    if !name.is_empty() {
-        b.push_str(name)
+    if idx < 12 {
+        push_pipe_token(mut b, "unreachable|nop|else|end|return|drop|select|memory.size|memory.grow|memory.copy|memory.fill|ref.is_null", idx)
         return true
     }
     false
@@ -126,38 +126,40 @@ priv fn push_simple_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
 priv fn push_u32_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
     let (ub, uval) = u32_imm_opcode_info(op)
     if ub != 0xFF {
-        let nm = match ub {
-            0x0C => "br "
-            0x0D => "br_if "
-            0x10 => "call "
-            0x12 => "return_call "
-            0x20 => "local.get "
-            0x21 => "local.set "
-            0x22 => "local.tee "
-            0x23 => "global.get "
-            0x24 => "global.set "
-            0x25 => "table.get "
-            0x26 => "table.set "
-            0xD2 => "ref.func "
-            _ => ""
+        let idx: u32 = match ub {
+            0x0C => 0
+            0x0D => 1
+            0x10 => 2
+            0x12 => 3
+            0x20 => 4
+            0x21 => 5
+            0x22 => 6
+            0x23 => 7
+            0x24 => 8
+            0x25 => 9
+            0x26 => 10
+            0xD2 => 11
+            _ => 99
         }
-        if !nm.is_empty() {
-            b.push_str(nm)
+        if idx < 12 {
+            push_pipe_token(mut b, "br|br_if|call|return_call|local.get|local.set|local.tee|global.get|global.set|table.get|table.set|ref.func", idx)
+            b.push_byte(32u8)
             b.push_u64(uval.to_u64())
             return true
         }
     }
     let (fc, _, a, _) = fc_opcode_info(op)
     if fc == 8 || fc == 9 || fc == 13 || (fc >= 15 && fc <= 17) {
-        let nm = match fc {
-            8 => "memory.init "
-            9 => "data.drop "
-            13 => "elem.drop "
-            15 => "table.grow "
-            16 => "table.size "
-            _ => "table.fill "
+        let idx: u32 = match fc {
+            8 => 0
+            9 => 1
+            13 => 2
+            15 => 3
+            16 => 4
+            _ => 5
         }
-        b.push_str(nm)
+        push_pipe_token(mut b, "memory.init|data.drop|elem.drop|table.grow|table.size|table.fill", idx)
+        b.push_byte(32u8)
         b.push_u64(a.to_u64())
         return true
     }
@@ -183,9 +185,10 @@ priv fn push_instr_wat(
         return ()
     }
     match op {
-        Instr.Block { bt } => { b.push_str("block"); push_blocktype_wat(mut b, bt) }
-        Instr.Loop { bt } => { b.push_str("loop"); push_blocktype_wat(mut b, bt) }
-        Instr.If { bt } => { b.push_str("if"); push_blocktype_wat(mut b, bt) }
+        Instr.Block { bt } | Instr.Loop { bt } | Instr.If { bt } => {
+            b.push_str(if op is Instr.Block { .. } { "block" } else if op is Instr.Loop { .. } { "loop" } else { "if" })
+            push_blocktype_wat(mut b, bt)
+        }
         Instr.BrTable { table_idx, default_depth } => {
             b.push_str("br_table")
             if table_idx.to_u64() < br_tables.len() {
@@ -385,13 +388,7 @@ pub fn disassemble_module_wat(m: Module, max_funcs: u32, max_lines: u32) -> str 
         b.push_str("  (export \"")
         b.push_str(e.name)
         b.push_str("\" (")
-        let kind_s = match e.kind {
-            ExportKind.Func => "func"
-            ExportKind.Table => "table"
-            ExportKind.Memory => "memory"
-            ExportKind.Global => "global"
-        }
-        b.push_str(kind_s)
+        b.push_str(export_kind_name(e.kind))
         b.push_byte(32u8)
         b.push_u64(e.index.to_u64())
         b.push_str("))\n")

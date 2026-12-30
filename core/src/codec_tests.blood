@@ -763,3 +763,77 @@ test "bwasm v1 wire codec is 100pct bit-exact across all wasm features and non-c
     assert rel_opts.enable_relaxed_simd
     assert rel_opts.level == OptLevel.O3
 }
+
+test "v17 simd128 opcodes roundtrip and vplan-auto-simd pipeline gating" {
+    let m = Module {
+        types: [FuncType { params: [ValType.V128], results: [ValType.I32] }]
+        imports: []
+        funcs: [
+            FuncBody {
+                type_idx: 0
+                locals: [ValType.V128]
+                code: [
+                    Instr.I32Const { v: 0 }
+                    Instr.SimdMem { sub: SIMD_V128_LOAD8X8_U, aux_idx: 0 }
+                    Instr.SimdOp { sub: SIMD_I16X8_ADD }
+                    Instr.I32Const { v: 0 }
+                    Instr.SimdMem { sub: SIMD_V128_LOAD64_ZERO, aux_idx: 1 }
+                    Instr.SimdOp { sub: SIMD_I64X2_EQ }
+                    Instr.SimdOp { sub: SIMD_I32X4_TRUNC_SAT_F32X4_S }
+                    Instr.SimdOp { sub: SIMD_F32X4_CONVERT_I32X4_S }
+                    Instr.SimdOp { sub: SIMD_I16X8_EXTEND_LOW_I8X16_U }
+                    Instr.LocalTee { idx: 1 }
+                    Instr.SimdLane { sub: SIMD_F64X2_EXTRACT_LANE, lane: 1 }
+                    Instr.Drop
+                    Instr.LocalGet { idx: 1 }
+                    Instr.SimdLane { sub: SIMD_I8X16_EXTRACT_LANE_S, lane: 3 }
+                    Instr.End
+                ]
+                br_tables: []
+                v128_consts: []
+                simd_mem: [
+                    SimdMemArg { align: 3, offset: 0, lane: 0 }
+                    SimdMemArg { align: 3, offset: 8, lane: 0 }
+                ]
+                select_types: []
+            }
+        ]
+        tables: []
+        memories: [Limits { min: 1, max: .None }]
+        globals: []
+        exports: [ExportEntry { name: "f", kind: ExportKind.Func, index: 0 }]
+        start: .None
+        elems: []
+        data: []
+        has_data_count: false
+        custom_sections: []
+    }
+    let raw = encode_module(m)
+    let dec = try { decode_module(raw)? } catch { DecodeError { .. } => { assert false; return () } }
+    let raw2 = encode_module(dec)
+    assert raw2.len() == raw.len()
+    for i in 0..raw.len() { assert raw2[i] == raw[i] }
+    let pk = try { pack_wire_wasm(raw)? } catch { DecodeError { .. } => { assert false; return () } }
+    let up = try { unpack_wire_wasm(pk)? } catch { DecodeError { .. } => { assert false; return () } }
+    assert up.len() == raw.len()
+    for i in 0..raw.len() { assert up[i] == raw[i] }
+
+    // Pipeline gating: -O3 + relaxed runs vplan-auto-simd before relaxed-simd-fuse; -Oz omits it
+    let o3 = opt_options_from_flags(3 | 0x2000)
+    let r3 = optimize_wasm(raw, o3)
+    assert r3.ok
+    let vp_pos: i64 = -1
+    let rel_pos: i64 = -1
+    for i in 0..r3.report.passes.len() {
+        let nm = r3.report.passes[i].name
+        if nm == "vplan-auto-simd" && vp_pos < 0 { vp_pos = i.to_i64() }
+        if nm == "relaxed-simd-fuse" && rel_pos < 0 { rel_pos = i.to_i64() }
+    }
+    assert vp_pos >= 0 && rel_pos > vp_pos
+
+    let rz = optimize_wasm(raw, opt_options_from_flags(5))
+    assert rz.ok
+    for i in 0..rz.report.passes.len() {
+        assert rz.report.passes[i].name != "vplan-auto-simd"
+    }
+}

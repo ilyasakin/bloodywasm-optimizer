@@ -65,7 +65,7 @@ priv fn detect_sp_frame_packed(m: Module, f: FuncBody) -> (u64, u64) {
     if f.code[0] is Instr.GlobalGet { idx: g } {
         if !m.is_global_exported(g) && (f.code[2] is Instr.I32Sub) {
             if f.code[1] is Instr.I32Const { v: sz } {
-                if sz > 0 && f.code[4] == (Instr.GlobalSet { idx: g }) {
+                if sz > 0 && eq_gset(f.code[4], g) {
                     if f.code[3] is Instr.LocalTee { idx: sp_loc } {
                         return ((1u64 << 32) | g.to_u64(), (sp_loc.to_u64() << 32) | sz.to_u32().to_u64())
                     }
@@ -150,6 +150,14 @@ priv fn sret_shift_local_op(op: Instr, add: u32, sub: u32) -> Instr {
     }
 }
 
+priv fn sret_parse_plan_call(m: Module, code: Vec<Instr>, pc: u64, cdi: u64, prev_end: u64) -> (u64, u64) {
+    let spans = find_call_arg_spans_partial(code, pc, m.func_param_count(cdi), m)
+    if spans.is_empty() { return (0u64, 0u64) }
+    let sp0 = unpack_arg_span(spans[0])
+    if sp0.start < prev_end { return (0u64, 0u64) }
+    parse_caller_addr_packed(code, sp0, pc)
+}
+
 priv fn sret_caller_has_plan_hit(code: Vec<Instr>, num_imp: u32, n_funcs: u64, plan_for_def: Vec<u32>, plan_ok: Vec<bool>) -> bool {
     for pc in 0..code.len() {
         if code[pc] is Instr.Call { func_idx } {
@@ -215,10 +223,10 @@ priv fn analyze_sret_callee_flat(
         let fg = (fhi & 0xFFFF_FFFFu64).to_u32()
         let fl = (flo >> 32).to_u32()
         let fs = (flo & 0xFFFF_FFFFu64).to_u32()
-        if f.code[ep] == (Instr.LocalGet { idx: fl })
-            && f.code[ep + 1] == (Instr.I32Const { v: fs.to_i32() })
-            && f.code[ep + 2] == Instr.I32Add
-            && f.code[ep + 3] == (Instr.GlobalSet { idx: fg })
+        if eq_lget(f.code[ep], fl)
+            && eq_i32c(f.code[ep + 1], fs.to_i32())
+            && (f.code[ep + 2] is Instr.I32Add)
+            && eq_gset(f.code[ep + 3], fg)
         {
             tail_end = ep; has_sp_ep = true; sp_global = fg
         }
@@ -229,7 +237,7 @@ priv fn analyze_sret_callee_flat(
     let pc = first_get0
     let ok = true
     while pc < tail_end {
-        if f.code[pc] != (Instr.LocalGet { idx: 0 }) || n_st >= 4 { ok = false; break }
+        if !eq_lget(f.code[pc], 0u32) || n_st >= 4 { ok = false; break }
         let get0_pc = pc
         pc += 1
         let stk_h: u32 = 1
@@ -315,8 +323,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
     let p_di: Vec<u64> = []
     let p_rng: Vec<u64> = [] // (base << 32) | n_st
     let p_sp: Vec<u64> = []  // (has_sp_ep << 32) | sp_global
-    let plan_for_def: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-    for _ in 0..n_funcs { plan_for_def.push(NO_INDEX) }
+    let plan_for_def = mod_vec_u32(n_funcs, NO_INDEX)
 
     for di in 0..n_funcs {
         if pinned[(num_imp + di.to_u32()).to_u64()] { continue }
@@ -332,9 +339,8 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
     let n_plans = p_di.len()
     if n_plans == 0 { return false }
 
-    let plan_ok: Vec<bool> = Vec.with_capacity<bool>(n_plans)
-    let plan_call_cnt: Vec<u32> = Vec.with_capacity<u32>(n_plans)
-    for _ in 0..n_plans { plan_ok.push(true); plan_call_cnt.push(0) }
+    let plan_ok = mod_vec_bool(n_plans, true)
+    let plan_call_cnt = mod_vec_u32(n_plans, 0)
 
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
@@ -350,11 +356,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
                         plan_call_cnt[pid] = plan_call_cnt[pid] + 1
                         if !plan_ok[pid] { continue }
                         if plan_for_def[fi] != NO_INDEX || caller_n_locs + 4 > 120 { plan_ok[pid] = false; continue }
-                        let spans = find_call_arg_spans_partial(code, pc, m.func_param_count(cdi), m)
-                        if spans.is_empty() { plan_ok[pid] = false; continue }
-                        let sp0 = unpack_arg_span(spans[0])
-                        if sp0.start < prev_end { plan_ok[pid] = false; continue }
-                        let (aspan, aba) = parse_caller_addr_packed(code, sp0, pc)
+                        let (aspan, aba) = sret_parse_plan_call(m, code, pc, cdi, prev_end)
                         if (aspan >> 63) == 0u64 { plan_ok[pid] = false; continue }
                         if (p_sp[pid] >> 32) != 0u64 {
                             let ok_sp = (cf_hi[fi] >> 32) != 0u64
@@ -380,19 +382,21 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
 
     if !sret_finalize_plan_ok(plan_call_cnt, mut plan_ok) { return false }
 
-    // Rewrite callers
+    // Rewrite callers (reuse scratch Vecs across callers to eliminate per-iter drop pads!)
+    let hit_pcs: Vec<u64> = []
+    let hit_pids: Vec<u64> = []
+    let hit_aspan: Vec<u64> = []
+    let hit_aba: Vec<u64> = []
+    let tmp_pool_idx: Vec<u32> = []
+    let tmp_pool_vt: Vec<ValType> = []
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
         if !sret_caller_has_plan_hit(code, num_imp, n_funcs, plan_for_def, plan_ok) { continue }
 
         let caller_code = code.clone()
-        let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
-        for _ in 0..clen { delete_mask.push(false) }
-        let hit_pcs: Vec<u64> = []
-        let hit_pids: Vec<u64> = []
-        let hit_aspan: Vec<u64> = []
-        let hit_aba: Vec<u64> = []
+        let delete_mask = mod_vec_bool(clen, false)
+        hit_pcs.clear(); hit_pids.clear(); hit_aspan.clear(); hit_aba.clear()
 
         for pc in 0..clen {
             if caller_code[pc] is Instr.Call { func_idx } {
@@ -401,8 +405,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
                     if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX {
                         let pid = plan_for_def[cdi].to_u64()
                         if plan_ok[pid] {
-                            let spans = find_call_arg_spans_partial(caller_code, pc, m.func_param_count(cdi), m)
-                            let (aspan, aba) = parse_caller_addr_packed(caller_code, unpack_arg_span(spans[0]), pc)
+                            let (aspan, aba) = sret_parse_plan_call(m, caller_code, pc, cdi, 0)
                             let sst = (aspan >> 31) & 0x7FFF_FFFFu64
                             let sen = aspan & 0x7FFF_FFFFu64
                             for k in sst..sen { delete_mask[k] = true }
@@ -417,8 +420,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
         let caller_n_params = m.func_param_count(fi)
         let new_sm = m.funcs[fi].simd_mem.clone()
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + hit_pcs.len() * 8)
-        let tmp_pool_idx: Vec<u32> = []
-        let tmp_pool_vt: Vec<ValType> = []
+        tmp_pool_idx.clear(); tmp_pool_vt.clear()
         let hi: u64 = 0
         for pc in 0..clen {
             if delete_mask[pc] { continue }
@@ -427,8 +429,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
                 let pid = hit_pids[hi]
                 let bst = p_rng[pid] >> 32
                 let n_st = p_rng[pid] & 0xFFFF_FFFFu64
-                let used: Vec<bool> = Vec.with_capacity<bool>(tmp_pool_idx.len() + n_st)
-                for _ in 0..tmp_pool_idx.len() { used.push(false) }
+                let used = mod_vec_bool(tmp_pool_idx.len(), false)
                 let tmps: Vec<u32> = Vec.with_capacity<u32>(n_st)
                 for si in 0..n_st {
                     let vt = st_vt[bst + si]
@@ -638,8 +639,7 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
     let fl_sao: Vec<u64> = []
     let p_di: Vec<u64> = []
     let p_rng: Vec<u64> = []
-    let plan_for_def: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
-    for _ in 0..n_funcs { plan_for_def.push(NO_INDEX) }
+    let plan_for_def = mod_vec_u32(n_funcs, NO_INDEX)
 
     for di in 0..n_funcs {
         if pinned[(num_imp + di.to_u32()).to_u64()] { continue }
@@ -654,9 +654,8 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
     let n_plans = p_di.len()
     if n_plans == 0 { return false }
 
-    let plan_ok: Vec<bool> = Vec.with_capacity<bool>(n_plans)
-    let plan_call_cnt: Vec<u32> = Vec.with_capacity<u32>(n_plans)
-    for _ in 0..n_plans { plan_ok.push(true); plan_call_cnt.push(0) }
+    let plan_ok = mod_vec_bool(n_plans, true)
+    let plan_call_cnt = mod_vec_u32(n_plans, 0)
 
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
@@ -670,11 +669,7 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
                         plan_call_cnt[pid] = plan_call_cnt[pid] + 1
                         if !plan_ok[pid] { continue }
                         if plan_for_def[fi] != NO_INDEX { plan_ok[pid] = false; continue }
-                        let spans = find_call_arg_spans_partial(code, pc, m.func_param_count(cdi), m)
-                        if spans.is_empty() { plan_ok[pid] = false; continue }
-                        let sp0 = unpack_arg_span(spans[0])
-                        if sp0.start < prev_end { plan_ok[pid] = false; continue }
-                        let (aspan, _) = parse_caller_addr_packed(code, sp0, pc)
+                        let (aspan, _) = sret_parse_plan_call(m, code, pc, cdi, prev_end)
                         if (aspan >> 63) == 0u64 { plan_ok[pid] = false; continue }
                         let sen = aspan & 0x7FFF_FFFFu64
                         let clean_tail = for k in sen..pc { if !instr_is_pure(code[k]) { break false } } else { true }
@@ -689,15 +684,16 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
     if !sret_finalize_plan_ok(plan_call_cnt, mut plan_ok) { return false }
 
     // Rewrite callers
+    let repl_pid: Vec<u64> = []
+    let repl_aspan: Vec<u64> = []
+    let repl_aba: Vec<u64> = []
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
         if !sret_caller_has_plan_hit(code, num_imp, n_funcs, plan_for_def, plan_ok) { continue }
 
         let caller_code = code.clone()
-        let repl_pid: Vec<u64> = []
-        let repl_aspan: Vec<u64> = []
-        let repl_aba: Vec<u64> = []
+        repl_pid.clear(); repl_aspan.clear(); repl_aba.clear()
         for pc in 0..clen {
             if caller_code[pc] is Instr.Call { func_idx } {
                 if func_idx >= num_imp {
@@ -705,8 +701,7 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
                     if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX {
                         let pid = plan_for_def[cdi].to_u64()
                         if plan_ok[pid] {
-                            let spans = find_call_arg_spans_partial(caller_code, pc, m.func_param_count(cdi), m)
-                            let (aspan, aba) = parse_caller_addr_packed(caller_code, unpack_arg_span(spans[0]), pc)
+                            let (aspan, aba) = sret_parse_plan_call(m, caller_code, pc, cdi, 0)
                             repl_pid.push(pid); repl_aspan.push(aspan); repl_aba.push(aba)
                         }
                     }
@@ -758,7 +753,7 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
         let pc: u64 = 0
         while pc < clen {
             let op = f_ref.code[pc]
-            if op == (Instr.LocalGet { idx: 0 }) && pc + 1 < clen {
+            if eq_lget(op, 0u32) && pc + 1 < clen {
                 if load_info_of(f_ref.code[pc + 1], f_ref) is .Some((vt, off, width, s_al, s_off)) {
                     let ow = (off.to_u64() << 32) | width.to_u64()
                     let sao = (s_al.to_u64() << 32) | s_off.to_u64()

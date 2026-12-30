@@ -560,9 +560,7 @@ priv fn cfg_remove_unused_blocks(mut func: FuncBody) -> bool {
                     }
                     new_tbl.push(nd)
                 }
-                let new_ti = new_br_tables.len().to_u32()
-                new_br_tables.push(move new_tbl)
-                out.push(Instr.BrTable { table_idx: new_ti, default_depth: new_def })
+                push_br_table_new(mut out, mut new_br_tables, move new_tbl, new_def)
             }
             _ => {
                 out.push(op)
@@ -590,9 +588,7 @@ priv fn emit_prefix_dec_depth(
     while p < end {
         let op = code[p]
         match op {
-            Instr.Block { .. } => { nd += 1; out.push(op) }
-            Instr.Loop { .. } => { nd += 1; out.push(op) }
-            Instr.If { .. } => { nd += 1; out.push(op) }
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => { nd += 1; out.push(op) }
             Instr.End => {
                 if nd > 0 { nd -= 1 }
                 out.push(op)
@@ -613,9 +609,7 @@ priv fn emit_prefix_dec_depth(
                     let d = old_tbl[j]
                     new_tbl.push(if d > nd { d - 1 } else { d })
                 }
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(move new_tbl)
-                out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
+                push_br_table_new(mut out, mut new_br_tables, move new_tbl, new_def)
             }
             _ => {
                 out.push(op)
@@ -1118,7 +1112,7 @@ priv fn cfg_if_to_select(
                     push_lget(mut out, set_x)
                 }
                 for c2 in 0..cond_buf.len() { out.push(cond_buf[c2]) }
-                out.push(Instr.Select)
+                push_tag(mut out, 30u32)
                 if is_one_sided {
                     push_lset(mut out, set_x)
                 }
@@ -1792,9 +1786,7 @@ priv fn cfg_fold_terminating_tails(mut func: FuncBody, at: ArityTables, func_res
                     let td = old_tbl[j]
                     new_tbl.push(if td == d { td + m_wraps } else { td })
                 }
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(move new_tbl)
-                out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
+                push_br_table_new(mut out, mut new_br_tables, move new_tbl, new_def)
             }
             _ => {
                 out.push(op)

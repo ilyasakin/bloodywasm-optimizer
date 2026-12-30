@@ -24,40 +24,18 @@ pub fn write_u32_leb(mut out: Vec<u8>, v: u32) {
 }
 
 pub fn write_i32_leb(mut out: Vec<u8>, v: i32) {
-    if v >= -64 && v < 64 {
-        out.push((v.to_u32() & 0x7F).to_u8())
-        return ()
-    }
-    let val = v.to_i64()
-    loop {
-        let b = (val & 0x7F).to_u8()
-        val = val >> 7
-        let sign = (b & 0x40) != 0
-        if (val == 0 && !sign) || (val == -1 && sign) {
-            out.push(b)
-            break ()
-        } else {
-            out.push(b | 0x80)
-        }
-    }
+    write_i64_leb(mut out, v.to_i64())
 }
 
 pub fn write_s33_leb(mut out: Vec<u8>, idx: u32) {
-    let val = idx.to_i64()
-    loop {
-        let b = (val & 0x7F).to_u8()
-        val = val >> 7
-        let sign = (b & 0x40) != 0
-        if val == 0 && !sign {
-            out.push(b)
-            break ()
-        } else {
-            out.push(b | 0x80)
-        }
-    }
+    write_i64_leb(mut out, idx.to_i64())
 }
 
 pub fn write_i64_leb(mut out: Vec<u8>, v: i64) {
+    if v >= -64 && v < 64 {
+        out.push((v.to_u64() & 0x7F).to_u8())
+        return ()
+    }
     let val = v
     loop {
         let b = (val & 0x7F).to_u8()
@@ -69,6 +47,13 @@ pub fn write_i64_leb(mut out: Vec<u8>, v: i64) {
         } else {
             out.push(b | 0x80)
         }
+    }
+}
+
+priv fn write_valtype_vec(mut out: Vec<u8>, vts: Vec<ValType>) {
+    write_u32_leb(mut out, vts.len().to_u32())
+    for j in 0..vts.len() {
+        out.push(val_type_byte(vts[j]))
     }
 }
 
@@ -372,9 +357,10 @@ priv fn write_instr(
         return ()
     }
     match op {
-        Instr.Block { bt } => { out.push(0x02); write_blocktype(mut out, bt) }
-        Instr.Loop { bt } => { out.push(0x03); write_blocktype(mut out, bt) }
-        Instr.If { bt } => { out.push(0x04); write_blocktype(mut out, bt) }
+        Instr.Block { bt } | Instr.Loop { bt } | Instr.If { bt } => {
+            out.push(if op is Instr.Block { .. } { 0x02 } else if op is Instr.Loop { .. } { 0x03 } else { 0x04 })
+            write_blocktype(mut out, bt)
+        }
         Instr.BrTable { table_idx, default_depth } => {
             out.push(0x0E)
             let targets = br_tables[table_idx.to_u64()]
@@ -391,9 +377,7 @@ priv fn write_instr(
         }
         Instr.SelectTyped { idx } => {
             out.push(0x1C)
-            let vts = select_types[idx.to_u64()]
-            write_u32_leb(mut out, vts.len().to_u32())
-            for i in 0..vts.len() { out.push(val_type_byte(vts[i])) }
+            write_valtype_vec(mut out, select_types[idx.to_u64()])
         }
         Instr.I32Const { v } => { out.push(0x41); write_i32_leb(mut out, v) }
         Instr.I64Const { v } => { out.push(0x42); write_i64_leb(mut out, v) }
@@ -510,6 +494,20 @@ priv fn emit_custom_sections_after(
     }
 }
 
+priv fn finish_section(
+    mut out: Vec<u8>,
+    m: Module,
+    sec_id: u8,
+    count: u32,
+    mut sec_buf: Vec<u8>,
+    mut stats: Vec<SectionStat>,
+) {
+    if count > 0 {
+        emit_section(mut out, sec_id, count, sec_buf, mut stats)
+    }
+    emit_custom_sections_after(mut out, m, sec_id, mut sec_buf, mut stats)
+}
+
 pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
     let est = m.funcs.len() * 64 + 4096
     let out = Vec.with_capacity<u8>(est)
@@ -520,7 +518,6 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
     // Magic + version 1
     out.push(0x00); out.push(0x61); out.push(0x73); out.push(0x6D)
     out.push(0x01); out.push(0x00); out.push(0x00); out.push(0x00)
-
     emit_custom_sections_after(mut out, m, 0, mut sec_buf, mut stats)
 
     // 1: Type section
@@ -530,18 +527,11 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
         for i in 0..m.types.len() {
             let ft = m.types[i]
             sec_buf.push(0x60)
-            write_u32_leb(mut sec_buf, ft.params.len().to_u32())
-            for j in 0..ft.params.len() {
-                sec_buf.push(val_type_byte(ft.params[j]))
-            }
-            write_u32_leb(mut sec_buf, ft.results.len().to_u32())
-            for j in 0..ft.results.len() {
-                sec_buf.push(val_type_byte(ft.results[j]))
-            }
+            write_valtype_vec(mut sec_buf, ft.params)
+            write_valtype_vec(mut sec_buf, ft.results)
         }
-        emit_section(mut out, 1, m.types.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 1, mut sec_buf, mut stats)
+    finish_section(mut out, m, 1, m.types.len().to_u32(), mut sec_buf, mut stats)
 
     // 2: Import section
     if !m.imports.is_empty() {
@@ -572,9 +562,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
                 }
             }
         }
-        emit_section(mut out, 2, m.imports.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 2, mut sec_buf, mut stats)
+    finish_section(mut out, m, 2, m.imports.len().to_u32(), mut sec_buf, mut stats)
 
     // 3: Function section
     if !m.funcs.is_empty() {
@@ -583,9 +572,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
         for i in 0..m.funcs.len() {
             write_u32_leb(mut sec_buf, m.funcs[i].type_idx)
         }
-        emit_section(mut out, 3, m.funcs.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 3, mut sec_buf, mut stats)
+    finish_section(mut out, m, 3, m.funcs.len().to_u32(), mut sec_buf, mut stats)
 
     // 4: Table section
     if !m.tables.is_empty() {
@@ -596,9 +584,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             sec_buf.push(val_type_byte(tt.elem_type))
             write_limits(mut sec_buf, tt.limits)
         }
-        emit_section(mut out, 4, m.tables.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 4, mut sec_buf, mut stats)
+    finish_section(mut out, m, 4, m.tables.len().to_u32(), mut sec_buf, mut stats)
 
     // 5: Memory section
     if !m.memories.is_empty() {
@@ -607,9 +594,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
         for i in 0..m.memories.len() {
             write_limits(mut sec_buf, m.memories[i])
         }
-        emit_section(mut out, 5, m.memories.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 5, mut sec_buf, mut stats)
+    finish_section(mut out, m, 5, m.memories.len().to_u32(), mut sec_buf, mut stats)
 
     // 6: Global section
     if !m.globals.is_empty() {
@@ -621,9 +607,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             sec_buf.push(if g.mutable { 0x01 } else { 0x00 })
             write_const_expr(mut sec_buf, g.init)
         }
-        emit_section(mut out, 6, m.globals.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 6, mut sec_buf, mut stats)
+    finish_section(mut out, m, 6, m.globals.len().to_u32(), mut sec_buf, mut stats)
 
     // 7: Export section
     if !m.exports.is_empty() {
@@ -641,17 +626,16 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             sec_buf.push(kb)
             write_u32_leb(mut sec_buf, e.index)
         }
-        emit_section(mut out, 7, m.exports.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 7, mut sec_buf, mut stats)
+    finish_section(mut out, m, 7, m.exports.len().to_u32(), mut sec_buf, mut stats)
 
     // 8: Start section
-    if m.start is .Some(s) {
+    let start_cnt: u32 = if m.start is .Some(s) {
         sec_buf.clear()
         write_u32_leb(mut sec_buf, s)
-        emit_section(mut out, 8, 1, sec_buf, mut stats)
-    }
-    emit_custom_sections_after(mut out, m, 8, mut sec_buf, mut stats)
+        1
+    } else { 0 }
+    finish_section(mut out, m, 8, start_cnt, mut sec_buf, mut stats)
 
     // 9: Element section
     if !m.elems.is_empty() {
@@ -684,17 +668,16 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
                 }
             }
         }
-        emit_section(mut out, 9, m.elems.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 9, mut sec_buf, mut stats)
+    finish_section(mut out, m, 9, m.elems.len().to_u32(), mut sec_buf, mut stats)
 
     // 12: DataCount section (must precede Code section)
-    if module_needs_data_count(m) {
+    let dc_cnt: u32 = if module_needs_data_count(m) {
         sec_buf.clear()
         write_u32_leb(mut sec_buf, m.data.len().to_u32())
-        emit_section(mut out, 12, 1, sec_buf, mut stats)
-    }
-    emit_custom_sections_after(mut out, m, 12, mut sec_buf, mut stats)
+        1
+    } else { 0 }
+    finish_section(mut out, m, 12, dc_cnt, mut sec_buf, mut stats)
 
     // 10: Code section
     if !m.funcs.is_empty() {
@@ -733,9 +716,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             write_u32_leb(mut sec_buf, body_buf.len().to_u32())
             append_bytes(mut sec_buf, body_buf)
         }
-        emit_section(mut out, 10, m.funcs.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 10, mut sec_buf, mut stats)
+    finish_section(mut out, m, 10, m.funcs.len().to_u32(), mut sec_buf, mut stats)
 
     // 11: Data section
     if !m.data.is_empty() {
@@ -756,9 +738,8 @@ pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
             write_u32_leb(mut sec_buf, d.bytes.len().to_u32())
             append_bytes(mut sec_buf, d.bytes)
         }
-        emit_section(mut out, 11, m.data.len().to_u32(), sec_buf, mut stats)
     }
-    emit_custom_sections_after(mut out, m, 11, mut sec_buf, mut stats)
+    finish_section(mut out, m, 11, m.data.len().to_u32(), mut sec_buf, mut stats)
 
     (move out, move stats)
 }

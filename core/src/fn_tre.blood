@@ -58,8 +58,8 @@ priv fn emit_scalar_zero(mut out: Vec<Instr>, vt: ValType) {
     match vt {
         ValType.I32 => push_i32c(mut out, 0)
         ValType.I64 => push_i64c(mut out, 0i64)
-        ValType.F32 => out.push(Instr.F32Const { bits: 0u32 })
-        ValType.F64 => out.push(Instr.F64Const { bits: 0u64 })
+        ValType.F32 => push_f32c(mut out, 0u32)
+        ValType.F64 => push_f64c(mut out, 0u64)
         _ => ()
     }
 }
@@ -303,9 +303,7 @@ priv fn tre_func(
                     let d = old_tbl[j]
                     new_tbl.push(if d >= cur_nd { d + 1 } else { d })
                 }
-                let nti = new_br_tables.len().to_u32()
-                new_br_tables.push(move new_tbl)
-                out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
+                push_br_table_new(mut out, mut new_br_tables, move new_tbl, new_def)
             }
             _ => { out.push(op) }
         }

@@ -761,7 +761,7 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                             // `(cnt >_u 0) & (iv_0 + (cnt - 1) >=_u iv_0)`
                             push_lget(mut out, cnt_l)
                             push_i64c(mut out, 0i64)
-                            out.push(Instr.I64GtU)
+                            push_tag(mut out, 31u32)
                             push_lget2(mut out, iv_l, cnt_l)
                             push_i64c_tag(mut out, 1i64, 13u32)
                             push_tag(mut out, 12u32)
@@ -977,10 +977,7 @@ pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
     }
     let speed_mode = level == OptLevel.O2 || level == OptLevel.O3
     let at = build_arity_tables(m)
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
-    }
+    let param_counts = build_param_counts(m)
     let any_changed = false
     let idx: u64 = 0
     for f in mut m.funcs {
@@ -1148,8 +1145,7 @@ priv fn cfg_canon_pgo_branches(mut func: FuncBody, pgo: PgoProfile) -> bool {
 pub fn pass_cfg_with_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bool {
     let ch = pass_simplify_control_flow(mut m, level)
     if level == OptLevel.O2 || level == OptLevel.O3 {
-        let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-        for i in 0..m.funcs.len() { param_counts.push(m.func_param_count(i)) }
+        let param_counts = build_param_counts(m)
         let idx: u64 = 0
         for f in mut m.funcs {
             if cfg_canon_pgo_branches(mut f, pgo) { ch = true }

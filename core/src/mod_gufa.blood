@@ -27,8 +27,7 @@ priv const EFF_IMPURE_MASK: u32 = 2 | 4 | 8 | 16 // WRITES_MEM | TRAPS | CALLS_I
 pub fn compute_global_effects(m: Module) -> Vec<u32> {
     let n = m.funcs.len()
     let num_imp = m.num_imported_funcs()
-    let effs: Vec<u32> = Vec.with_capacity<u32>(n)
-    for _ in 0..n { effs.push(0) }
+    let effs = mod_vec_u32(n, 0)
     if n == 0 { return effs }
 
     // Local direct-effect scan per function
@@ -281,9 +280,8 @@ priv fn propagate_gufa_const_params(mut m: Module, size_mode: bool) -> bool {
 
         let clen = m.funcs[di].code.len()
         // Exclude params written by LocalSet/LocalTee; count reads for -Os/-Oz size guard
-        let written: Vec<bool> = Vec.with_capacity<bool>(cnt)
-        let reads: Vec<u32> = Vec.with_capacity<u32>(cnt)
-        for _ in 0..cnt { written.push(false); reads.push(0) }
+        let written = mod_vec_bool(cnt, false)
+        let reads = mod_vec_u32(cnt, 0)
         for pc in 0..clen {
             match m.funcs[di].code[pc] {
                 Instr.LocalGet { idx } => { if idx.to_u64() < cnt { reads[idx.to_u64()] = reads[idx.to_u64()] + 1 } }

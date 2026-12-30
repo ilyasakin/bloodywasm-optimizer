@@ -324,7 +324,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
             if op is Instr.LocalGet { idx } {
                 // Teeing: `local.set $x; local.get $x` -> `local.tee $x`
-                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalSet { idx }) {
+                if !out.is_empty() && eq_lset(out[out.len() - 1], idx) {
                     out[out.len() - 1] = Instr.LocalTee { idx }
                     step2_changed = true
                     continue
@@ -346,7 +346,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                         // Non-small constant (`f32.const`/`f64.const`/large `i32`/`i64.const`):
                         // propagate ONLY when it immediately triggers a constant fold (NEVER bloats!)
                         let sc = state_const[idx.to_u64()]
-                        let can_fold = (i + 2 < n && code[i + 1] == (Instr.LocalGet { idx }) && (fold_binary_const(sc, sc, code[i + 2]) is .Some(_)))
+                        let can_fold = (i + 2 < n && eq_lget(code[i + 1], idx) && (fold_binary_const(sc, sc, code[i + 2]) is .Some(_)))
                             || (!out.is_empty() && instr_is_const(out[out.len() - 1]) && i + 1 < n && (fold_binary_const(out[out.len() - 1], sc, code[i + 1]) is .Some(_)))
                             || (i + 1 < n && (fold_unary_const(sc, code[i + 1]) is .Some(ures)) && instr_encoded_size(ures, func.br_tables, func.simd_mem, func.select_types) <= 3)
                         if can_fold {
@@ -438,13 +438,10 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let n = code.len()
         let tl = total_locals.to_u64()
         // Flat stride-6 `Vec<u32>` per local: [r_cnt, w_cnt, first_r, last_r, def_pc, def_reg_end]
-        let s2b: Vec<u32> = Vec.with_capacity<u32>(tl * 6)
-        let s2b_fl: Vec<u8> = Vec.with_capacity<u8>(tl) // bit 0=def_in_loop, 1=prop_active, 2=is_prop_target
-        let prop_val: Vec<Instr> = Vec.with_capacity<Instr>(tl)
-        for _ in 0..tl {
-            s2b.push(0); s2b.push(0); s2b.push(NO_INDEX); s2b.push(0); s2b.push(NO_INDEX); s2b.push(0)
-            s2b_fl.push(0); prop_val.push(Instr.Nop)
-        }
+        let s2b = vec_u32(tl * 6, 0)
+        for u in 0..tl { s2b[u * 6 + 2] = NO_INDEX; s2b[u * 6 + 4] = NO_INDEX }
+        let s2b_fl = vec_u8(tl, 0)
+        let prop_val = vec_instr(tl, Instr.Nop)
 
         let bmap = compute_block_map(code)
         let reg_end_stack: Vec<u32> = [(n - 1).to_u32()]
@@ -1305,10 +1302,7 @@ priv fn push_pure_sets_into_if(mut func: FuncBody, num_params: u32, at: ArityTab
 pub fn run_simplify_locals(mut m: Module) -> bool {
     let at = build_arity_tables(m)
     let any_changed = false
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
-    }
+    let param_counts = build_param_counts(m)
     let idx: u64 = 0
     for f in mut m.funcs {
         let num_params = param_counts[idx]
@@ -1370,19 +1364,11 @@ priv fn coalesce_and_reorder_func(mut func: FuncBody, num_params: u32) -> bool {
     // Step 1: Compute BlockMap and per-local use range, ref counts, and region dominance
     let bmap = compute_block_map(code)
 
-    let first_use: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
-    let last_use: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
-    let first_is_def: Vec<bool> = Vec.with_capacity<bool>(n_non_params)
-    let first_reg_end: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
-    let ref_count: Vec<u32> = Vec.with_capacity<u32>(n_non_params)
-
-    for _ in 0..n_non_params {
-        first_use.push(NO_INDEX)
-        last_use.push(0)
-        first_is_def.push(false)
-        first_reg_end.push(0)
-        ref_count.push(0)
-    }
+    let first_use = vec_u32(n_non_params, NO_INDEX)
+    let last_use = vec_u32(n_non_params, 0)
+    let first_is_def = vec_bool(n_non_params, false)
+    let first_reg_end = vec_u32(n_non_params, 0)
+    let ref_count = vec_u32(n_non_params, 0)
 
     // Track current immediate structured region's exclusive end PC.
     // Function body region ends at `n - 1` (the final function End).
@@ -1940,10 +1926,7 @@ priv fn sort_slots(mut arr: Vec<SlotInfo>, by_type: bool) {
 
 pub fn run_coalesce_and_reorder_locals(mut m: Module) -> bool {
     let any_changed = false
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
-    }
+    let param_counts = build_param_counts(m)
     let idx: u64 = 0
     for f in mut m.funcs {
         if coalesce_and_reorder_func(mut f, param_counts[idx]) {

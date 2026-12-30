@@ -38,22 +38,28 @@ priv fn Cursor.read_u8(mut c: Cursor, data: Vec<u8>) -> u8 fails { DecodeError }
     b
 }
 
-priv fn Cursor.read_bytes(mut c: Cursor, data: Vec<u8>, len: u64) -> Vec<u8> fails { DecodeError } {
+priv fn Cursor.read_bytes_into(mut c: Cursor, data: Vec<u8>, len: u64, mut out: Vec<u8>) fails { DecodeError } {
     if len > c.remaining() {
         fail dec_err(0)
     }
-    let out = Vec.with_capacity<u8>(len)
     let stop = c.pos + len
     for i in c.pos..stop {
         out.push(data[i])
     }
     c.pos = stop
-    out
 }
 
 priv fn Cursor.read_str(mut c: Cursor, data: Vec<u8>) -> str fails { DecodeError } {
     let len = c.read_u32_leb(data)?.to_u64()
-    let raw = c.read_bytes(data, len)?
+    if len > c.remaining() {
+        fail dec_err(0)
+    }
+    let raw = Vec.with_capacity<u8>(len)
+    let stop = c.pos + len
+    for i in c.pos..stop {
+        raw.push(data[i])
+    }
+    c.pos = stop
     try {
         std.text.from_utf8(raw)?
     } catch {
@@ -509,9 +515,11 @@ priv fn decode_instructions_into(
         let op: Instr = match byte {
             0x00 => Instr.Unreachable
             0x01 => Instr.Nop
-            0x02 => { depth += 1; Instr.Block { bt: decode_blocktype(mut c, data)? } }
-            0x03 => { depth += 1; Instr.Loop { bt: decode_blocktype(mut c, data)? } }
-            0x04 => { depth += 1; Instr.If { bt: decode_blocktype(mut c, data)? } }
+            0x02 | 0x03 | 0x04 => {
+                depth += 1
+                let bt = decode_blocktype(mut c, data)?
+                if byte == 0x02 { Instr.Block { bt } } else if byte == 0x03 { Instr.Loop { bt } } else { Instr.If { bt } }
+            }
             0x05 => {
                 if depth == 0 {
                     fail dec_err(13)
@@ -551,13 +559,13 @@ priv fn decode_instructions_into(
                 if n.to_u64() > c.remaining() {
                     fail dec_err(0)
                 }
-                let targets = Vec.with_capacity<u32>(n.to_u64())
+                let table_idx = br_tables.len().to_u32()
+                let ti = table_idx.to_u64()
+                br_tables.push(Vec.with_capacity<u32>(n.to_u64()))
                 for _ in 0..n {
-                    targets.push(c.read_u32_leb(data)?)
+                    br_tables[ti].push(c.read_u32_leb(data)?)
                 }
                 let default_depth = c.read_u32_leb(data)?
-                let table_idx = br_tables.len().to_u32()
-                br_tables.push(move targets)
                 Instr.BrTable { table_idx, default_depth }
             }
             0x0F => Instr.Return
@@ -569,9 +577,10 @@ priv fn decode_instructions_into(
             0x1A => Instr.Drop
             0x1B => Instr.Select
             0x1C => {
-                let vts = decode_valtype_vec(mut c, data)?
                 let idx = select_types.len().to_u32()
-                select_types.push(move vts)
+                let si = idx.to_u64()
+                select_types.push([])
+                decode_valtype_vec_into(mut c, data, mut select_types[si])?
                 Instr.SelectTyped { idx }
             }
             0x41 => Instr.I32Const { v: c.read_i32_leb(data)? }
@@ -622,19 +631,6 @@ priv fn decode_instructions_into(
     }
 }
 
-priv fn decode_instructions(
-    mut c: Cursor,
-    data: Vec<u8>,
-    mut br_tables: Vec<Vec<u32>>,
-    mut v128_consts: Vec<V128Bits>,
-    mut simd_mem: Vec<SimdMemArg>,
-    mut select_types: Vec<Vec<ValType>>,
-) -> Vec<Instr> fails { DecodeError } {
-    let ops = Vec.with_capacity<Instr>(c.remaining() / 2 + 4)
-    decode_instructions_into(mut c, data, mut ops, mut br_tables, mut v128_consts, mut simd_mem, mut select_types)?
-    ops
-}
-
 priv fn decode_const_expr_into(mut c: Cursor, data: Vec<u8>, mut ops: Vec<Instr>) fails { DecodeError } {
     while c.remaining() > 0 {
         let byte = c.read_u8(data)?
@@ -663,75 +659,102 @@ priv fn decode_const_expr_into(mut c: Cursor, data: Vec<u8>, mut ops: Vec<Instr>
     fail dec_err(16)
 }
 
-priv fn decode_const_expr(mut c: Cursor, data: Vec<u8>) -> Vec<Instr> fails { DecodeError } {
-    let ops = Vec.with_capacity<Instr>(4)
-    decode_const_expr_into(mut c, data, mut ops)?
-    ops
-}
-
-priv fn decode_valtype_vec(mut c: Cursor, bytes: Vec<u8>) -> Vec<ValType> fails { DecodeError } {
+priv fn decode_valtype_vec_into(mut c: Cursor, bytes: Vec<u8>, mut out: Vec<ValType>) fails { DecodeError } {
     let count = c.read_u32_leb(bytes)?
     if count.to_u64() > c.remaining() {
         fail dec_err(0)
     }
-    let out = Vec.with_capacity<ValType>(count.to_u64())
     for _ in 0..count {
         out.push(decode_valtype(c.read_u8(bytes)?)?)
     }
-    out
+}
+
+priv fn decode_elem_entry_into(mut c: Cursor, bytes: Vec<u8>, mut el: ElemSegment) fails { DecodeError } {
+    let flag = c.read_u32_leb(bytes)?
+    if flag > 7 {
+        fail dec_err(17)
+    }
+    let mode = if (flag & 1) == 0 {
+        ElemMode.Active
+    } else if (flag & 2) == 0 {
+        ElemMode.Passive
+    } else {
+        ElemMode.Declarative
+    }
+    el.mode = mode
+    if flag == 2 || flag == 6 { el.table_idx = c.read_u32_leb(bytes)? }
+    if mode == ElemMode.Active { decode_const_expr_into(mut c, bytes, mut el.offset_expr)? }
+    let use_exprs = (flag & 4) != 0
+    el.use_exprs = use_exprs
+    if flag == 0 || flag == 4 {
+        el.elem_type = ValType.FuncRef
+    } else if use_exprs {
+        el.elem_type = decode_reftype(c.read_u8(bytes)?)?
+    } else {
+        if c.read_u8(bytes)? != 0x00 {
+            fail dec_err(18)
+        }
+        el.elem_type = ValType.FuncRef
+    }
+    let item_count = c.read_u32_leb(bytes)?
+    if use_exprs {
+        for _ in 0..item_count {
+            let k = el.init_exprs.len()
+            el.init_exprs.push([])
+            decode_const_expr_into(mut c, bytes, mut el.init_exprs[k])?
+        }
+    } else {
+        if item_count.to_u64() > c.remaining() {
+            fail dec_err(0)
+        }
+        for _ in 0..item_count {
+            el.func_idxs.push(c.read_u32_leb(bytes)?)
+        }
+    }
 }
 
 priv fn decode_elem_section(mut c: Cursor, bytes: Vec<u8>, mut elems: Vec<ElemSegment>) fails { DecodeError } {
     let count = c.read_u32_leb(bytes)?
     for _ in 0..count {
-        let flag = c.read_u32_leb(bytes)?
-        if flag > 7 {
-            fail dec_err(17)
-        }
-        let mode = if (flag & 1) == 0 {
-            ElemMode.Active
-        } else if (flag & 2) == 0 {
-            ElemMode.Passive
-        } else {
-            ElemMode.Declarative
-        }
-        let table_idx: u32 = if flag == 2 || flag == 6 { c.read_u32_leb(bytes)? } else { 0 }
-        let offset_expr: Vec<Instr> = if mode == ElemMode.Active { decode_const_expr(mut c, bytes)? } else { [] }
-        let use_exprs = (flag & 4) != 0
-        let elem_type = if flag == 0 || flag == 4 {
-            ValType.FuncRef
-        } else if use_exprs {
-            decode_reftype(c.read_u8(bytes)?)?
-        } else {
-            if c.read_u8(bytes)? != 0x00 {
-                fail dec_err(18)
-            }
-            ValType.FuncRef
-        }
-        let item_count = c.read_u32_leb(bytes)?
-        let func_idxs: Vec<u32> = []
-        let init_exprs: Vec<Vec<Instr>> = []
-        if use_exprs {
-            for _ in 0..item_count {
-                init_exprs.push(decode_const_expr(mut c, bytes)?)
-            }
-        } else {
-            if item_count.to_u64() > c.remaining() {
-                fail dec_err(0)
-            }
-            for _ in 0..item_count {
-                func_idxs.push(c.read_u32_leb(bytes)?)
-            }
-        }
+        let ei = elems.len()
         elems.push(ElemSegment {
-            mode
-            table_idx
-            offset_expr: move offset_expr
-            elem_type
-            use_exprs
-            func_idxs: move func_idxs
-            init_exprs: move init_exprs
+            mode: ElemMode.Active
+            table_idx: 0
+            offset_expr: []
+            elem_type: ValType.FuncRef
+            use_exprs: false
+            func_idxs: []
+            init_exprs: []
         })
+        decode_elem_entry_into(mut c, bytes, mut elems[ei])?
+    }
+}
+
+priv fn decode_code_body_into(mut c: Cursor, bytes: Vec<u8>, body_end: u64, mut f: FuncBody) fails { DecodeError } {
+    let local_decl_count = c.read_u32_leb(bytes)?
+    let total_locals: u64 = 0
+    for _ in 0..local_decl_count {
+        let n = c.read_u32_leb(bytes)?
+        let vt = decode_valtype(c.read_u8(bytes)?)?
+        total_locals += n.to_u64()
+        if total_locals > 1000000 {
+            fail dec_err(21)
+        }
+        for _ in 0..n {
+            f.locals.push(vt)
+        }
+    }
+    decode_instructions_into(
+        mut c,
+        bytes,
+        mut f.code,
+        mut f.br_tables,
+        mut f.v128_consts,
+        mut f.simd_mem,
+        mut f.select_types,
+    )?
+    if c.pos != body_end {
+        fail dec_err(22)
     }
 }
 
@@ -754,46 +777,18 @@ priv fn decode_code_section(
         }
         let body_end = c.pos + body_size
         c.end = body_end
-
-        let local_decl_count = c.read_u32_leb(bytes)?
-        let locals: Vec<ValType> = []
-        let total_locals: u64 = 0
-        for _ in 0..local_decl_count {
-            let n = c.read_u32_leb(bytes)?
-            let vt = decode_valtype(c.read_u8(bytes)?)?
-            total_locals += n.to_u64()
-            if total_locals > 1000000 {
-                fail dec_err(21)
-            }
-            for _ in 0..n {
-                locals.push(vt)
-            }
-        }
-        let br_tables: Vec<Vec<u32>> = []
-        let v128_consts: Vec<V128Bits> = []
-        let simd_mem: Vec<SimdMemArg> = []
-        let select_types: Vec<Vec<ValType>> = []
-        let code = decode_instructions(
-            mut c,
-            bytes,
-            mut br_tables,
-            mut v128_consts,
-            mut simd_mem,
-            mut select_types,
-        )?
-        if c.pos != body_end {
-            fail dec_err(22)
-        }
+        let fi = funcs.len()
         funcs.push(FuncBody {
             type_idx: func_type_idxs[idx.to_u64()]
-            locals: move locals
-            code: move code
-            br_tables: move br_tables
-            v128_consts: move v128_consts
-            simd_mem: move simd_mem
-            select_types: move select_types
+            locals: []
+            code: Vec.with_capacity<Instr>(body_size / 2 + 4)
+            br_tables: []
+            v128_consts: []
+            simd_mem: []
+            select_types: []
             pgo_id: idx
         })
+        decode_code_body_into(mut c, bytes, body_end, mut funcs[fi])?
     }
     c.end = sec_end
 }
@@ -817,19 +812,81 @@ priv fn decode_data_section(
         }
         let mem_idx: u32 = if flag == 2 { c.read_u32_leb(bytes)? } else { 0 }
         let passive = flag == 1
-        let offset_expr: Vec<Instr> = if passive { [] } else { decode_const_expr(mut c, bytes)? }
+        let di = data.len()
+        data.push(DataSegment { mem_idx, offset_expr: [], bytes: [], passive })
+        if !passive { decode_const_expr_into(mut c, bytes, mut data[di].offset_expr)? }
         let len = c.read_u32_leb(bytes)?.to_u64()
-        let seg_bytes = c.read_bytes(bytes, len)?
-        data.push(DataSegment {
-            mem_idx
-            offset_expr: move offset_expr
-            bytes: move seg_bytes
-            passive
-        })
+        c.read_bytes_into(bytes, len, mut data[di].bytes)?
     }
 }
 
-priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } {
+priv fn decode_custom_sec(mut c: Cursor, bytes: Vec<u8>, after_section: u8, mut cs: Vec<CustomSection>) fails { DecodeError } {
+    let ci = cs.len()
+    cs.push(CustomSection { name: c.read_str(bytes)?, data: [], after_section })
+    let rem = c.remaining()
+    c.read_bytes_into(bytes, rem, mut cs[ci].data)?
+}
+
+priv fn decode_types_sec(mut c: Cursor, bytes: Vec<u8>, mut types: Vec<FuncType>) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    for _ in 0..count {
+        if c.read_u8(bytes)? != 0x60 {
+            fail dec_err(30)
+        }
+        let ti = types.len()
+        types.push(FuncType { params: [], results: [] })
+        decode_valtype_vec_into(mut c, bytes, mut types[ti].params)?
+        decode_valtype_vec_into(mut c, bytes, mut types[ti].results)?
+    }
+}
+
+priv fn decode_imports_sec(mut c: Cursor, bytes: Vec<u8>, mut imports: Vec<ImportEntry>) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    for _ in 0..count {
+        let ii = imports.len()
+        imports.push(ImportEntry { module: "", name: "", desc: ImportDesc.Func { type_idx: 0 } })
+        imports[ii].module = c.read_str(bytes)?
+        imports[ii].name = c.read_str(bytes)?
+        let kind_byte = c.read_u8(bytes)?
+        imports[ii].desc = match kind_byte {
+            0x00 => ImportDesc.Func { type_idx: c.read_u32_leb(bytes)? }
+            0x01 => ImportDesc.Table { tt: decode_table_type(mut c, bytes)? }
+            0x02 => ImportDesc.Memory { limits: decode_limits(mut c, bytes, true)? }
+            0x03 => ImportDesc.Global { gt: decode_global_type(mut c, bytes)? }
+            _ => fail dec_err(31)
+        }
+    }
+}
+
+priv fn decode_globals_sec(mut c: Cursor, bytes: Vec<u8>, mut globals: Vec<GlobalDef>) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    for _ in 0..count {
+        let gt = decode_global_type(mut c, bytes)?
+        let gi = globals.len()
+        globals.push(GlobalDef { val_type: gt.val_type, mutable: gt.mutable, init: [] })
+        decode_const_expr_into(mut c, bytes, mut globals[gi].init)?
+    }
+}
+
+priv fn decode_exports_sec(mut c: Cursor, bytes: Vec<u8>, mut exports: Vec<ExportEntry>) fails { DecodeError } {
+    let count = c.read_u32_leb(bytes)?
+    for _ in 0..count {
+        let ei = exports.len()
+        exports.push(ExportEntry { name: "", kind: ExportKind.Func, index: 0 })
+        exports[ei].name = c.read_str(bytes)?
+        let kind_byte = c.read_u8(bytes)?
+        exports[ei].kind = match kind_byte {
+            0 => ExportKind.Func
+            1 => ExportKind.Table
+            2 => ExportKind.Memory
+            3 => ExportKind.Global
+            _ => fail dec_err(32)
+        }
+        exports[ei].index = c.read_u32_leb(bytes)?
+    }
+}
+
+priv fn decode_module_into(bytes: Vec<u8>, mut m: Module, mut func_type_idxs: Vec<u32>) fails { DecodeError } {
     let total_end = bytes.len()
     if total_end < 8 {
         fail dec_err(25)
@@ -841,10 +898,7 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
         fail dec_err(27)
     }
     let c = Cursor { pos: 8, end: total_end }
-
-    let func_type_idxs: Vec<u32> = []
     let data_count: Option<u32> = .None
-
     let last_rank: u8 = 0
     let last_std_sec_id: u8 = 0
     let saw_code_section = false
@@ -860,14 +914,7 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
         c.end = sec_end
 
         if sec_id == 0 {
-            let name = c.read_str(bytes)?
-            let rem = c.remaining()
-            let payload = c.read_bytes(bytes, rem)?
-            m.custom_sections.push(CustomSection {
-                name
-                data: move payload
-                after_section: last_std_sec_id
-            })
+            decode_custom_sec(mut c, bytes, last_std_sec_id, mut m.custom_sections)?
             continue
         }
 
@@ -879,31 +926,9 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
         last_std_sec_id = sec_id
 
         if sec_id == 1 {
-            let count = c.read_u32_leb(bytes)?
-            for _ in 0..count {
-                let tag = c.read_u8(bytes)?
-                if tag != 0x60 {
-                    fail dec_err(30)
-                }
-                let params = decode_valtype_vec(mut c, bytes)?
-                let results = decode_valtype_vec(mut c, bytes)?
-                m.types.push(FuncType { params: move params, results: move results })
-            }
+            decode_types_sec(mut c, bytes, mut m.types)?
         } else if sec_id == 2 {
-            let count = c.read_u32_leb(bytes)?
-            for _ in 0..count {
-                let mod_name = c.read_str(bytes)?
-                let field_name = c.read_str(bytes)?
-                let kind_byte = c.read_u8(bytes)?
-                let desc = match kind_byte {
-                    0x00 => ImportDesc.Func { type_idx: c.read_u32_leb(bytes)? }
-                    0x01 => ImportDesc.Table { tt: decode_table_type(mut c, bytes)? }
-                    0x02 => ImportDesc.Memory { limits: decode_limits(mut c, bytes, true)? }
-                    0x03 => ImportDesc.Global { gt: decode_global_type(mut c, bytes)? }
-                    _ => fail dec_err(31)
-                }
-                m.imports.push(ImportEntry { module: mod_name, name: field_name, desc })
-            }
+            decode_imports_sec(mut c, bytes, mut m.imports)?
         } else if sec_id == 3 {
             let count = c.read_u32_leb(bytes)?
             if count.to_u64() > c.remaining() {
@@ -923,27 +948,9 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
                 m.memories.push(decode_limits(mut c, bytes, true)?)
             }
         } else if sec_id == 6 {
-            let count = c.read_u32_leb(bytes)?
-            for _ in 0..count {
-                let gt = decode_global_type(mut c, bytes)?
-                let init = decode_const_expr(mut c, bytes)?
-                m.globals.push(GlobalDef { val_type: gt.val_type, mutable: gt.mutable, init: move init })
-            }
+            decode_globals_sec(mut c, bytes, mut m.globals)?
         } else if sec_id == 7 {
-            let count = c.read_u32_leb(bytes)?
-            for _ in 0..count {
-                let name = c.read_str(bytes)?
-                let kind_byte = c.read_u8(bytes)?
-                let kind = match kind_byte {
-                    0 => ExportKind.Func
-                    1 => ExportKind.Table
-                    2 => ExportKind.Memory
-                    3 => ExportKind.Global
-                    _ => fail dec_err(32)
-                }
-                let index = c.read_u32_leb(bytes)?
-                m.exports.push(ExportEntry { name, kind, index })
-            }
+            decode_exports_sec(mut c, bytes, mut m.exports)?
         } else if sec_id == 8 {
             m.start = .Some(c.read_u32_leb(bytes)?)
         } else if sec_id == 9 {
@@ -988,6 +995,7 @@ pub fn decode_module(bytes: Vec<u8>) -> Module fails { DecodeError } {
         has_data_count: false
         custom_sections: []
     }
-    decode_module_into(bytes, mut m)?
+    let func_type_idxs: Vec<u32> = []
+    decode_module_into(bytes, mut m, mut func_type_idxs)?
     m
 }

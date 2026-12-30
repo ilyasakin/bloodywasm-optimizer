@@ -21,9 +21,8 @@ priv fn mega_mark_locals(code: Vec<Instr>, s: u64, e: u64, writes: bool, mut bit
 
 // Straight-line def-before-read scan (`kill_mode=false` for entry def-init, `true` for post-ke kill)
 priv fn mega_straight_defs(code: Vec<Instr>, start: u64, end: u64, total_locs: u64) -> Vec<bool> {
-    let def_v: Vec<bool> = Vec.with_capacity<bool>(total_locs)
-    let rd_v: Vec<bool> = Vec.with_capacity<bool>(total_locs)
-    for _ in 0..total_locs { def_v.push(false); rd_v.push(false) }
+    let def_v = mod_vec_bool(total_locs, false)
+    let rd_v = mod_vec_bool(total_locs, false)
     let pc = start
     while pc < end {
         match code[pc] {
@@ -63,9 +62,8 @@ priv fn mega_analyze_span(
     let f = m.funcs[fi]
     let code = f.code
     let rel_d: u32 = 0
-    let rd_in: Vec<bool> = Vec.with_capacity<bool>(total_locs)
-    let wr_in: Vec<bool> = Vec.with_capacity<bool>(total_locs)
-    for _ in 0..total_locs { rd_in.push(false); wr_in.push(false) }
+    let rd_in = mod_vec_bool(total_locs, false)
+    let wr_in = mod_vec_bool(total_locs, false)
 
     for pc in ks..ke {
         match code[pc] {
@@ -137,8 +135,7 @@ priv fn mega_build_helper(
     total_locs: u64,
 ) -> u32 {
     let f = m.funcs[fi]
-    let loc_map: Vec<u32> = Vec.with_capacity<u32>(total_locs)
-    for _ in 0..total_locs { loc_map.push(NO_INDEX) }
+    let loc_map = mod_vec_u32(total_locs, NO_INDEX)
 
     let param_vts: Vec<ValType> = Vec.with_capacity<ValType>(params.len())
     for i in 0..params.len() {
@@ -223,6 +220,11 @@ pub fn pass_mega_func_decompose(mut m: Module, level: OptLevel) -> bool {
     let c_score: Vec<u64> = []
     let params: Vec<u32> = []
     let scratch: Vec<u32> = []
+    let acc_ks: Vec<u64> = []
+    let acc_ke_out: Vec<u64> = []  // (ke << 32) | out_l
+    let acc_h_tr: Vec<u64> = []    // (is_tr << 32) | hidx
+    let acc_pl: Vec<u64> = []      // (p_off << 32) | p_len
+    let acc_params: Vec<u32> = []
 
     for fi in 0..n_funcs {
         let clen = m.funcs[fi].code.len()
@@ -289,11 +291,7 @@ pub fn pass_mega_func_decompose(mut m: Module, level: OptLevel) -> bool {
         if c_score.is_empty() { continue }
 
         let ord = sort_indices_desc_u64(c_score)
-        let acc_ks: Vec<u64> = []
-        let acc_ke_out: Vec<u64> = []  // (ke << 32) | out_l
-        let acc_h_tr: Vec<u64> = []    // (is_tr << 32) | hidx
-        let acc_pl: Vec<u64> = []      // (p_off << 32) | p_len
-        let acc_params: Vec<u32> = []
+        acc_ks.clear(); acc_ke_out.clear(); acc_h_tr.clear(); acc_pl.clear(); acc_params.clear()
 
         for oi in 0..ord.len() {
             if acc_ks.len() >= 24 { break }
