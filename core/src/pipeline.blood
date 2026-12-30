@@ -108,6 +108,8 @@ priv enum PassId {
     ModuleDce
     Gufa
     Devirt
+    IpSouper
+    TailRecElim
     Sret
     Tnh
     VacuumTnh
@@ -151,6 +153,8 @@ priv fn pass_id_name(id: PassId, is_post: bool) -> str {
         PassId.ModuleDce => "module-dce"
         PassId.Gufa => "gufa-global-effects"
         PassId.Devirt => "devirt-rodata-ipsccp"
+        PassId.IpSouper => "ip-souper-global-scalarize"
+        PassId.TailRecElim => "tail-recursion-elim"
         PassId.Sret => "sret-scalarize"
         PassId.Tnh => "traps-never-happen"
         PassId.VacuumTnh => "vacuum-dce-tnh"
@@ -216,6 +220,8 @@ priv fn exec_pass(
         PassId.ModuleDce => pass_module_dce(mut m)
         PassId.Gufa => pass_gufa_and_global_effects(mut m, lvl)
         PassId.Devirt => pass_devirt_with_pgo(mut m, lvl, pgo)
+        PassId.IpSouper => pass_ip_souper_and_global_scalarize(mut m, lvl)
+        PassId.TailRecElim => pass_tail_recursion_elim(mut m, lvl)
         PassId.Sret => pass_sret_scalarize(mut m, lvl)
         PassId.Tnh => pass_traps_never_happen(mut m, opts)
         PassId.EscapeSra => pass_escape_sra(mut m, lvl)
@@ -320,12 +326,14 @@ priv fn run_one_iteration(
         return st.any_changed
     }
 
-    // 1. Fast whole-module cleanup: globals + DCE + GUFA/GlobalEffects + devirt/rodata/IPSCCP
+    // 1. Fast whole-module cleanup: globals + DCE + GUFA/GlobalEffects + devirt/rodata/IPSCCP + IP-Souper/GlobalScalarize + TRE
     let _ = exec_pass(mut m, opts, pgo, mut st, PassId.SimplifyGlobals, false)
     let _ = exec_pass(mut m, opts, pgo, mut st, PassId.ModuleDce, false)
     if heavy_round {
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Gufa, false)
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Devirt, false)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.IpSouper, false)
+        let _ = exec_pass(mut m, opts, pgo, mut st, PassId.TailRecElim, false)
     }
 
     // 2. Core + Overdrive v3–v7 function-body optimizations (pre-IPO)

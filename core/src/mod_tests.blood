@@ -1470,3 +1470,145 @@ test "mod v11 compute_global_effects_mask indexes imports and transitive memory 
     assert (mask[5] & EFF_WRITES_MEM) == 0
     assert (mask[5] & EFF_WRITES_GLOBAL) == 0
 }
+
+test "mod v12 ip-souper propagates known-bits across args and returns and rejects pinned funcs" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0: i32 -> i32
+    m.memories.push(Limits { min: 1, max: .None })
+
+    // func 0 (internal): callee receiving [0..255] from load8_u & masked callers:
+    //   - `(p & 0xFF)` -> redundant mask eliminated!
+    //   - `(p /s 8)` -> lowered to `(p >>u 3)` since p >= 0!
+    //   - `(p <s 0)` -> folded to `i32.const 0`!
+    //   - returns `i32.const 1` or `i32.const 0` (proven bool 0..1!)
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 0 }, Instr.I32LtS,
+        Instr.If { bt: BlockType.Empty },
+            Instr.I32Const { v: 1 }, Instr.Return,
+        Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 255 }, Instr.I32And,
+        Instr.I32Const { v: 8 }, Instr.I32DivS,
+        Instr.I32Eqz,
+        Instr.End
+    ]))
+    // func 1 (exported): calls func 0 with load8_u, then redundantly masks bool return with `& 1`!
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Load8U { align: 0, offset: 0 },
+        Instr.Call { func_idx: 0 },
+        Instr.I32Const { v: 1 }, Instr.I32And,
+        Instr.End
+    ]))
+    // func 2 (exported = PINNED!): must NOT have its param masked/folded even if also called with load8_u!
+    m.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 255 }, Instr.I32And,
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "entry", kind: ExportKind.Func, index: 1 })
+    m.exports.push(ExportEntry { name: "pinned_fn", kind: ExportKind.Func, index: 2 })
+
+    let ch = pass_ip_souper_and_global_scalarize(mut m, OptLevel.O3)
+    assert ch
+    // func 0: `p <s 0` folded to `0`, `p & 255` eliminated, `p /s 8` lowered to `shr_u 3`!
+    let has_lts = false
+    let has_and = false
+    let has_divs = false
+    let has_shru = false
+    for pc in 0..m.funcs[0].code.len() {
+        match m.funcs[0].code[pc] {
+            Instr.I32LtS => has_lts = true
+            Instr.I32And => has_and = true
+            Instr.I32DivS => has_divs = true
+            Instr.I32ShrU => has_shru = true
+            _ => ()
+        }
+    }
+    assert !has_lts && !has_and && !has_divs && has_shru
+    // func 1: post-call `& 1` on bool return of func 0 must be eliminated!
+    let f1_has_and = false
+    for pc in 0..m.funcs[1].code.len() {
+        if m.funcs[1].code[pc] == Instr.I32And { f1_has_and = true }
+    }
+    assert !f1_has_and
+    // func 2 (exported/pinned): must STILL keep its `& 255`!
+    let f2_has_and = false
+    for pc in 0..m.funcs[2].code.len() {
+        if m.funcs[2].code[pc] == Instr.I32And { f2_has_and = true }
+    }
+    assert f2_has_and
+}
+
+test "mod v12 static global scalarization promotes non-escaping slots and rejects aliased/exported mem" {
+    // Part A (POSITIVE): private internal memory with active data init (later segment overwrites earlier!),
+    // one read-only slot at addr 16 (= 0x0000_007B = 123) and one read/write counter at addr 32 (= 7).
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [], results: [ValType.I32] }) // 0
+    m.memories.push(Limits { min: 1, max: .None })
+    m.data.push(DataSegment { mem_idx: 0, offset_expr: [Instr.I32Const { v: 16 }, Instr.End], bytes: [1, 0, 0, 0], passive: false })
+    m.data.push(DataSegment { mem_idx: 0, offset_expr: [Instr.I32Const { v: 16 }, Instr.End], bytes: [123, 0, 0, 0], passive: false })
+    m.data.push(DataSegment { mem_idx: 0, offset_expr: [Instr.I32Const { v: 32 }, Instr.End], bytes: [7, 0, 0, 0], passive: false })
+    // func 0: mem[32] = mem[32] + mem[16]; return mem[32]
+    m.funcs.push(make_func(0, [], [
+        Instr.I32Const { v: 32 },
+        Instr.I32Const { v: 32 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.I32Const { v: 0 }, Instr.I32Load { align: 2, offset: 16 },
+        Instr.I32Add,
+        Instr.I32Store { align: 2, offset: 0 },
+        Instr.I32Const { v: 32 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "tick", kind: ExportKind.Func, index: 0 })
+
+    let ch = pass_ip_souper_and_global_scalarize(mut m, OptLevel.O3)
+    assert ch
+    // Exactly 1 new private mutable global for addr 32 (initialized to 7)
+    assert m.globals.len() == 1
+    assert m.globals[0].mutable && m.globals[0].init[0] == (Instr.I32Const { v: 7 })
+    // Zero loads/stores remain, and read-only addr 16 folded to `i32.const 123`!
+    let has_mem = false
+    let has_123 = false
+    let has_gget = false
+    let has_gset = false
+    for pc in 0..m.funcs[0].code.len() {
+        match m.funcs[0].code[pc] {
+            Instr.I32Load { .. } | Instr.I32Store { .. } => has_mem = true
+            Instr.I32Const { v } => { if v == 123 { has_123 = true } }
+            Instr.GlobalGet { idx } => { if idx == 0 { has_gget = true } }
+            Instr.GlobalSet { idx } => { if idx == 0 { has_gset = true } }
+            _ => ()
+        }
+    }
+    assert !has_mem && has_123 && has_gget && has_gset
+
+    // Part B (NEGATIVE): exported memory MUST NOT be scalarized!
+    let m_exp = empty_test_module()
+    m_exp.types.push(FuncType { params: [], results: [ValType.I32] })
+    m_exp.memories.push(Limits { min: 1, max: .None })
+    m_exp.exports.push(ExportEntry { name: "memory", kind: ExportKind.Memory, index: 0 })
+    m_exp.funcs.push(make_func(0, [], [Instr.I32Const { v: 0 }, Instr.I32Load { align: 2, offset: 0 }, Instr.End]))
+    m_exp.exports.push(ExportEntry { name: "r", kind: ExportKind.Func, index: 0 })
+    assert !pass_ip_souper_and_global_scalarize(mut m_exp, OptLevel.O3)
+
+    // Part C (NEGATIVE): dynamic store MUST prevent scalarizing any slot!
+    let m_dyn = empty_test_module()
+    m_dyn.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m_dyn.memories.push(Limits { min: 1, max: .None })
+    m_dyn.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 9 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.I32Const { v: 0 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.End
+    ]))
+    m_dyn.exports.push(ExportEntry { name: "w", kind: ExportKind.Func, index: 0 })
+    assert !pass_ip_souper_and_global_scalarize(mut m_dyn, OptLevel.O3)
+
+    // Part D (NEGATIVE): overlapping sub-word store MUST block scalarizing the overlapping i32 slot!
+    let m_ov = empty_test_module()
+    m_ov.types.push(FuncType { params: [], results: [ValType.I32] })
+    m_ov.memories.push(Limits { min: 1, max: .None })
+    m_ov.funcs.push(make_func(0, [], [
+        Instr.I32Const { v: 18 }, Instr.I32Const { v: 1 }, Instr.I32Store8 { align: 0, offset: 0 },
+        Instr.I32Const { v: 16 }, Instr.I32Load { align: 2, offset: 0 },
+        Instr.End
+    ]))
+    m_ov.exports.push(ExportEntry { name: "ov", kind: ExportKind.Func, index: 0 })
+    assert !pass_ip_souper_and_global_scalarize(mut m_ov, OptLevel.O3)
+}

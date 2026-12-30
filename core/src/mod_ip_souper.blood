@@ -1,0 +1,1065 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v12.0: Interprocedural Souper (KnownBits / ConstantRange across
+// calls) & 100%-Sound Whole-Program Non-Escaping Static Global Scalarization.
+// Pure Blood (caps: []), Zero Unsafe, Zero Recursion, 100% Deterministic.
+// ============================================================================
+
+priv const KB_M32: u64 = 0xFFFF_FFFFu64
+priv const KB_M64: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+priv fn kb_ctz32(x: u32) -> u32 {
+    let v = x
+    let c: u32 = 0
+    while v != 0 && (v & 1u32) == 0 {
+        v = v >> 1
+        c += 1
+    }
+    c
+}
+
+priv fn kb_ctz64(x: u64) -> u64 {
+    let v = x
+    let c: u64 = 0
+    while v != 0 && (v & 1u64) == 0 {
+        v = v >> 1
+        c += 1
+    }
+    c
+}
+
+priv fn kb_join_slot(mut st: Vec<u8>, mut kz: Vec<u64>, mut ko: Vec<u64>, idx: u64, nkz: u64, nko: u64) {
+    let cur = st[idx]
+    if cur == 2u8 { return }
+    if nkz == 0u64 && nko == 0u64 {
+        st[idx] = 2u8
+        kz[idx] = 0u64
+        ko[idx] = 0u64
+        return
+    }
+    if cur == 0u8 {
+        st[idx] = 1u8
+        kz[idx] = nkz
+        ko[idx] = nko
+    } else {
+        let jz = kz[idx] & nkz
+        let jo = ko[idx] & nko
+        if jz == 0u64 && jo == 0u64 {
+            st[idx] = 2u8
+            kz[idx] = 0u64
+            ko[idx] = 0u64
+        } else {
+            kz[idx] = jz
+            ko[idx] = jo
+        }
+    }
+}
+
+// Compute sound (known_zero, known_one) for the integer expression ending at `code[hi - 1]`
+// (within straight-line range `[lo, hi)`). Returns `(0, 0)` (= Top) when unknown.
+priv fn expr_known_bits(
+    code: Vec<Instr>,
+    lo: u64,
+    hi: u64,
+    cur_di: u64,
+    num_imp: u32,
+    use_ret: bool,
+    ret_st: Vec<u8>,
+    ret_kz: Vec<u64>,
+    ret_ko: Vec<u64>,
+    use_par: bool,
+    par_base: u64,
+    par_cnt: u64,
+    par_ro: Vec<bool>,
+    par_st: Vec<u8>,
+    par_kz: Vec<u64>,
+    par_ko: Vec<u64>
+) -> (u64, u64) {
+    if hi <= lo { return (0u64, 0u64) }
+    let op = code[hi - 1]
+    match op {
+        Instr.I32Const { v } => {
+            let u = v.to_u32().to_u64()
+            ((~u) & KB_M32, u)
+        }
+        Instr.I64Const { v } => {
+            let u = v.to_u64()
+            (~u, u)
+        }
+        Instr.I32Load8U { .. } => (0xFFFF_FF00u64, 0u64)
+        Instr.I32Load16U { .. } => (0xFFFF_0000u64, 0u64)
+        Instr.I64Load8U { .. } => (0xFFFF_FFFF_FFFF_FF00u64, 0u64)
+        Instr.I64Load16U { .. } => (0xFFFF_FFFF_FFFF_0000u64, 0u64)
+        Instr.I64Load32U { .. } | Instr.I64ExtendI32U => (0xFFFF_FFFF_0000_0000u64, 0u64)
+        Instr.I32Clz | Instr.I32Ctz | Instr.I32Popcnt => (0xFFFF_FFC0u64, 0u64)
+        Instr.I64Clz | Instr.I64Ctz | Instr.I64Popcnt => (0xFFFF_FFFF_FFFF_FF80u64, 0u64)
+        Instr.I32Eqz | Instr.I32Eq | Instr.I32Ne | Instr.I32LtS | Instr.I32LtU | Instr.I32GtS
+        | Instr.I32GtU | Instr.I32LeS | Instr.I32LeU | Instr.I32GeS | Instr.I32GeU
+        | Instr.I64Eqz | Instr.I64Eq | Instr.I64Ne | Instr.I64LtS | Instr.I64LtU | Instr.I64GtS
+        | Instr.I64GtU | Instr.I64LeS | Instr.I64LeU | Instr.I64GeS | Instr.I64GeU
+        | Instr.F32Eq | Instr.F32Ne | Instr.F32Lt | Instr.F32Gt | Instr.F32Le | Instr.F32Ge
+        | Instr.F64Eq | Instr.F64Ne | Instr.F64Lt | Instr.F64Gt | Instr.F64Le | Instr.F64Ge
+        | Instr.RefIsNull => (0xFFFF_FFFEu64, 0u64)
+        Instr.I32And => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I32Const { v } {
+                    return ((~(v.to_u32().to_u64())) & KB_M32, 0u64)
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I64And => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I64Const { v } {
+                    return (~(v.to_u64()), 0u64)
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I32Or => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I32Const { v } {
+                    return (0u64, v.to_u32().to_u64())
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I64Or => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I64Const { v } {
+                    return (0u64, v.to_u64())
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I32ShrU => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I32Const { v } {
+                    let sh = v.to_u32() & 31u32
+                    if sh > 0u32 {
+                        return ((KB_M32 << (32u32 - sh).to_u64()) & KB_M32, 0u64)
+                    }
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I64ShrU => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I64Const { v } {
+                    let sh = v.to_u64() & 63u64
+                    if sh > 0u64 {
+                        return (KB_M64 << (64u64 - sh), 0u64)
+                    }
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I32Shl => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I32Const { v } {
+                    let sh = v.to_u32() & 31u32
+                    if sh > 0u32 {
+                        return ((1u64 << sh.to_u64()) - 1u64, 0u64)
+                    }
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.I64Shl => {
+            if hi >= lo + 2 {
+                if code[hi - 2] is Instr.I64Const { v } {
+                    let sh = v.to_u64() & 63u64
+                    if sh > 0u64 {
+                        return ((1u64 << sh) - 1u64, 0u64)
+                    }
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.LocalGet { idx } => {
+            let pu = idx.to_u64()
+            if use_par && pu < par_cnt {
+                let slot = par_base + pu
+                if par_ro[slot] && par_st[slot] == 1u8 {
+                    return (par_kz[slot], par_ko[slot])
+                }
+            }
+            (0u64, 0u64)
+        }
+        Instr.Call { func_idx } => {
+            if use_ret && func_idx >= num_imp {
+                let cdi = (func_idx - num_imp).to_u64()
+                if cdi != cur_di && cdi < ret_st.len() && ret_st[cdi] == 1u8 {
+                    return (ret_kz[cdi], ret_ko[cdi])
+                }
+            }
+            (0u64, 0u64)
+        }
+        _ => (0u64, 0u64)
+    }
+}
+
+// Try to simplify a 1-op or 2-op consumer immediately after a known-bits producer (LocalGet or Call).
+// Returns:
+//   0 = no match
+//   1 = keep producer, skip 1 op (e.g. redundant extend8_s/extend16_s)
+//   2 = keep producer, skip 2 ops (e.g. redundant `const mask; and/or` or `const 1; div_s`)
+//   3 = keep producer, replace next 2 ops with `(rep_op1, rep_op2)` (e.g. `div_s 2^k -> shr_u k`, `rem_s 2^k -> and (2^k-1)`)
+//   4 = keep producer, replace next 1 op with `rep_op1` (e.g. `i64.extend_i32_s -> i64.extend_i32_u`)
+//   5 = replace (producer + 1 op) with `rep_op1` (pure producer only: e.g. `local.get p; eqz -> 0`)
+//   6 = replace (producer + 2 ops) with `rep_op1` (pure producer only: e.g. `local.get p; const c; cmp/and/rem -> const`)
+//   7 = keep Call producer, replace next 1 op with `Drop; rep_op1`
+//   8 = keep Call producer, replace next 2 ops with `Drop; rep_op1`
+priv fn match_kb_consumer(
+    code: Vec<Instr>,
+    pc: u64,
+    clen: u64,
+    is_i64: bool,
+    is_pure_prod: bool,
+    kz: u64,
+    ko: u64
+) -> (u8, Instr, Instr) {
+    if pc + 1 >= clen { return (0u8, Instr.Nop, Instr.Nop) }
+    let op1 = code[pc + 1]
+    if !is_i64 {
+        // 1-op i32 consumers
+        match op1 {
+            Instr.I32Extend8S => {
+                if (kz & 0xFFFF_FF80u64) == 0xFFFF_FF80u64 { return (1u8, Instr.Nop, Instr.Nop) }
+            }
+            Instr.I32Extend16S => {
+                if (kz & 0xFFFF_8000u64) == 0xFFFF_8000u64 { return (1u8, Instr.Nop, Instr.Nop) }
+            }
+            Instr.I64ExtendI32S => {
+                if (kz & 0x8000_0000u64) != 0u64 { return (4u8, Instr.I64ExtendI32U, Instr.Nop) }
+            }
+            Instr.I32Eqz => {
+                if ko != 0u64 {
+                    if is_pure_prod { return (5u8, Instr.I32Const { v: 0 }, Instr.Nop) }
+                    return (7u8, Instr.I32Const { v: 0 }, Instr.Nop)
+                }
+            }
+            Instr.I32Const { v: c } => {
+                if pc + 2 >= clen { return (0u8, Instr.Nop, Instr.Nop) }
+                let op2 = code[pc + 2]
+                let uc = c.to_u32().to_u64()
+                let umin = ko
+                let umax = (~kz) & KB_M32
+                let non_neg = (kz & 0x8000_0000u64) != 0u64
+                match op2 {
+                    Instr.I32And => {
+                        if ((~uc) & (~kz) & KB_M32) == 0u64 { return (2u8, Instr.Nop, Instr.Nop) }
+                        if (uc & (~kz) & KB_M32) == 0u64 {
+                            if is_pure_prod { return (6u8, Instr.I32Const { v: 0 }, Instr.Nop) }
+                            return (8u8, Instr.I32Const { v: 0 }, Instr.Nop)
+                        }
+                    }
+                    Instr.I32Or => {
+                        if (uc & ko) == uc { return (2u8, Instr.Nop, Instr.Nop) }
+                    }
+                    Instr.I32DivS => {
+                        if non_neg && c > 0 && (c & (c - 1)) == 0 {
+                            if c == 1 { return (2u8, Instr.Nop, Instr.Nop) }
+                            let k = kb_ctz32(c.to_u32()).to_i32()
+                            return (3u8, Instr.I32Const { v: k }, Instr.I32ShrU)
+                        }
+                    }
+                    Instr.I32RemS => {
+                        if non_neg && c > 0 && (c & (c - 1)) == 0 {
+                            if c == 1 {
+                                if is_pure_prod { return (6u8, Instr.I32Const { v: 0 }, Instr.Nop) }
+                                return (8u8, Instr.I32Const { v: 0 }, Instr.Nop)
+                            }
+                            return (3u8, Instr.I32Const { v: c - 1 }, Instr.I32And)
+                        }
+                    }
+                    Instr.I32Eq | Instr.I32Ne | Instr.I32LtU | Instr.I32LeU | Instr.I32GtU | Instr.I32GeU
+                    | Instr.I32LtS | Instr.I32LeS | Instr.I32GtS | Instr.I32GeS => {
+                        let res: i32 = -1
+                        match op2 {
+                            Instr.I32Eq => { if (uc & kz) != 0u64 || ((~uc) & ko) != 0u64 { res = 0 } }
+                            Instr.I32Ne => { if (uc & kz) != 0u64 || ((~uc) & ko) != 0u64 { res = 1 } }
+                            Instr.I32LtU => { if umax < uc { res = 1 } else if umin >= uc { res = 0 } }
+                            Instr.I32LeU => { if umax <= uc { res = 1 } else if umin > uc { res = 0 } }
+                            Instr.I32GtU => { if umin > uc { res = 1 } else if umax <= uc { res = 0 } }
+                            Instr.I32GeU => { if umin >= uc { res = 1 } else if umax < uc { res = 0 } }
+                            Instr.I32LtS => {
+                                if non_neg {
+                                    if c <= 0 { res = 0 } else if umax < uc { res = 1 } else if umin >= uc { res = 0 }
+                                }
+                            }
+                            Instr.I32LeS => {
+                                if non_neg {
+                                    if c < 0 { res = 0 } else if umax <= uc { res = 1 } else if umin > uc { res = 0 }
+                                }
+                            }
+                            Instr.I32GtS => {
+                                if non_neg {
+                                    if c < 0 { res = 1 } else if umin > uc { res = 1 } else if umax <= uc { res = 0 }
+                                }
+                            }
+                            Instr.I32GeS => {
+                                if non_neg {
+                                    if c <= 0 { res = 1 } else if umin >= uc { res = 1 } else if umax < uc { res = 0 }
+                                }
+                            }
+                            _ => ()
+                        }
+                        if res >= 0 {
+                            if is_pure_prod { return (6u8, Instr.I32Const { v: res }, Instr.Nop) }
+                            return (8u8, Instr.I32Const { v: res }, Instr.Nop)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    } else {
+        // i64 consumers
+        match op1 {
+            Instr.I64Eqz => {
+                if ko != 0u64 {
+                    if is_pure_prod { return (5u8, Instr.I32Const { v: 0 }, Instr.Nop) }
+                    return (7u8, Instr.I32Const { v: 0 }, Instr.Nop)
+                }
+            }
+            Instr.I64Const { v: c } => {
+                if pc + 2 >= clen { return (0u8, Instr.Nop, Instr.Nop) }
+                let op2 = code[pc + 2]
+                let uc = c.to_u64()
+                let umin = ko
+                let umax = ~kz
+                let non_neg = (kz & 0x8000_0000_0000_0000u64) != 0u64
+                match op2 {
+                    Instr.I64And => {
+                        if ((~uc) & (~kz)) == 0u64 { return (2u8, Instr.Nop, Instr.Nop) }
+                        if (uc & (~kz)) == 0u64 {
+                            if is_pure_prod { return (6u8, Instr.I64Const { v: 0 }, Instr.Nop) }
+                            return (8u8, Instr.I64Const { v: 0 }, Instr.Nop)
+                        }
+                    }
+                    Instr.I64Or => {
+                        if (uc & ko) == uc { return (2u8, Instr.Nop, Instr.Nop) }
+                    }
+                    Instr.I64DivS => {
+                        if non_neg && c > 0i64 && (c & (c - 1i64)) == 0i64 {
+                            if c == 1i64 { return (2u8, Instr.Nop, Instr.Nop) }
+                            let k = kb_ctz64(uc).to_i64()
+                            return (3u8, Instr.I64Const { v: k }, Instr.I64ShrU)
+                        }
+                    }
+                    Instr.I64RemS => {
+                        if non_neg && c > 0i64 && (c & (c - 1i64)) == 0i64 {
+                            if c == 1i64 {
+                                if is_pure_prod { return (6u8, Instr.I64Const { v: 0 }, Instr.Nop) }
+                                return (8u8, Instr.I64Const { v: 0 }, Instr.Nop)
+                            }
+                            return (3u8, Instr.I64Const { v: c - 1i64 }, Instr.I64And)
+                        }
+                    }
+                    Instr.I64Eq | Instr.I64Ne | Instr.I64LtU | Instr.I64LeU | Instr.I64GtU | Instr.I64GeU => {
+                        let res: i32 = -1
+                        match op2 {
+                            Instr.I64Eq => { if (uc & kz) != 0u64 || ((~uc) & ko) != 0u64 { res = 0 } }
+                            Instr.I64Ne => { if (uc & kz) != 0u64 || ((~uc) & ko) != 0u64 { res = 1 } }
+                            Instr.I64LtU => { if umax < uc { res = 1 } else if umin >= uc { res = 0 } }
+                            Instr.I64LeU => { if umax <= uc { res = 1 } else if umin > uc { res = 0 } }
+                            Instr.I64GtU => { if umin > uc { res = 1 } else if umax <= uc { res = 0 } }
+                            Instr.I64GeU => { if umin >= uc { res = 1 } else if umax < uc { res = 0 } }
+                            _ => ()
+                        }
+                        if res >= 0 {
+                            if is_pure_prod { return (6u8, Instr.I32Const { v: res }, Instr.Nop) }
+                            return (8u8, Instr.I32Const { v: res }, Instr.Nop)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            _ => ()
+        }
+    }
+    (0u8, Instr.Nop, Instr.Nop)
+}
+
+// ============================================================================
+// Part A: Interprocedural Souper (`KnownBits` + `ConstantRange` Lattice)
+// ============================================================================
+
+priv fn run_ip_souper(mut m: Module, size_mode: bool) -> bool {
+    let n = m.funcs.len()
+    if n == 0 { return false }
+    let num_imp = m.num_imported_funcs()
+    let pinned = compute_pinned_funcs(m)
+
+    // --- Phase 1: Return-Value KnownBits (2-pass non-optimistic propagation) ---
+    let ret_ty: Vec<u8> = Vec.with_capacity<u8>(n) // 0=none/other, 1=i32, 2=i64
+    let ret_st: Vec<u8> = Vec.with_capacity<u8>(n)
+    let ret_kz: Vec<u64> = Vec.with_capacity<u64>(n)
+    let ret_ko: Vec<u64> = Vec.with_capacity<u64>(n)
+    for di in 0..n {
+        let rt: u8 = 0u8
+        let tidx = m.funcs[di].type_idx.to_u64()
+        if tidx < m.types.len() && m.types[tidx].results.len() == 1 {
+            let vt = m.types[tidx].results[0]
+            if vt == ValType.I32 { rt = 1u8 }
+            else if vt == ValType.I64 { rt = 2u8 }
+        }
+        ret_ty.push(rt)
+        ret_st.push(if rt == 0u8 { 2u8 } else { 0u8 })
+        ret_kz.push(0u64)
+        ret_ko.push(0u64)
+    }
+
+    let empty_b: Vec<bool> = []
+    let empty_u8: Vec<u8> = []
+    let empty_u64: Vec<u64> = []
+    let prev_rst: Vec<u8> = []
+    let prev_rkz: Vec<u64> = []
+    let prev_rko: Vec<u64> = []
+    for iter in 0..2 {
+        if iter == 1 {
+            for di in 0..n {
+                prev_rst.push(ret_st[di])
+                prev_rkz.push(ret_kz[di])
+                prev_rko.push(ret_ko[di])
+            }
+        }
+        for di in 0..n {
+            if ret_ty[di] == 0u8 { continue }
+            ret_st[di] = 0u8
+            ret_kz[di] = 0u64
+            ret_ko[di] = 0u64
+            let code = m.funcs[di].code
+            let clen = code.len()
+            if clen < 2 { ret_st[di] = 2u8; continue }
+
+            let depth: u32 = 0
+            let aborted = false
+            for pc in 0..(clen - 1) {
+                match code[pc] {
+                    Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => depth += 1
+                    Instr.End => { if depth > 0 { depth -= 1 } }
+                    Instr.Br { depth: d } => { if d == depth { aborted = true; break } }
+                    Instr.BrIf { depth: d } => { if d == depth { aborted = true; break } }
+                    Instr.BrTable { table_idx, default_depth } => {
+                        if default_depth == depth { aborted = true; break }
+                        let tgts = m.funcs[di].br_tables[table_idx.to_u64()]
+                        for k in 0..tgts.len() { if tgts[k] == depth { aborted = true; break } }
+                        if aborted { break }
+                    }
+                    Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => { aborted = true; break }
+                    Instr.Return => {
+                        if pc == 0 { aborted = true; break }
+                        if !instr_is_terminator(code[pc - 1]) {
+                            let (ekz, eko) = expr_known_bits(
+                                code, 0, pc, di, num_imp, iter == 1, prev_rst, prev_rkz, prev_rko,
+                                false, 0, 0, empty_b, empty_u8, empty_u64, empty_u64
+                            )
+                            kb_join_slot(mut ret_st, mut ret_kz, mut ret_ko, di, ekz, eko)
+                            if ret_st[di] == 2u8 { break }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            if aborted {
+                ret_st[di] = 2u8; ret_kz[di] = 0u64; ret_ko[di] = 0u64
+                continue
+            }
+            if ret_st[di] != 2u8 && !instr_is_terminator(code[clen - 2]) {
+                let (ekz, eko) = expr_known_bits(
+                    code, 0, clen - 1, di, num_imp, iter == 1, prev_rst, prev_rkz, prev_rko,
+                    false, 0, 0, empty_b, empty_u8, empty_u64, empty_u64
+                )
+                kb_join_slot(mut ret_st, mut ret_kz, mut ret_ko, di, ekz, eko)
+            }
+        }
+    }
+
+    // --- Phase 2: Argument KnownBits Lattice (2-pass non-optimistic propagation) ---
+    let p_off: Vec<u64> = Vec.with_capacity<u64>(n)
+    let p_cnt: Vec<u32> = Vec.with_capacity<u32>(n)
+    let tot_p: u64 = 0
+    for di in 0..n {
+        p_off.push(tot_p)
+        let np = m.func_param_count(di)
+        let cap = if np > 8u32 { 8u32 } else { np }
+        p_cnt.push(cap)
+        tot_p += cap.to_u64()
+    }
+
+    let p_ty: Vec<u8> = Vec.with_capacity<u8>(tot_p)
+    let p_ro: Vec<bool> = Vec.with_capacity<bool>(tot_p)
+    let p_reads: Vec<u32> = Vec.with_capacity<u32>(tot_p)
+    let p_st: Vec<u8> = Vec.with_capacity<u8>(tot_p)
+    let p_kz: Vec<u64> = Vec.with_capacity<u64>(tot_p)
+    let p_ko: Vec<u64> = Vec.with_capacity<u64>(tot_p)
+    for di in 0..n {
+        let tidx = m.funcs[di].type_idx.to_u64()
+        let cnt = p_cnt[di].to_u64()
+        for p in 0..cnt {
+            let pt: u8 = 0u8
+            if tidx < m.types.len() && p < m.types[tidx].params.len() {
+                let vt = m.types[tidx].params[p]
+                if vt == ValType.I32 { pt = 1u8 }
+                else if vt == ValType.I64 { pt = 2u8 }
+            }
+            p_ty.push(pt)
+            p_ro.push(pt != 0u8)
+            p_reads.push(0u32)
+            p_st.push(0u8)
+            p_kz.push(0u64)
+            p_ko.push(0u64)
+        }
+        // Mark written params as non-read-only & count reads
+        let base = p_off[di]
+        let code = m.funcs[di].code
+        for pc in 0..code.len() {
+            match code[pc] {
+                Instr.LocalGet { idx } => {
+                    let pu = idx.to_u64()
+                    if pu < cnt { p_reads[base + pu] = p_reads[base + pu] + 1u32 }
+                }
+                Instr.LocalSet { idx } => {
+                    let pu = idx.to_u64()
+                    if pu < cnt { p_ro[base + pu] = false }
+                }
+                Instr.LocalTee { idx } => {
+                    let pu = idx.to_u64()
+                    if pu < cnt { p_ro[base + pu] = false }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    if tot_p > 0 {
+        let prev_pst: Vec<u8> = []
+        let prev_pkz: Vec<u64> = []
+        let prev_pko: Vec<u64> = []
+        for iter in 0..2 {
+            if iter == 1 {
+                for k in 0..tot_p {
+                    prev_pst.push(p_st[k])
+                    prev_pkz.push(p_kz[k])
+                    prev_pko.push(p_ko[k])
+                }
+            }
+            for di in 0..n {
+                let base = p_off[di]
+                let cnt = p_cnt[di].to_u64()
+                let is_pin = pinned[(num_imp + di.to_u32()).to_u64()]
+                for p in 0..cnt {
+                    p_st[base + p] = if is_pin || !p_ro[base + p] { 2u8 } else { 0u8 }
+                    p_kz[base + p] = 0u64
+                    p_ko[base + p] = 0u64
+                }
+            }
+            for fi in 0..n {
+                let code = m.funcs[fi].code
+                let fbase = p_off[fi]
+                let fcnt = p_cnt[fi].to_u64()
+                for pc in 0..code.len() {
+                    let target_idx: u32 = match code[pc] {
+                        Instr.Call { func_idx } => func_idx
+                        Instr.ReturnCall { func_idx } => func_idx
+                        _ => NO_INDEX
+                    }
+                    if target_idx == NO_INDEX || target_idx < num_imp { continue }
+                    let cdi = (target_idx - num_imp).to_u64()
+                    if cdi >= n || p_cnt[cdi] == 0u32 || pinned[target_idx.to_u64()] { continue }
+                    let real_np = m.func_param_count(cdi)
+                    let spans = find_call_arg_spans_partial(code, pc, real_np, m)
+                    let cbase = p_off[cdi]
+                    let use_caller_par = iter == 1 && fi != cdi
+                    for p in 0..p_cnt[cdi].to_u64() {
+                        if p_st[cbase + p] == 2u8 { continue }
+                        if p < spans.len() && spans[p].start != NO_SPAN {
+                            let (akz, ako) = expr_known_bits(
+                                code, spans[p].start, spans[p].end, fi, num_imp,
+                                true, ret_st, ret_kz, ret_ko,
+                                use_caller_par, fbase, fcnt, p_ro, prev_pst, prev_pkz, prev_pko
+                            )
+                            kb_join_slot(mut p_st, mut p_kz, mut p_ko, cbase + p, akz, ako)
+                        } else {
+                            p_st[cbase + p] = 2u8; p_kz[cbase + p] = 0u64; p_ko[cbase + p] = 0u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Phase 3: Rewrite callees (param facts) and callers (return-value facts) ---
+    let changed = false
+    for di in 0..n {
+        let code = m.funcs[di].code
+        let clen = code.len()
+        if clen < 2 { continue }
+        let base = p_off[di]
+        let cnt = p_cnt[di].to_u64()
+        let fn_ch = false
+        let new_code: Vec<Instr> = []
+        let pc: u64 = 0
+        while pc < clen {
+            let op = code[pc]
+            let did = false
+            match op {
+                Instr.LocalGet { idx } => {
+                    let pu = idx.to_u64()
+                    if pu < cnt && p_ro[base + pu] && p_st[base + pu] == 1u8 {
+                        let is64 = p_ty[base + pu] == 2u8
+                        let kz = p_kz[base + pu]
+                        let ko = p_ko[base + pu]
+                        let full = if is64 { KB_M64 } else { KB_M32 }
+                        // Exact constant param (when newly discovered via interprocedural flow)
+                        if (kz | ko) == full {
+                            let cop = if is64 { Instr.I64Const { v: ko.to_i64() } }
+                                      else { Instr.I32Const { v: ko.to_u32().to_i32() } }
+                            if !size_mode || p_reads[base + pu] <= 1u32 || dae_const_size(cop) <= 2 {
+                                if !fn_ch { fn_ch = true; for k in 0..pc { new_code.push(code[k]) } }
+                                new_code.push(cop)
+                                pc += 1
+                                did = true
+                            }
+                        }
+                        if !did {
+                            let cur = pc
+                            let matched = false
+                            let kind: u8 = 0u8
+                            let r1 = Instr.Nop
+                            let r2 = Instr.Nop
+                            while true {
+                                let (k, a1, a2) = match_kb_consumer(code, cur, clen, is64, true, kz, ko)
+                                if k == 1u8 { cur += 1; matched = true }
+                                else if k == 2u8 { cur += 2; matched = true }
+                                else { kind = k; r1 = a1; r2 = a2; break }
+                            }
+                            if matched || kind != 0u8 {
+                                if !fn_ch { fn_ch = true; for k in 0..pc { new_code.push(code[k]) } }
+                                if kind == 0u8 {
+                                    new_code.push(op); pc = cur + 1
+                                } else if kind == 3u8 {
+                                    new_code.push(op); new_code.push(r1); new_code.push(r2); pc = cur + 3
+                                } else if kind == 4u8 {
+                                    new_code.push(op); new_code.push(r1); pc = cur + 2
+                                } else if kind == 5u8 {
+                                    new_code.push(r1); pc = cur + 2
+                                } else {
+                                    new_code.push(r1); pc = cur + 3
+                                }
+                                did = true
+                            }
+                        }
+                    }
+                }
+                Instr.Call { func_idx } => {
+                    if func_idx >= num_imp {
+                        let cdi = (func_idx - num_imp).to_u64()
+                        if cdi < n && ret_st[cdi] == 1u8 {
+                            let is64 = ret_ty[cdi] == 2u8
+                            let cur = pc
+                            let matched = false
+                            let kind: u8 = 0u8
+                            let r1 = Instr.Nop
+                            let r2 = Instr.Nop
+                            while true {
+                                let (k, a1, a2) = match_kb_consumer(code, cur, clen, is64, false, ret_kz[cdi], ret_ko[cdi])
+                                if k == 1u8 { cur += 1; matched = true }
+                                else if k == 2u8 { cur += 2; matched = true }
+                                else { kind = k; r1 = a1; r2 = a2; break }
+                            }
+                            if matched || kind != 0u8 {
+                                if !fn_ch { fn_ch = true; for k in 0..pc { new_code.push(code[k]) } }
+                                new_code.push(op)
+                                if kind == 0u8 {
+                                    pc = cur + 1
+                                } else if kind == 3u8 {
+                                    new_code.push(r1); new_code.push(r2); pc = cur + 3
+                                } else if kind == 4u8 {
+                                    new_code.push(r1); pc = cur + 2
+                                } else if kind == 7u8 {
+                                    push_tag(mut new_code, 15u32); new_code.push(r1); pc = cur + 2
+                                } else {
+                                    push_tag(mut new_code, 15u32); new_code.push(r1); pc = cur + 3
+                                }
+                                did = true
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+            if !did {
+                if fn_ch { new_code.push(op) }
+                pc += 1
+            }
+        }
+        if fn_ch {
+            m.funcs[di].code = move new_code
+            changed = true
+        }
+    }
+    changed
+}
+
+// ============================================================================
+// Part B: 100%-Sound Whole-Program Non-Escaping Static Global Scalarization
+// ============================================================================
+
+// Classify a scalar load/store instruction:
+// returns `(is_load, is_store, kind, width, offset)`.
+// `kind`: 0=I32, 1=I64, 2=F32, 3=F64, 4=I32L8S, 5=I32L8U, 6=I32L16S, 7=I32L16U,
+//         8=I64L8S, 9=I64L8U, 10=I64L16S, 11=I64L16U, 12=I64L32S, 13=I64L32U, 14=subword-store.
+priv fn classify_mem_op(op: Instr) -> (bool, bool, u8, u32, u32) {
+    match op {
+        Instr.I32Load { offset, .. } => (true, false, 0u8, 4u32, offset)
+        Instr.I64Load { offset, .. } => (true, false, 1u8, 8u32, offset)
+        Instr.F32Load { offset, .. } => (true, false, 2u8, 4u32, offset)
+        Instr.F64Load { offset, .. } => (true, false, 3u8, 8u32, offset)
+        Instr.I32Load8S { offset, .. } => (true, false, 4u8, 1u32, offset)
+        Instr.I32Load8U { offset, .. } => (true, false, 5u8, 1u32, offset)
+        Instr.I32Load16S { offset, .. } => (true, false, 6u8, 2u32, offset)
+        Instr.I32Load16U { offset, .. } => (true, false, 7u8, 2u32, offset)
+        Instr.I64Load8S { offset, .. } => (true, false, 8u8, 1u32, offset)
+        Instr.I64Load8U { offset, .. } => (true, false, 9u8, 1u32, offset)
+        Instr.I64Load16S { offset, .. } => (true, false, 10u8, 2u32, offset)
+        Instr.I64Load16U { offset, .. } => (true, false, 11u8, 2u32, offset)
+        Instr.I64Load32S { offset, .. } => (true, false, 12u8, 4u32, offset)
+        Instr.I64Load32U { offset, .. } => (true, false, 13u8, 4u32, offset)
+        Instr.I32Store { offset, .. } => (false, true, 0u8, 4u32, offset)
+        Instr.I64Store { offset, .. } => (false, true, 1u8, 8u32, offset)
+        Instr.F32Store { offset, .. } => (false, true, 2u8, 4u32, offset)
+        Instr.F64Store { offset, .. } => (false, true, 3u8, 8u32, offset)
+        Instr.I32Store8 { offset, .. } | Instr.I64Store8 { offset, .. } => (false, true, 14u8, 1u32, offset)
+        Instr.I32Store16 { offset, .. } | Instr.I64Store16 { offset, .. } => (false, true, 14u8, 2u32, offset)
+        Instr.I64Store32 { offset, .. } => (false, true, 14u8, 4u32, offset)
+        _ => (false, false, 255u8, 0u32, 0u32)
+    }
+}
+
+priv fn read_init_byte(m: Module, seg_offs: Vec<u64>, addr: u64) -> u8 {
+    let b: u8 = 0u8
+    for d in 0..m.data.len() {
+        let seg = m.data[d]
+        if seg.passive { continue }
+        let so = seg_offs[d]
+        if addr >= so && addr < so + seg.bytes.len() {
+            b = seg.bytes[addr - so]
+        }
+    }
+    b
+}
+
+priv fn read_init_const(m: Module, seg_offs: Vec<u64>, addr: u64, kind: u8) -> Instr {
+    let b0 = read_init_byte(m, seg_offs, addr).to_u64()
+    if kind == 4u8 {
+        let v = if (b0 & 0x80u64) != 0u64 { (b0 | 0xFFFF_FF00u64).to_u32().to_i32() } else { b0.to_i32() }
+        return Instr.I32Const { v }
+    }
+    if kind == 5u8 { return Instr.I32Const { v: b0.to_i32() } }
+    if kind == 8u8 {
+        let v = if (b0 & 0x80u64) != 0u64 { (b0 | 0xFFFF_FFFF_FFFF_FF00u64).to_i64() } else { b0.to_i64() }
+        return Instr.I64Const { v }
+    }
+    if kind == 9u8 { return Instr.I64Const { v: b0.to_i64() } }
+    let b1 = read_init_byte(m, seg_offs, addr + 1).to_u64()
+    let w16 = b0 | (b1 << 8)
+    if kind == 6u8 {
+        let v = if (w16 & 0x8000u64) != 0u64 { (w16 | 0xFFFF_0000u64).to_u32().to_i32() } else { w16.to_i32() }
+        return Instr.I32Const { v }
+    }
+    if kind == 7u8 { return Instr.I32Const { v: w16.to_i32() } }
+    if kind == 10u8 {
+        let v = if (w16 & 0x8000u64) != 0u64 { (w16 | 0xFFFF_FFFF_FFFF_0000u64).to_i64() } else { w16.to_i64() }
+        return Instr.I64Const { v }
+    }
+    if kind == 11u8 { return Instr.I64Const { v: w16.to_i64() } }
+    let b2 = read_init_byte(m, seg_offs, addr + 2).to_u64()
+    let b3 = read_init_byte(m, seg_offs, addr + 3).to_u64()
+    let w32 = w16 | (b2 << 16) | (b3 << 24)
+    if kind == 0u8 { return Instr.I32Const { v: w32.to_u32().to_i32() } }
+    if kind == 2u8 { return Instr.F32Const { bits: w32.to_u32() } }
+    if kind == 12u8 {
+        let v = if (w32 & 0x8000_0000u64) != 0u64 { (w32 | 0xFFFF_FFFF_0000_0000u64).to_i64() } else { w32.to_i64() }
+        return Instr.I64Const { v }
+    }
+    if kind == 13u8 { return Instr.I64Const { v: w32.to_i64() } }
+    let b4 = read_init_byte(m, seg_offs, addr + 4).to_u64()
+    let b5 = read_init_byte(m, seg_offs, addr + 5).to_u64()
+    let b6 = read_init_byte(m, seg_offs, addr + 6).to_u64()
+    let b7 = read_init_byte(m, seg_offs, addr + 7).to_u64()
+    let w64 = w32 | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+    if kind == 1u8 { return Instr.I64Const { v: w64.to_i64() } }
+    Instr.F64Const { bits: w64 }
+}
+
+priv fn find_or_add_static_slot(
+    mut s_addr: Vec<u64>,
+    mut s_sz: Vec<u32>,
+    mut s_kind: Vec<u8>,
+    mut s_flags: Vec<u8>,
+    mut s_cnt: Vec<u32>,
+    addr: u64,
+    sz: u32,
+    kind: u8,
+    is_store: bool
+) -> u32 {
+    let n = s_addr.len()
+    for i in 0..n {
+        if s_addr[i] == addr && s_sz[i] == sz && s_kind[i] == kind {
+            s_flags[i] = s_flags[i] | (if is_store { 2u8 } else { 1u8 })
+            s_cnt[i] = s_cnt[i] + 1u32
+            return i.to_u32()
+        }
+    }
+    if n >= 256 { return NO_INDEX }
+    s_addr.push(addr)
+    s_sz.push(sz)
+    s_kind.push(kind)
+    s_flags.push(if is_store { 2u8 } else { 1u8 })
+    s_cnt.push(1u32)
+    n.to_u32()
+}
+
+priv fn run_static_global_scalarize(mut m: Module, size_mode: bool) -> bool {
+    // Strict precondition 1: exactly 1 purely internal memory (neither imported nor exported)
+    if m.num_imported_memories() != 0u32 || m.memories.len() != 1 { return false }
+    for i in 0..m.exports.len() {
+        if m.exports[i].kind == ExportKind.Memory { return false }
+    }
+    let min_bytes: u64 = m.memories[0].min.to_u64() * 65536u64
+    if min_bytes == 0u64 { return false }
+
+    // Strict precondition 2: all active data segments have simple in-bounds i32.const offsets
+    let seg_offs: Vec<u64> = Vec.with_capacity<u64>(m.data.len())
+    for d in 0..m.data.len() {
+        let seg = m.data[d]
+        if seg.passive {
+            seg_offs.push(0u64)
+            continue
+        }
+        if seg.mem_idx != 0u32 || seg.offset_expr.len() != 2 || seg.offset_expr[1] != Instr.End {
+            return false
+        }
+        if seg.offset_expr[0] is Instr.I32Const { v } {
+            let off = v.to_u32().to_u64()
+            if off + seg.bytes.len() > min_bytes { return false }
+            seg_offs.push(off)
+        } else {
+            return false
+        }
+    }
+
+    // Scan every memory instruction across the entire module
+    let s_addr: Vec<u64> = []
+    let s_sz: Vec<u32> = []
+    let s_kind: Vec<u8> = []
+    let s_flags: Vec<u8> = [] // bit0=load, bit1=store, bit2=blocked
+    let s_cnt: Vec<u32> = []
+    let has_dyn_load = false
+    let has_dyn_store = false
+
+    for fi in 0..m.funcs.len() {
+        let code = m.funcs[fi].code
+        let clen = code.len()
+        for pc in 0..clen {
+            let op = code[pc]
+            match op {
+                Instr.MemoryCopy { .. } | Instr.MemoryFill { .. } | Instr.MemoryInit { .. } => return false
+                Instr.SimdMem { sub, .. } => {
+                    if sub == 11u32 { has_dyn_store = true; return false }
+                    has_dyn_load = true
+                }
+                Instr.SimdMemLane { sub, .. } => {
+                    if sub >= 88u32 && sub <= 91u32 { has_dyn_store = true; return false }
+                    has_dyn_load = true
+                }
+                _ => {
+                    let (is_l, is_s, kind, width, offset) = classify_mem_op(op)
+                    if is_l {
+                        if pc >= 1 && (code[pc - 1] is Instr.I32Const { v: base }) {
+                            let eff = base.to_u32().to_u64() + offset.to_u64()
+                            if eff + width.to_u64() <= min_bytes {
+                                let sid = find_or_add_static_slot(mut s_addr, mut s_sz, mut s_kind, mut s_flags, mut s_cnt, eff, width, kind, false)
+                                if sid == NO_INDEX { has_dyn_load = true }
+                            } else if eff < min_bytes {
+                                has_dyn_load = true
+                            }
+                        } else {
+                            has_dyn_load = true
+                        }
+                    } else if is_s {
+                        let spans = find_call_arg_spans_partial(code, pc, 2u32, m)
+                        if spans.len() == 2 && spans[0].start != NO_SPAN && spans[0].end == spans[0].start + 1 && spans[1].start != NO_SPAN {
+                            if code[spans[0].start] is Instr.I32Const { v: base } {
+                                let eff = base.to_u32().to_u64() + offset.to_u64()
+                                if eff + width.to_u64() <= min_bytes {
+                                    let sid = find_or_add_static_slot(mut s_addr, mut s_sz, mut s_kind, mut s_flags, mut s_cnt, eff, width, kind, true)
+                                    if sid == NO_INDEX { has_dyn_store = true; return false }
+                                } else {
+                                    has_dyn_store = true; return false
+                                }
+                            } else {
+                                has_dyn_store = true; return false
+                            }
+                        } else {
+                            has_dyn_store = true; return false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if has_dyn_store || s_addr.is_empty() { return false }
+
+    // Pairwise byte-range overlap check: any overlap involving a store blocks BOTH slots
+    let ns = s_addr.len()
+    for i in 0..ns {
+        let a_lo = s_addr[i]
+        let a_hi = a_lo + s_sz[i].to_u64()
+        let a_st = (s_flags[i] & 2u8) != 0u8
+        for j in (i + 1)..ns {
+            let b_lo = s_addr[j]
+            let b_hi = b_lo + s_sz[j].to_u64()
+            if a_lo < b_hi && b_lo < a_hi {
+                if a_st || (s_flags[j] & 2u8) != 0u8 {
+                    s_flags[i] = s_flags[i] | 4u8
+                    s_flags[j] = s_flags[j] | 4u8
+                }
+            }
+        }
+    }
+
+    // Decide action per slot: 0=skip, 1=const-fold read-only load, 2=scalarize to private mutable global
+    let s_mode: Vec<u8> = Vec.with_capacity<u8>(ns)
+    let s_gidx: Vec<u32> = Vec.with_capacity<u32>(ns)
+    let s_const: Vec<Instr> = Vec.with_capacity<Instr>(ns)
+    let any_elig = false
+    let added_globals: u32 = 0u32
+    let base_gidx = m.num_imported_globals() + m.globals.len().to_u32()
+
+    for i in 0..ns {
+        let fl = s_flags[i]
+        let kind = s_kind[i]
+        let mode: u8 = 0u8
+        let gidx = NO_INDEX
+        let cop = Instr.Nop
+        if (fl & 4u8) == 0u8 {
+            if (fl & 2u8) == 0u8 && kind <= 13u8 {
+                // Read-only in-bounds constant load -> fold directly to exact init constant!
+                cop = read_init_const(m, seg_offs, s_addr[i], kind)
+                if !size_mode || dae_const_size(cop) <= 6 {
+                    mode = 1u8
+                    any_elig = true
+                }
+            } else if !has_dyn_load && (fl & 2u8) != 0u8 && kind <= 3u8 && added_globals < 64u32 {
+                // Non-escaping mutable static scalar -> promote to private mutable Wasm global!
+                if !size_mode || s_cnt[i] >= 2u32 {
+                    cop = read_init_const(m, seg_offs, s_addr[i], kind)
+                    let vt = if kind == 0u8 { ValType.I32 }
+                             else if kind == 1u8 { ValType.I64 }
+                             else if kind == 2u8 { ValType.F32 }
+                             else { ValType.F64 }
+                    gidx = base_gidx + added_globals
+                    m.globals.push(GlobalDef { val_type: vt, mutable: true, init: [cop, Instr.End] })
+                    added_globals += 1u32
+                    mode = 2u8
+                    any_elig = true
+                }
+            }
+        }
+        s_mode.push(mode)
+        s_gidx.push(gidx)
+        s_const.push(cop)
+    }
+
+    if !any_elig { return false }
+
+    // Rewrite every matching load/store across all functions in one clean linear pass!
+    let changed = false
+    for fi in 0..m.funcs.len() {
+        let code = m.funcs[fi].code
+        let clen = code.len()
+        if clen < 2 { continue }
+        let act: Vec<u8> = Vec.with_capacity<u8>(clen)
+        let act_sid: Vec<u32> = Vec.with_capacity<u32>(clen)
+        for _ in 0..clen { act.push(0u8); act_sid.push(0u32) }
+        let fn_ch = false
+
+        for pc in 0..clen {
+            let (is_l, is_s, kind, width, offset) = classify_mem_op(code[pc])
+            if is_l && pc >= 1 && act[pc - 1] == 0u8 {
+                if code[pc - 1] is Instr.I32Const { v: base } {
+                    let eff = base.to_u32().to_u64() + offset.to_u64()
+                    for i in 0..ns {
+                        if s_mode[i] != 0u8 && s_addr[i] == eff && s_sz[i] == width && s_kind[i] == kind {
+                            act[pc - 1] = 1u8
+                            act[pc] = 2u8
+                            act_sid[pc] = i.to_u32()
+                            fn_ch = true
+                            break
+                        }
+                    }
+                }
+            } else if is_s {
+                let spans = find_call_arg_spans_partial(code, pc, 2u32, m)
+                if spans.len() == 2 && spans[0].start != NO_SPAN && spans[0].end == spans[0].start + 1 && spans[1].start != NO_SPAN {
+                    let apc = spans[0].start
+                    if act[apc] == 0u8 {
+                        if code[apc] is Instr.I32Const { v: base } {
+                            let eff = base.to_u32().to_u64() + offset.to_u64()
+                            for i in 0..ns {
+                                if s_mode[i] == 2u8 && s_addr[i] == eff && s_sz[i] == width && s_kind[i] == kind {
+                                    act[apc] = 1u8
+                                    act[pc] = 3u8
+                                    act_sid[pc] = i.to_u32()
+                                    fn_ch = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if fn_ch {
+            let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen)
+            for pc in 0..clen {
+                let a = act[pc]
+                if a == 0u8 {
+                    new_code.push(code[pc])
+                } else if a == 2u8 {
+                    let sid = act_sid[pc].to_u64()
+                    if s_mode[sid] == 1u8 {
+                        new_code.push(s_const[sid])
+                    } else {
+                        new_code.push(Instr.GlobalGet { idx: s_gidx[sid] })
+                    }
+                } else if a == 3u8 {
+                    let sid = act_sid[pc].to_u64()
+                    new_code.push(Instr.GlobalSet { idx: s_gidx[sid] })
+                }
+            }
+            m.funcs[fi].code = move new_code
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn pass_ip_souper_and_global_scalarize(mut m: Module, level: OptLevel) -> bool {
+    if level == OptLevel.O0 || level == OptLevel.O1 {
+        return false
+    }
+    let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let changed = false
+    if run_ip_souper(mut m, size_mode) { changed = true }
+    if run_static_global_scalarize(mut m, size_mode) { changed = true }
+    changed
+}

@@ -2879,3 +2879,165 @@ test "overdrive_v11_alias_memoryssa_licm" {
     ])
     assert !pass_gvn_rle_dse_licm_with_ctx(mut m_rmw_no, OptLevel.O3, NO_INDEX, [], false)
 }
+
+test "overdrive_v12_tail_recursion_elim" {
+    // 1. Direct multi-param self-tail-recursion: `gcd(a, b)` -> Wasm 1.0 `loop`, 0 `call`s!
+    let m_gcd = make_test_module([ValType.I32, ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+        Instr.LocalGet { idx: 0 },
+        Instr.Else,
+        Instr.LocalGet { idx: 1 },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32RemU,
+        Instr.Call { func_idx: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_tail_recursion_elim(mut m_gcd, OptLevel.O3)
+    let gcd_has_call = for op in m_gcd.funcs[0].code {
+        if op is Instr.Call { .. } { break true }
+    } else { false }
+    let gcd_has_loop = for op in m_gcd.funcs[0].code {
+        if op is Instr.Loop { .. } { break true }
+    } else { false }
+    assert !gcd_has_call && gcd_has_loop
+    // Idempotency: second call returns false!
+    assert !pass_tail_recursion_elim(mut m_gcd, OptLevel.O3)
+
+    // 2. Prefix associative integer accumulator TRE: `fac(n)` (`n * fac(n-1)`) -> `loop` + `$acc`!
+    let m_fac = make_test_module([ValType.I64], [ValType.I64], [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.I64Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I64 } },
+        Instr.I64Const { v: 1i64 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I64Const { v: 1i64 },
+        Instr.I64Sub,
+        Instr.Call { func_idx: 0 },
+        Instr.I64Mul,
+        Instr.End,
+        Instr.End,
+    ])
+    m_fac.exports.clear()
+    assert pass_tail_recursion_elim(mut m_fac, OptLevel.O3)
+    assert m_fac.funcs[0].locals.len() == 1 && m_fac.funcs[0].locals[0] == ValType.I64
+    let fac_has_call = for op in m_fac.funcs[0].code {
+        if op is Instr.Call { .. } { break true }
+    } else { false }
+    assert !fac_has_call
+    // Pre-loop identity init = `i64.const 1; local.set 1`
+    assert m_fac.funcs[0].code[0] == (Instr.I64Const { v: 1i64 })
+    assert m_fac.funcs[0].code[1] == (Instr.LocalSet { idx: 1 })
+    assert !pass_tail_recursion_elim(mut m_fac, OptLevel.O3)
+
+    // 3. Postfix leaf associative integer accumulator TRE: `sum(n) = sum(n-1) + n`!
+    let m_sum = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+        Instr.I32Const { v: 0 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 1 },
+        Instr.I32Sub,
+        Instr.Call { func_idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Add,
+        Instr.End,
+        Instr.End,
+    ])
+    m_sum.exports.clear()
+    assert pass_tail_recursion_elim(mut m_sum, OptLevel.O3)
+    let sum_has_call = for op in m_sum.funcs[0].code {
+        if op is Instr.Call { .. } { break true }
+    } else { false }
+    assert !sum_has_call
+
+    // 4. Non-param local re-zeroing soundness: non-param local 1 read & written MUST be zeroed at loop entry!
+    let m_np = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+        Instr.LocalGet { idx: 1 },
+        Instr.Else,
+        Instr.I32Const { v: 7 },
+        Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 0 },
+        Instr.I32Const { v: 1 },
+        Instr.I32Sub,
+        Instr.Call { func_idx: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_tail_recursion_elim(mut m_np, OptLevel.O3)
+    assert m_np.funcs[0].code[0] == (Instr.Loop { bt: BlockType.Value { vt: ValType.I32 } })
+    assert m_np.funcs[0].code[1] == (Instr.I32Const { v: 0 })
+    assert m_np.funcs[0].code[2] == (Instr.LocalSet { idx: 1 })
+
+    // 5. Negative Soundness Checks:
+    //    (a) Unconditional runaway (`call 0` with no cond branch) -> MUST reject!
+    let m_run = make_test_module([], [], [], [Instr.Call { func_idx: 0 }, Instr.End])
+    assert !pass_tail_recursion_elim(mut m_run, OptLevel.O3)
+
+    //    (b) Exported accumulator-recursive `fac-rec` (W3C `fac.wast` assert_exhaustion!) -> MUST reject!
+    let m_exp = make_test_module([ValType.I64], [ValType.I64], [], [
+        Instr.LocalGet { idx: 0 }, Instr.I64Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I64 } },
+        Instr.I64Const { v: 1i64 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 0 }, Instr.I64Const { v: 1i64 }, Instr.I64Sub,
+        Instr.Call { func_idx: 0 }, Instr.I64Mul,
+        Instr.End, Instr.End,
+    ])
+    m_exp.exports.push(ExportEntry { name: "fac-rec", kind: ExportKind.Func, index: 0 })
+    assert !pass_tail_recursion_elim(mut m_exp, OptLevel.O3)
+
+    //    (c) Float accumulator (`f32.add`) -> MUST reject (non-associative IEEE-754)!
+    let m_flt = make_test_module([ValType.I32], [ValType.F32], [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.F32 } },
+        Instr.F32Const { bits: 0u32 },
+        Instr.Else,
+        Instr.F32Const { bits: 0x3F80_0000u32 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Sub,
+        Instr.Call { func_idx: 0 }, Instr.F32Add,
+        Instr.End, Instr.End,
+    ])
+    m_flt.exports.clear()
+    assert !pass_tail_recursion_elim(mut m_flt, OptLevel.O3)
+
+    //    (d) Non-associative integer op (`i32.sub`) -> MUST reject!
+    let m_sub = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }, Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+        Instr.I32Const { v: 0 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Sub,
+        Instr.Call { func_idx: 0 }, Instr.I32Sub,
+        Instr.End, Instr.End,
+    ])
+    m_sub.exports.clear()
+    assert !pass_tail_recursion_elim(mut m_sub, OptLevel.O3)
+
+    //    (e) Shadow-stack `$sp`-using function -> MUST reject!
+    let m_sp = make_test_module([ValType.I32], [ValType.I32], [ValType.I32], [
+        Instr.GlobalGet { idx: 0 }, Instr.I32Const { v: 16 }, Instr.I32Sub,
+        Instr.LocalTee { idx: 1 }, Instr.GlobalSet { idx: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+        Instr.I32Const { v: 0 },
+        Instr.Else,
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Sub,
+        Instr.Call { func_idx: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 16 }, Instr.I32Add, Instr.GlobalSet { idx: 0 },
+        Instr.End,
+    ])
+    m_sp.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 65536 }, Instr.End] })
+    assert !pass_tail_recursion_elim(mut m_sp, OptLevel.O3)
+}

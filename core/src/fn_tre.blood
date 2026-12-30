@@ -1,0 +1,374 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v12.0: Tail-Recursion-to-Loop Elimination (Wasm 1.0 MVP `loop`)
+//   1. Direct Self-Tail-Recursion -> `loop` + param `local.set` + `br $loop`
+//   2. Pure Associative/Commutative Integer Accumulator Tail Recursion
+//      (`i32/i64` `add|mul|and|or|xor` in prefix OR postfix leaf form;
+//       NEVER `f32`/`f64`, NEVER `sub`/`div`/`rem`!) -> `loop` + `$acc`!
+// Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
+// ============================================================================
+
+priv fn is_tail_to_func_end(code: Vec<Instr>, bmap: BlockMap, start: u64, last_end: u64) -> bool {
+    let p = start
+    while p < last_end {
+        let op = code[p]
+        if op == Instr.Return {
+            return true
+        }
+        if op == Instr.End {
+            p += 1
+            continue
+        }
+        if op == Instr.Else {
+            let ep = bmap.match_end[p]
+            if ep == NO_INDEX || ep.to_u64() >= last_end {
+                return false
+            }
+            p = ep.to_u64() + 1
+            continue
+        }
+        return false
+    }
+    p == last_end
+}
+
+priv fn is_assoc_acc_op(op: Instr, vt: ValType) -> bool {
+    if vt == ValType.I32 {
+        op == Instr.I32Add || op == Instr.I32Mul || op == Instr.I32And || op == Instr.I32Or || op == Instr.I32Xor
+    } else if vt == ValType.I64 {
+        op == Instr.I64Add || op == Instr.I64Mul || op == Instr.I64And || op == Instr.I64Or || op == Instr.I64Xor
+    } else {
+        false
+    }
+}
+
+priv fn emit_acc_identity(mut out: Vec<Instr>, op: Instr) {
+    match op {
+        Instr.I32Mul => push_i32c(mut out, 1)
+        Instr.I32And => push_i32c(mut out, -1)
+        Instr.I32Add | Instr.I32Or | Instr.I32Xor => push_i32c(mut out, 0)
+        Instr.I64Mul => push_i64c(mut out, 1i64)
+        Instr.I64And => push_i64c(mut out, -1i64)
+        _ => push_i64c(mut out, 0i64)
+    }
+}
+
+priv fn emit_scalar_zero(mut out: Vec<Instr>, vt: ValType) {
+    match vt {
+        ValType.I32 => push_i32c(mut out, 0)
+        ValType.I64 => push_i64c(mut out, 0i64)
+        ValType.F32 => out.push(Instr.F32Const { bits: 0u32 })
+        ValType.F64 => out.push(Instr.F64Const { bits: 0u64 })
+        _ => ()
+    }
+}
+
+priv fn is_scalar_valtype(vt: ValType) -> bool {
+    vt == ValType.I32 || vt == ValType.I64 || vt == ValType.F32 || vt == ValType.F64
+}
+
+priv fn is_call_immune_leaf(op: Instr, vt: ValType) -> bool {
+    if op is Instr.LocalGet { .. } { return true }
+    if vt == ValType.I32 && (op is Instr.I32Const { .. }) { return true }
+    if vt == ValType.I64 && (op is Instr.I64Const { .. }) { return true }
+    false
+}
+
+priv fn tre_func(
+    mut func: FuncBody,
+    self_idx: u32,
+    num_params: u32,
+    num_results: u32,
+    res_vt: ValType,
+    sp_idx: u32,
+    allow_acc: bool,
+    size_mode: bool,
+) -> bool {
+    if num_results > 1 { return false }
+    let code = func.code
+    let n = code.len()
+    if n < 3 || code[n - 1] != Instr.End { return false }
+
+    // Fast O(N) early-out + SP-leak check + conditional-exit check (protects W3C `runaway`!)
+    let has_self_call = false
+    let has_cond_branch = false
+    for i in 0..n {
+        let op = code[i]
+        if op == (Instr.Call { func_idx: self_idx }) {
+            has_self_call = true
+        } else if (op is Instr.If { .. }) || (op is Instr.BrIf { .. }) || (op is Instr.BrTable { .. }) {
+            has_cond_branch = true
+        } else if sp_idx != NO_INDEX && (op == (Instr.GlobalSet { idx: sp_idx }) || op == (Instr.GlobalGet { idx: sp_idx })) {
+            return false
+        }
+    }
+    if !has_self_call || !has_cond_branch { return false }
+
+    // Every non-param local must be scalar so we can soundly zero it on loop entry!
+    for li in 0..func.locals.len() {
+        if !is_scalar_valtype(func.locals[li]) { return false }
+    }
+    if size_mode && func.locals.len() > 4 { return false }
+
+    let bmap = compute_block_map(code)
+    let last_end = n - 1
+
+    // Pass 1: Classify every `Call(self_idx)` site and detect Mode 1 vs Mode 2 eligibility!
+    // `site_kind[pc]`: 0 = none, 1 = direct tail, 2 = acc prefix (`call; op`), 3 = acc postfix (`call; leaf; op`)
+    let site_kind: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0..n { site_kind.push(0u8) }
+
+    let direct_cnt: u32 = 0
+    let acc_cnt: u32 = 0
+    let acc_op = Instr.Nop
+    let acc_blocked = false
+    let can_acc = allow_acc && num_results == 1 && (res_vt == ValType.I32 || res_vt == ValType.I64)
+
+    let nd: u32 = 0
+    for i in 0..last_end {
+        let op = code[i]
+        match op {
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => { nd += 1 }
+            Instr.End => { if nd > 0 { nd -= 1 } }
+            Instr.BrIf { depth } => {
+                if depth == nd { acc_blocked = true }
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                if default_depth == nd { acc_blocked = true }
+                let tbl = func.br_tables[table_idx.to_u64()]
+                for j in 0..tbl.len() { if tbl[j] == nd { acc_blocked = true } }
+            }
+            Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => {
+                acc_blocked = true
+            }
+            Instr.Call { func_idx } => {
+                if func_idx == self_idx {
+                    if is_tail_to_func_end(code, bmap, i + 1, last_end) {
+                        site_kind[i] = 1u8
+                        direct_cnt += 1
+                    } else if can_acc && i + 1 < last_end && is_assoc_acc_op(code[i + 1], res_vt)
+                        && is_tail_to_func_end(code, bmap, i + 2, last_end)
+                    {
+                        if acc_op == Instr.Nop || acc_op == code[i + 1] {
+                            acc_op = code[i + 1]
+                            site_kind[i] = 2u8
+                            acc_cnt += 1
+                        }
+                    } else if can_acc && i + 2 < last_end
+                        && is_call_immune_leaf(code[i + 1], res_vt)
+                        && is_assoc_acc_op(code[i + 2], res_vt)
+                        && is_tail_to_func_end(code, bmap, i + 3, last_end)
+                    {
+                        if acc_op == Instr.Nop || acc_op == code[i + 2] {
+                            acc_op = code[i + 2]
+                            site_kind[i] = 3u8
+                            acc_cnt += 1
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let use_acc = acc_cnt > 0 && !acc_blocked
+    if !use_acc && direct_cnt == 0 {
+        return false
+    }
+
+    // Track which original non-param locals are read/written so we only zero locals that can hold stale values!
+    let orig_non_params = func.locals.len()
+    let np_written: Vec<bool> = Vec.with_capacity<bool>(orig_non_params)
+    let np_read: Vec<bool> = Vec.with_capacity<bool>(orig_non_params)
+    for _ in 0..orig_non_params { np_written.push(false); np_read.push(false) }
+    for i in 0..last_end {
+        match code[i] {
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                if idx >= num_params && (idx - num_params).to_u64() < orig_non_params {
+                    np_written[(idx - num_params).to_u64()] = true
+                }
+            }
+            Instr.LocalGet { idx } => {
+                if idx >= num_params && (idx - num_params).to_u64() < orig_non_params {
+                    np_read[(idx - num_params).to_u64()] = true
+                }
+            }
+            _ => ()
+        }
+    }
+
+    // Allocate `$acc` local if Mode 2 accumulator TRE is active!
+    let acc_l: u32 = NO_INDEX
+    if use_acc {
+        acc_l = num_params + func.locals.len().to_u32()
+        func.locals.push(res_vt)
+    }
+
+    let loop_bt = if num_results == 0 { BlockType.Empty } else { BlockType.Value { vt: res_vt } }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 24)
+    let new_br_tables: Vec<Vec<u32>> = []
+
+    // Pre-loop `$acc = identity`
+    if use_acc {
+        emit_acc_identity(mut out, acc_op)
+        push_lset(mut out, acc_l)
+    }
+
+    // Wrap body in `Loop { bt: loop_bt }`
+    out.push(Instr.Loop { bt: loop_bt })
+
+    // Soundly re-zero any original non-param local that is both read and written
+    // (subsequent `fn_locals` fixed-point backward liveness DSE strips every redundant one!)
+    for li in 0..orig_non_params {
+        if np_written[li] && np_read[li] {
+            emit_scalar_zero(mut out, func.locals[li])
+            push_lset(mut out, num_params + li.to_u32())
+        }
+    }
+
+    // Rewrite body `0..last_end`:
+    //   - Increment any existing branch targeting function body (`depth >= cur_nd`) by `+1`
+    //   - In Mode 2: combine `$acc` right before `Return` and `Br { depth == cur_nd }`
+    //   - Replace tail-recursive sites (`site_kind[i] == 1 | 2 | 3`) with param sets + `Br { depth: cur_nd }`!
+    let cur_nd: u32 = 0
+    let i: u64 = 0
+    while i < last_end {
+        let sk = site_kind[i]
+        if sk == 1u8 || (use_acc && (sk == 2u8 || sk == 3u8)) {
+            if sk == 3u8 {
+                // Postfix leaf (`call $f; <leaf>; <acc_op>`): accumulate BEFORE overwriting params!
+                out.push(code[i + 1])
+                push_lget(mut out, acc_l)
+                out.push(acc_op)
+                push_lset(mut out, acc_l)
+            }
+            // Pop call arguments into parameters in reverse order (`p_{k-1} .. p_0`)
+            let pi = num_params
+            while pi > 0 {
+                pi -= 1
+                push_lset(mut out, pi)
+            }
+            if sk == 2u8 {
+                // Prefix expr (`<lhs>; <args>; call $f; <acc_op>`): `<lhs>` is now top of stack!
+                push_lget(mut out, acc_l)
+                out.push(acc_op)
+                push_lset(mut out, acc_l)
+            }
+            out.push(Instr.Br { depth: cur_nd })
+            // Advance past consumed `call` + optional leaf/op + optional immediately following `Return`
+            let next_i = if sk == 1u8 { i + 1 } else if sk == 2u8 { i + 2 } else { i + 3 }
+            if next_i < last_end && code[next_i] == Instr.Return {
+                i = next_i + 1
+            } else {
+                i = next_i
+            }
+            continue
+        }
+
+        let op = code[i]
+        match op {
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => {
+                cur_nd += 1
+                out.push(op)
+            }
+            Instr.End => {
+                if cur_nd > 0 { cur_nd -= 1 }
+                out.push(op)
+            }
+            Instr.Return => {
+                if use_acc {
+                    push_lget(mut out, acc_l)
+                    out.push(acc_op)
+                }
+                out.push(op)
+            }
+            Instr.Br { depth } => {
+                if depth >= cur_nd {
+                    if use_acc {
+                        push_lget(mut out, acc_l)
+                        out.push(acc_op)
+                    }
+                    out.push(Instr.Br { depth: depth + 1 })
+                } else {
+                    out.push(op)
+                }
+            }
+            Instr.BrIf { depth } => {
+                push_brif(mut out, if depth >= cur_nd { depth + 1 } else { depth })
+            }
+            Instr.BrTable { table_idx, default_depth } => {
+                let new_def = if default_depth >= cur_nd { default_depth + 1 } else { default_depth }
+                let old_tbl = func.br_tables[table_idx.to_u64()]
+                let new_tbl: Vec<u32> = Vec.with_capacity<u32>(old_tbl.len())
+                for j in 0..old_tbl.len() {
+                    let d = old_tbl[j]
+                    new_tbl.push(if d >= cur_nd { d + 1 } else { d })
+                }
+                let nti = new_br_tables.len().to_u32()
+                new_br_tables.push(move new_tbl)
+                out.push(Instr.BrTable { table_idx: nti, default_depth: new_def })
+            }
+            _ => { out.push(op) }
+        }
+        i += 1
+    }
+
+    // Close `Loop`
+    push_ctrl(mut out, 4u32)
+    // Combine fallthrough base result with `$acc` in Mode 2
+    if use_acc {
+        push_lget(mut out, acc_l)
+        out.push(acc_op)
+    }
+    // Function final `End`
+    push_ctrl(mut out, 4u32)
+
+    func.code = move out
+    func.br_tables = move new_br_tables
+    true
+}
+
+pub fn pass_tail_recursion_elim(mut m: Module, level: OptLevel) -> bool {
+    if level == OptLevel.O0 || level == OptLevel.O1 {
+        return false
+    }
+    let size_mode = level == OptLevel.Os || level == OptLevel.Oz
+    let allow_acc = !size_mode
+    let sp_idx = detect_shadow_sp_global(m)
+    let num_imp = m.num_imported_funcs()
+
+    let n_funcs = m.funcs.len()
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let res_counts: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let res_vts: Vec<ValType> = Vec.with_capacity<ValType>(n_funcs)
+    let exported: Vec<bool> = Vec.with_capacity<bool>(n_funcs)
+    for i in 0..n_funcs {
+        let self_idx = num_imp + i.to_u32()
+        exported.push(m.is_func_exported(self_idx))
+        let ti = m.funcs[i].type_idx.to_u64()
+        if ti < m.types.len() {
+            param_counts.push(m.types[ti].params.len().to_u32())
+            let rc = m.types[ti].results.len().to_u32()
+            res_counts.push(rc)
+            res_vts.push(if rc == 1 { m.types[ti].results[0] } else { ValType.I32 })
+        } else {
+            param_counts.push(0u32)
+            res_counts.push(2u32)
+            res_vts.push(ValType.I32)
+        }
+    }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        let self_idx = num_imp + idx.to_u32()
+        // Keep exported accumulator-recursive funcs untouched under sound semantics (W3C `fac.wast` assert_exhaustion!)
+        let f_allow_acc = allow_acc && !exported[idx]
+        if tre_func(mut f, self_idx, param_counts[idx], res_counts[idx], res_vts[idx], sp_idx, f_allow_acc, size_mode) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

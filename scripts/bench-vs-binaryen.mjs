@@ -545,7 +545,7 @@ function runBloodpdfDogfoodSuite(optWasmPath, workDir) {
   const origOut = `${origRun.stdout || ''}\n${origRun.stderr || ''}`;
   const optPasses = (out.match(/^\s*PASS\s+\[\d+\]/gm) || []).length;
   const origPasses = (origOut.match(/^\s*PASS\s+\[\d+\]/gm) || []).length;
-  const errLine = (s) => (s.match(/test\.mjs:(\d+):/) || [])[1] || '';
+  const errLine = (s) => (s.match(/bloodpdf[^\s:]*\.mjs:(\d+):/) || s.match(/test\.mjs:(\d+):/) || [])[1] || '';
   if (origRun.status !== 0 && optPasses > 0 && optPasses === origPasses && errLine(out) === errLine(origOut)) {
     return {
       ran: true,

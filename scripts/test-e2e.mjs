@@ -923,9 +923,11 @@ async function main() {
       for (const item of selectedCorpus) {
         const t0 = performance.now();
         const origBytes = readFileSync(item.path);
+        const snapPath = join(workDir, `${item.name}.orig.wasm`);
+        writeFileSync(snapPath, origBytes);
         const out = await WORKLOADS[item.name](origBytes);
         const canonical = JSON.stringify(out);
-        baselines.set(item.name, { origBytes, canonical, digest: sha256(Buffer.from(canonical)) });
+        baselines.set(item.name, { origBytes, snapPath, canonical, digest: sha256(Buffer.from(canonical)) });
         console.log(
           `  [BASE] ${item.name.padEnd(11)} | ${origBytes.length.toLocaleString().padStart(9)} B | digest=${baselines.get(item.name).digest.slice(0, 16)} | ${(performance.now() - t0).toFixed(0)} ms`,
         );
@@ -940,7 +942,7 @@ async function main() {
           const outPath = join(workDir, `${item.name}_${level}.wasm`);
           try {
             const tCli = performance.now();
-            const cliBytes = optimizeWithCli(item.path, outPath, level);
+            const cliBytes = optimizeWithCli(base.snapPath, outPath, level);
             const cliMs = performance.now() - tCli;
 
             // Gate 1: wasm-tools validate
