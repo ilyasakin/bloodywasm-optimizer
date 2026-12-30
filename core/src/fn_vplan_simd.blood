@@ -233,7 +233,7 @@ priv fn vp_match_add_step(code: Vec<Instr>, end_p: u64, is_i64: bool) -> (u32, u
 }
 
 // Match `local.get $cnt; (const -1 add | const 1 sub); local.tee $cnt` ending at `end_p` (exclusive)
-priv fn vp_match_cnt_dec(code: Vec<Instr>, end_p: u64, is_i64: bool) -> u32 {
+pub fn vp_match_cnt_dec(code: Vec<Instr>, end_p: u64, is_i64: bool) -> u32 {
     if end_p < 4 { return NO_INDEX }
     if code[end_p - 1] is Instr.LocalTee { idx: cl } && eq_lget(code[end_p - 4], cl) {
         if is_i64 {

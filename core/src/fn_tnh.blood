@@ -23,30 +23,29 @@ priv fn pop_u32_tnh(mut v: Vec<u32>) -> u32 {
     v.pop() catch { NotFound {} => 0 }
 }
 
-priv fn pop_bool_tnh(mut v: Vec<bool>) -> bool {
-    v.pop() catch { NotFound {} => false }
+priv fn pop_u8_tnh(mut v: Vec<u8>) -> u8 {
+    v.pop() catch { NotFound {} => 0 }
 }
 
 priv fn pop_i_tnh(mut v: Vec<Instr>) -> Instr {
     v.pop() catch { NotFound {} => Instr.Nop }
 }
 
-// Compute `always_traps` backward over `func.code`.
-// Returns true if function entry (pc == 0) unconditionally traps!
-priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
+// Unified O(N) backward `always_traps` scan over structured Wasm.
+// Packed stack byte per open block: bit 1 = has_else, bit 2 = end_traps, bit 4 = else_traps, bit 8 = br_target_traps.
+// When `record == true`, writes rewrite action codes into `act` and returns `(entry_traps, any_act)`.
+priv fn tnh_backward_scan(func: FuncBody, is_trap_fn: Vec<bool>, mut act: Vec<u8>, record: bool) -> (bool, bool) {
     let code = func.code
     let n = code.len()
     if n < 2 {
-        return false
+        return (false, false)
     }
     let end_to_open = vec_u32(n, NO_INDEX)
     let open_has_else = vec_bool(n, false)
     let open_pcs: Vec<u32> = []
     for i in 0..(n - 1) {
         match code[i] {
-            Instr.Block { .. } => open_pcs.push(i.to_u32())
-            Instr.Loop { .. } => open_pcs.push(i.to_u32())
-            Instr.If { .. } => open_pcs.push(i.to_u32())
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => open_pcs.push(i.to_u32())
             Instr.Else => {
                 if !open_pcs.is_empty() {
                     open_has_else[open_pcs[open_pcs.len() - 1].to_u64()] = true
@@ -62,10 +61,8 @@ priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
     }
 
     let cur = false
-    let b_he: Vec<bool> = []
-    let b_end: Vec<bool> = []
-    let b_else: Vec<bool> = []
-    let b_tgt: Vec<bool> = []
+    let any_act = false
+    let b_stk: Vec<u8> = []
 
     let rev = n - 1
     while rev > 0 {
@@ -82,41 +79,45 @@ priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
                         tgt = false // conservative for loops (non-termination != trap)
                     }
                 }
-                b_he.push(he)
-                b_end.push(cur)
-                b_else.push(cur)
-                b_tgt.push(tgt)
+                let f: u8 = (if he { 1u8 } else { 0u8 })
+                    | (if cur { 6u8 } else { 0u8 })
+                    | (if tgt { 8u8 } else { 0u8 })
+                b_stk.push(f)
             }
             Instr.Else => {
-                if !b_end.is_empty() {
-                    let ti = b_end.len() - 1
-                    b_else[ti] = cur
-                    cur = b_end[ti]
+                if !b_stk.is_empty() {
+                    let ti = b_stk.len() - 1
+                    let f = b_stk[ti]
+                    let nf = (f & 11u8) | (if cur { 4u8 } else { 0u8 })
+                    b_stk[ti] = nf
+                    cur = (f & 2u8) != 0u8
                 }
             }
-            Instr.Block { .. } => {
-                if !b_end.is_empty() {
-                    let _ = pop_bool_tnh(mut b_he)
-                    let _ = pop_bool_tnh(mut b_end)
-                    let _ = pop_bool_tnh(mut b_else)
-                    let _ = pop_bool_tnh(mut b_tgt)
+            Instr.Block { .. } | Instr.Loop { .. } => {
+                if !b_stk.is_empty() {
+                    let _ = pop_u8_tnh(mut b_stk)
                 }
             }
-            Instr.Loop { .. } => {
-                if !b_end.is_empty() {
-                    let _ = pop_bool_tnh(mut b_he)
-                    let _ = pop_bool_tnh(mut b_end)
-                    let _ = pop_bool_tnh(mut b_else)
-                    let _ = pop_bool_tnh(mut b_tgt)
-                }
-            }
-            Instr.If { .. } => {
-                if !b_end.is_empty() {
-                    let he = pop_bool_tnh(mut b_he)
-                    let end_t = pop_bool_tnh(mut b_end)
-                    let els_t = pop_bool_tnh(mut b_else)
-                    let _ = pop_bool_tnh(mut b_tgt)
-                    cur = if he { cur && els_t } else { cur && end_t }
+            Instr.If { bt } => {
+                if !b_stk.is_empty() {
+                    let f = pop_u8_tnh(mut b_stk)
+                    let he = (f & 1u8) != 0u8
+                    let end_t = (f & 2u8) != 0u8
+                    let els_t = (f & 4u8) != 0u8
+                    let then_t = cur
+                    if record {
+                        let simple_bt = bt == BlockType.Empty || (bt is BlockType.Value { .. })
+                        if !he {
+                            if bt == BlockType.Empty {
+                                if then_t && !end_t { act[rev] = 3; any_act = true }
+                                else if !then_t && end_t { act[rev] = 6; any_act = true }
+                            }
+                        } else if simple_bt {
+                            if then_t && !els_t { act[rev] = 4; any_act = true }
+                            else if !then_t && els_t { act[rev] = 5; any_act = true }
+                        }
+                    }
+                    cur = if he { then_t && els_t } else { then_t && end_t }
                 }
             }
             Instr.Unreachable => { cur = true }
@@ -125,27 +126,29 @@ priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
                     cur = true
                 }
             }
-            Instr.Return => { cur = false }
-            Instr.ReturnCall { .. } => { cur = false }
-            Instr.ReturnCallIndirect { .. } => { cur = false }
+            Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => { cur = false }
             Instr.Br { depth } => {
-                let k = b_tgt.len()
-                cur = if depth.to_u64() < k { b_tgt[k - 1 - depth.to_u64()] } else { false }
+                let k = b_stk.len()
+                cur = if depth.to_u64() < k { (b_stk[k - 1 - depth.to_u64()] & 8u8) != 0u8 } else { false }
             }
             Instr.BrIf { depth } => {
-                let k = b_tgt.len()
-                let dt = if depth.to_u64() < k { b_tgt[k - 1 - depth.to_u64()] } else { false }
+                let k = b_stk.len()
+                let dt = if depth.to_u64() < k { (b_stk[k - 1 - depth.to_u64()] & 8u8) != 0u8 } else { false }
+                if record {
+                    if dt && !cur { act[rev] = 1; any_act = true }
+                    else if cur && !dt { act[rev] = 2; any_act = true }
+                }
                 cur = cur && dt
             }
             Instr.BrTable { table_idx, default_depth } => {
-                let k = b_tgt.len()
-                let all_t = if default_depth.to_u64() < k { b_tgt[k - 1 - default_depth.to_u64()] } else { false }
+                let k = b_stk.len()
+                let all_t = if default_depth.to_u64() < k { (b_stk[k - 1 - default_depth.to_u64()] & 8u8) != 0u8 } else { false }
                 let ti = table_idx.to_u64()
                 if all_t && ti < func.br_tables.len() {
                     let tbl = func.br_tables[ti]
                     for j in 0..tbl.len() {
                         let d = tbl[j]
-                        let dt = if d.to_u64() < k { b_tgt[k - 1 - d.to_u64()] } else { false }
+                        let dt = if d.to_u64() < k { (b_stk[k - 1 - d.to_u64()] & 8u8) != 0u8 } else { false }
                         if !dt { all_t = false; break }
                     }
                 }
@@ -154,7 +157,13 @@ priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
             _ => ()
         }
     }
-    cur
+    (cur, any_act)
+}
+
+priv fn func_always_traps(func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
+    let dummy: Vec<u8> = []
+    let (traps, _) = tnh_backward_scan(func, is_trap_fn, mut dummy, false)
+    traps
 }
 
 priv fn compute_noreturn_trap_funcs(m: Module) -> Vec<bool> {
@@ -180,42 +189,12 @@ priv fn compute_noreturn_trap_funcs(m: Module) -> Vec<bool> {
 // Under `--traps-never-happen`, ANY non-control, non-writing, non-call op
 // (including loads, divs, rems, truncs!) is droppable!
 priv fn tnh_op_is_droppable(op: Instr) -> bool {
-    if instr_is_pure(op) {
-        return true
-    }
-    match op {
-        Instr.I32Load { .. } => true
-        Instr.I64Load { .. } => true
-        Instr.F32Load { .. } => true
-        Instr.F64Load { .. } => true
-        Instr.I32Load8S { .. } => true
-        Instr.I32Load8U { .. } => true
-        Instr.I32Load16S { .. } => true
-        Instr.I32Load16U { .. } => true
-        Instr.I64Load8S { .. } => true
-        Instr.I64Load8U { .. } => true
-        Instr.I64Load16S { .. } => true
-        Instr.I64Load16U { .. } => true
-        Instr.I64Load32S { .. } => true
-        Instr.I64Load32U { .. } => true
-        Instr.I32DivS => true
-        Instr.I32DivU => true
-        Instr.I32RemS => true
-        Instr.I32RemU => true
-        Instr.I64DivS => true
-        Instr.I64DivU => true
-        Instr.I64RemS => true
-        Instr.I64RemU => true
-        Instr.I32TruncF32S => true
-        Instr.I32TruncF32U => true
-        Instr.I32TruncF64S => true
-        Instr.I32TruncF64U => true
-        Instr.I64TruncF32S => true
-        Instr.I64TruncF32U => true
-        Instr.I64TruncF64S => true
-        Instr.I64TruncF64U => true
-        _ => false
-    }
+    if instr_is_pure(op) { return true }
+    let (mb, _, _) = memarg_opcode_info(op)
+    if mb >= 0x28u8 && mb <= 0x35u8 { return true }
+    let b = simple_opcode_byte(op)
+    (b >= 0x6Du8 && b <= 0x70u8) || (b >= 0x7Fu8 && b <= 0x82u8)
+        || (b >= 0xA8u8 && b <= 0xABu8) || (b >= 0xAEu8 && b <= 0xB1u8)
 }
 
 // Peel `Drop` across TNH-droppable ops (deletes dead `.len` loads left behind after BCE!)
@@ -325,21 +304,7 @@ priv fn tnh_peel_drops(mut func: FuncBody, at: ArityTables) -> bool {
             continue
         }
         out.push(op)
-        match op {
-            Instr.Block { .. } => { bb_start = out.len() }
-            Instr.Loop { .. } => { bb_start = out.len() }
-            Instr.If { .. } => { bb_start = out.len() }
-            Instr.Else => { bb_start = out.len() }
-            Instr.End => { bb_start = out.len() }
-            Instr.Br { .. } => { bb_start = out.len() }
-            Instr.BrIf { .. } => { bb_start = out.len() }
-            Instr.BrTable { .. } => { bb_start = out.len() }
-            Instr.Return => { bb_start = out.len() }
-            Instr.ReturnCall { .. } => { bb_start = out.len() }
-            Instr.ReturnCallIndirect { .. } => { bb_start = out.len() }
-            Instr.Unreachable => { bb_start = out.len() }
-            _ => ()
-        }
+        if is_control_op(op) { bb_start = out.len() }
     }
     if changed {
         func.code = move out
@@ -355,29 +320,6 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
         return false
     }
 
-    let bmap = compute_block_map(code)
-    let end_to_open = vec_u32(n, NO_INDEX)
-    let open_has_else = vec_bool(n, false)
-    let open_pcs: Vec<u32> = []
-    for i in 0..(n - 1) {
-        match code[i] {
-            Instr.Block { .. } => open_pcs.push(i.to_u32())
-            Instr.Loop { .. } => open_pcs.push(i.to_u32())
-            Instr.If { .. } => open_pcs.push(i.to_u32())
-            Instr.Else => {
-                if !open_pcs.is_empty() {
-                    open_has_else[open_pcs[open_pcs.len() - 1].to_u64()] = true
-                }
-            }
-            Instr.End => {
-                if !open_pcs.is_empty() {
-                    end_to_open[i] = pop_u32_tnh(mut open_pcs)
-                }
-            }
-            _ => ()
-        }
-    }
-
     // Action codes per PC:
     //   0 = keep
     //   1 = BrIf -> Drop (target always traps, fallthrough doesn't)
@@ -387,136 +329,12 @@ priv fn tnh_rewrite_once(mut func: FuncBody, is_trap_fn: Vec<bool>) -> bool {
     //   5 = If(bt) with else where else always traps -> Drop; Block(bt) <then> End
     //   6 = If(Empty, no else) where after-end always traps -> Drop; Block(Empty) <then> End
     let act = vec_u8(n, 0)
-    let any_act = false
-
-    let cur = false
-    let b_he: Vec<bool> = []
-    let b_end: Vec<bool> = []
-    let b_else: Vec<bool> = []
-    let b_tgt: Vec<bool> = []
-
-    let rev = n - 1
-    while rev > 0 {
-        rev -= 1
-        match code[rev] {
-            Instr.End => {
-                let opc = end_to_open[rev]
-                let he = false
-                let tgt = cur
-                if opc != NO_INDEX {
-                    let ou = opc.to_u64()
-                    he = open_has_else[ou]
-                    if code[ou] is Instr.Loop { .. } {
-                        tgt = false
-                    }
-                }
-                b_he.push(he)
-                b_end.push(cur)
-                b_else.push(cur)
-                b_tgt.push(tgt)
-            }
-            Instr.Else => {
-                if !b_end.is_empty() {
-                    let ti = b_end.len() - 1
-                    b_else[ti] = cur
-                    cur = b_end[ti]
-                }
-            }
-            Instr.Block { .. } => {
-                if !b_end.is_empty() {
-                    let _ = pop_bool_tnh(mut b_he)
-                    let _ = pop_bool_tnh(mut b_end)
-                    let _ = pop_bool_tnh(mut b_else)
-                    let _ = pop_bool_tnh(mut b_tgt)
-                }
-            }
-            Instr.Loop { .. } => {
-                if !b_end.is_empty() {
-                    let _ = pop_bool_tnh(mut b_he)
-                    let _ = pop_bool_tnh(mut b_end)
-                    let _ = pop_bool_tnh(mut b_else)
-                    let _ = pop_bool_tnh(mut b_tgt)
-                }
-            }
-            Instr.If { bt } => {
-                if !b_end.is_empty() {
-                    let he = pop_bool_tnh(mut b_he)
-                    let end_t = pop_bool_tnh(mut b_end)
-                    let els_t = pop_bool_tnh(mut b_else)
-                    let _ = pop_bool_tnh(mut b_tgt)
-                    let then_t = cur
-                    let simple_bt = bt == BlockType.Empty || (bt is BlockType.Value { .. })
-                    if !he {
-                        if bt == BlockType.Empty {
-                            if then_t && !end_t {
-                                act[rev] = 3
-                                any_act = true
-                            } else if !then_t && end_t {
-                                act[rev] = 6
-                                any_act = true
-                            }
-                        }
-                        cur = then_t && end_t
-                    } else {
-                        if simple_bt {
-                            if then_t && !els_t {
-                                act[rev] = 4
-                                any_act = true
-                            } else if !then_t && els_t {
-                                act[rev] = 5
-                                any_act = true
-                            }
-                        }
-                        cur = then_t && els_t
-                    }
-                }
-            }
-            Instr.Unreachable => { cur = true }
-            Instr.Call { func_idx } => {
-                if func_idx.to_u64() < is_trap_fn.len() && is_trap_fn[func_idx.to_u64()] {
-                    cur = true
-                }
-            }
-            Instr.Return => { cur = false }
-            Instr.ReturnCall { .. } => { cur = false }
-            Instr.ReturnCallIndirect { .. } => { cur = false }
-            Instr.Br { depth } => {
-                let k = b_tgt.len()
-                cur = if depth.to_u64() < k { b_tgt[k - 1 - depth.to_u64()] } else { false }
-            }
-            Instr.BrIf { depth } => {
-                let k = b_tgt.len()
-                let dt = if depth.to_u64() < k { b_tgt[k - 1 - depth.to_u64()] } else { false }
-                if dt && !cur {
-                    act[rev] = 1
-                    any_act = true
-                } else if cur && !dt {
-                    act[rev] = 2
-                    any_act = true
-                }
-                cur = cur && dt
-            }
-            Instr.BrTable { table_idx, default_depth } => {
-                let k = b_tgt.len()
-                let all_t = if default_depth.to_u64() < k { b_tgt[k - 1 - default_depth.to_u64()] } else { false }
-                let ti = table_idx.to_u64()
-                if all_t && ti < func.br_tables.len() {
-                    let tbl = func.br_tables[ti]
-                    for j in 0..tbl.len() {
-                        let d = tbl[j]
-                        let dt = if d.to_u64() < k { b_tgt[k - 1 - d.to_u64()] } else { false }
-                        if !dt { all_t = false; break }
-                    }
-                }
-                cur = all_t
-            }
-            _ => ()
-        }
-    }
-
+    let (_, any_act) = tnh_backward_scan(func, is_trap_fn, mut act, true)
     if !any_act {
         return false
     }
+
+    let bmap = compute_block_map(code)
 
     // Forward emission pass (outermost Rule 3..6 actions skip/strip dead arms cleanly!)
     let skip_else_from = vec_bool(n, false)

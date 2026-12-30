@@ -165,6 +165,10 @@ pub fn push_tag(mut out: Vec<Instr>, tag: u32) {
         29u32 => Instr.I64Eq
         30u32 => Instr.Select
         31u32 => Instr.I64GtU
+        32u32 => Instr.I64Or
+        33u32 => Instr.I64ExtendI32U
+        34u32 => Instr.I64Mul
+        35u32 => Instr.I32Xor
         _ => Instr.Nop
     }
     out.push(op)
@@ -504,7 +508,7 @@ priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -
 // 100% guarded: `cnt != 0 && cnt <= max_cnt && (cnt % STEP == 0) && memory.size < 65536
 //               && (dst == src || (u32)(dst - src) >=_u bytes)`!
 // ----------------------------------------------------------------------------
-priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> bool {
+priv fn lower_forward_copy_loops(mut func: FuncBody, num_params: u32, mem_always_lt_4g: bool) -> bool {
     let code = func.code
     let n = code.len()
     if n < 20 {
@@ -512,6 +516,9 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
     }
     let bmap = compute_block_map(code)
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 40)
+    let rem_l: u32 = NO_INDEX
+    let d0_l: u32 = NO_INDEX
+    let s0_l: u32 = NO_INDEX
     let changed = false
     let i: u64 = 0
 
@@ -620,6 +627,115 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
                 changed = true
                 i += 21
                 continue
+            }
+        }
+
+        // Overdrive v18.0 Weapon 3a (`blooddoom #264 L597`): 4x-unrolled byte copy -> native `memory.copy`!
+        //   loop { (dst+off)->tee td; (src+off)->tee ts; load8; store8; (+1,+2,+3); dst+=4; src+=4; idx+=4 != end; br_if 0; [br D] } end
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
+            && bmap.match_end[i] != NO_INDEX
+        {
+            let le = bmap.match_end[i].to_u64()
+            let blen = le - i
+            if (blen == 50 || blen == 51)
+                && code[i + 1] is Instr.LocalGet { idx: x1 }
+                && code[i + 2] is Instr.LocalGet { idx: y1 } && x1 != y1
+                && (code[i + 3] is Instr.I32Add)
+                && code[i + 4] is Instr.LocalTee { idx: td_l }
+                && code[i + 5] is Instr.LocalGet { idx: x2 }
+                && code[i + 6] is Instr.LocalGet { idx: y2 } && x2 != y2
+                && (code[i + 7] is Instr.I32Add)
+                && code[i + 8] is Instr.LocalTee { idx: ts_l } && ts_l != td_l
+                && eq_mem0(code[i + 9], 0u32) && eq_mem0(code[i + 10], 2u32)
+            {
+                let off_l: u32 = NO_INDEX
+                let dst_l: u32 = NO_INDEX
+                let src_l: u32 = NO_INDEX
+                if x1 == x2 && y1 != y2 { off_l = x1; dst_l = y1; src_l = y2 }
+                else if x1 == y2 && y1 != x2 { off_l = x1; dst_l = y1; src_l = x2 }
+                else if y1 == x2 && x1 != y2 { off_l = y1; dst_l = x1; src_l = y2 }
+                else if y1 == y2 && x1 != x2 { off_l = y1; dst_l = x1; src_l = x2 }
+                let lanes_ok = off_l != NO_INDEX && off_l != td_l && off_l != ts_l
+                if lanes_ok {
+                    for k in 1u64..4u64 {
+                        let base_k = i + 11 + (k - 1) * 8
+                        let kv = k.to_i32()
+                        if !(eq_lget(code[base_k], td_l) && eq_i32c(code[base_k + 1], kv) && (code[base_k + 2] is Instr.I32Add)
+                            && eq_lget(code[base_k + 3], ts_l) && eq_i32c(code[base_k + 4], kv) && (code[base_k + 5] is Instr.I32Add)
+                            && eq_mem0(code[base_k + 6], 0u32) && eq_mem0(code[base_k + 7], 2u32))
+                        { lanes_ok = false; break }
+                    }
+                }
+                let tail_br_d: u32 = NO_INDEX
+                let br0_pc = i + 49
+                if lanes_ok && blen == 51 {
+                    if code[le - 1] is Instr.Br { depth: bd } && bd >= 1u32 { tail_br_d = bd } else { lanes_ok = false }
+                }
+                let ip0 = if lanes_ok { match_ptr_inc(code, i + 35, 4) } else { NO_INDEX }
+                let ip1 = if lanes_ok { match_ptr_inc(code, i + 39, 4) } else { NO_INDEX }
+                let inc_ok = (ip0 == dst_l && ip1 == src_l) || (ip0 == src_l && ip1 == dst_l)
+                let end_l: u32 = NO_INDEX
+                let idx_l: u32 = NO_INDEX
+                if lanes_ok && inc_ok && eq_brif(code[br0_pc], 0) && (code[i + 48] is Instr.I64Ne) {
+                    if code[i + 43] is Instr.LocalGet { idx: el }
+                        && code[i + 44] is Instr.LocalGet { idx: il } && el != il
+                        && eq_i64c(code[i + 45], 4i64) && (code[i + 46] is Instr.I64Add)
+                        && eq_ltee(code[i + 47], il)
+                    { end_l = el; idx_l = il }
+                    else if code[i + 43] is Instr.LocalGet { idx: il }
+                        && eq_i64c(code[i + 44], 4i64) && (code[i + 45] is Instr.I64Add)
+                        && eq_ltee(code[i + 46], il) && code[i + 47] is Instr.LocalGet { idx: el } && el != il
+                    { end_l = el; idx_l = il }
+                }
+                if end_l != NO_INDEX && idx_l != NO_INDEX
+                    && end_l != dst_l && end_l != src_l && end_l != off_l && end_l != td_l && end_l != ts_l
+                    && idx_l != dst_l && idx_l != src_l && idx_l != off_l && idx_l != td_l && idx_l != ts_l
+                {
+                    if rem_l == NO_INDEX {
+                        let nl = num_params + func.locals.len().to_u32()
+                        rem_l = nl; d0_l = nl + 1; s0_l = nl + 2
+                        func.locals.push(ValType.I32); func.locals.push(ValType.I32); func.locals.push(ValType.I32)
+                    }
+                    // Pre-loop guard: `idx <_u end && (end-idx) <= 0x1000_0000 && ((end-idx)&3)==0 && mem<4G
+                    //   && d0+rem >=_u d0 && s0+rem >=_u s0 && (d0 == s0 || (d0 - s0) >=_u rem)`
+                    push_lget2(mut out, dst_l, off_l); push_tag(mut out, 0u32); push_lset(mut out, d0_l)
+                    push_lget2(mut out, src_l, off_l); push_tag(mut out, 0u32); push_lset(mut out, s0_l)
+                    push_lget2(mut out, end_l, idx_l); push_tag(mut out, 13u32); push_tag(mut out, 11u32); push_lset(mut out, rem_l)
+                    push_lget2(mut out, idx_l, end_l); push_tag(mut out, 16u32)
+                    push_lget2(mut out, end_l, idx_l); push_tag(mut out, 13u32); push_i64c_tag(mut out, 0x1000_0000i64, 17u32); push_tag(mut out, 2u32)
+                    push_lget_i32c_tag(mut out, rem_l, 3, 2u32); push_tag2(mut out, 4u32, 2u32)
+                    if !mem_always_lt_4g {
+                        push_tag(mut out, 25u32); push_i32c_tag(mut out, 65536, 7u32); push_tag(mut out, 2u32)
+                    }
+                    push_lget2(mut out, d0_l, rem_l); push_tag(mut out, 0u32); push_lget_tag(mut out, d0_l, 9u32); push_tag(mut out, 2u32)
+                    push_lget2(mut out, s0_l, rem_l); push_tag(mut out, 0u32); push_lget_tag(mut out, s0_l, 9u32); push_tag(mut out, 2u32)
+                    push_lget2(mut out, d0_l, s0_l); push_tag(mut out, 5u32)
+                    push_lget2(mut out, d0_l, s0_l); push_tag(mut out, 1u32); push_lget_tag(mut out, rem_l, 9u32)
+                    push_tag2(mut out, 3u32, 2u32)
+                    push_ctrl(mut out, 2u32)
+                    // Fast path: `memory.copy(d0, s0, rem)` + exact live-out updates!
+                    push_lget2(mut out, d0_l, s0_l); push_lget(mut out, rem_l)
+                    out.push(instr_memory_copy(0, 0))
+                    push_lget2(mut out, dst_l, rem_l); push_tag(mut out, 0u32); push_lset(mut out, dst_l)
+                    push_lget2(mut out, src_l, rem_l); push_tag(mut out, 0u32); push_lset(mut out, src_l)
+                    push_lget(mut out, end_l); push_lset(mut out, idx_l)
+                    push_lget2(mut out, d0_l, rem_l); push_tag(mut out, 0u32); push_i32c_tag(mut out, 4, 1u32); push_lset(mut out, td_l)
+                    push_lget2(mut out, s0_l, rem_l); push_tag(mut out, 0u32); push_i32c_tag(mut out, 4, 1u32); push_lset(mut out, ts_l)
+                    if tail_br_d != NO_INDEX { push_br(mut out, tail_br_d) }
+                    push_ctrl(mut out, 3u32)
+                    for p in i..(le + 1) {
+                        if tail_br_d != NO_INDEX && p == le - 1 {
+                            push_br(mut out, tail_br_d + 1u32)
+                        } else {
+                            out.push(code[p])
+                        }
+                    }
+                    push_ctrl(mut out, 4u32)
+                    changed = true
+                    i = le + 1
+                    continue
+                }
             }
         }
         out.push(code[i])
@@ -850,6 +966,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
     let bmap = compute_block_map(code)
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 128)
     let new_br_tables: Vec<Vec<u32>> = []
+    let fast_l: Vec<Instr> = []
     let changed = false
 
     let fb_l: u32 = NO_INDEX
@@ -1066,7 +1183,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                         push_lset(mut out, tex_l_reg)
                     }
                     // Build hoisted fast loop (no bail check, hoisted `fb_l` & `tex_l_reg`, `store16 + store8`!)
-                    let fast_l: Vec<Instr> = Vec.with_capacity<Instr>(le - i)
+                    fast_l.clear()
                     push_ctrl(mut fast_l, 1u32)
                     let q = bail_end
                     while q <= le {
@@ -2236,7 +2353,7 @@ pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
         if speed_mode && has_mem0 && lower_countdown_fill_loops(mut f, mem_always_lt_4g) {
             any_changed = true
         }
-        if speed_mode && has_mem0 && lower_forward_copy_loops(mut f, mem_always_lt_4g) {
+        if speed_mode && has_mem0 && lower_forward_copy_loops(mut f, np, mem_always_lt_4g) {
             any_changed = true
         }
         if speed_mode && has_mem0 {

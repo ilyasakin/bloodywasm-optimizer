@@ -85,96 +85,189 @@ priv fn wire_single_leb_stream(op: u8) -> u64 {
     }
 }
 
-priv fn p_copy_memarg(wasm: Vec<u8>, mut pos: u64, end: u64, mut streams: Vec<Vec<u8>>) fails { DecodeError } {
-    let align = wire_copy_leb_u32(wasm, mut pos, end, mut streams[8])?
-    if (align & 0x40) != 0 {
-        wire_copy_leb(wasm, mut pos, end, mut streams[8])?
+priv fn w_leb(
+    is_pack: bool,
+    src: Vec<u8>,
+    mut p_pos: u64,
+    p_end: u64,
+    mut streams: Vec<Vec<u8>>,
+    mut s_pos: Vec<u64>,
+    s_end: Vec<u64>,
+    si: u64,
+    mut body: Vec<u8>,
+) fails { DecodeError } {
+    if is_pack {
+        wire_copy_leb(src, mut p_pos, p_end, mut streams[si])?
+    } else {
+        let p = s_pos[si]
+        wire_copy_leb(src, mut p, s_end[si], mut body)?
+        s_pos[si] = p
     }
-    wire_copy_leb(wasm, mut pos, end, mut streams[9])?
 }
 
-priv fn pack_body_into(
-    wasm: Vec<u8>,
-    mut pos: u64,
-    body_end: u64,
+priv fn w_leb_u32(
+    is_pack: bool,
+    src: Vec<u8>,
+    mut p_pos: u64,
+    p_end: u64,
     mut streams: Vec<Vec<u8>>,
+    mut s_pos: Vec<u64>,
+    s_end: Vec<u64>,
+    si: u64,
+    mut body: Vec<u8>,
+) -> u32 fails { DecodeError } {
+    if is_pack {
+        wire_copy_leb_u32(src, mut p_pos, p_end, mut streams[si])?
+    } else {
+        let p = s_pos[si]
+        let v = wire_copy_leb_u32(src, mut p, s_end[si], mut body)?
+        s_pos[si] = p
+        v
+    }
+}
+
+priv fn w_fixed(
+    is_pack: bool,
+    src: Vec<u8>,
+    mut p_pos: u64,
+    p_end: u64,
+    mut streams: Vec<Vec<u8>>,
+    mut s_pos: Vec<u64>,
+    s_end: Vec<u64>,
+    si: u64,
+    cnt: u64,
+    mut body: Vec<u8>,
 ) fails { DecodeError } {
-    let decl_cnt = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[0])?
+    if is_pack {
+        wire_copy_fixed(src, mut p_pos, p_end, cnt, mut streams[si])?
+    } else {
+        let p = s_pos[si]
+        wire_copy_fixed(src, mut p, s_end[si], cnt, mut body)?
+        s_pos[si] = p
+    }
+}
+
+priv fn w_memarg(
+    is_pack: bool,
+    src: Vec<u8>,
+    mut p_pos: u64,
+    p_end: u64,
+    mut streams: Vec<Vec<u8>>,
+    mut s_pos: Vec<u64>,
+    s_end: Vec<u64>,
+    mut body: Vec<u8>,
+) fails { DecodeError } {
+    let align = w_leb_u32(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 8, mut body)?
+    if (align & 0x40) != 0 {
+        w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 8, mut body)?
+    }
+    w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 9, mut body)?
+}
+
+priv fn wire_xfer_body(
+    is_pack: bool,
+    src: Vec<u8>,
+    mut p_pos: u64,
+    p_end: u64,
+    mut streams: Vec<Vec<u8>>,
+    mut s_pos: Vec<u64>,
+    s_end: Vec<u64>,
+    mut body: Vec<u8>,
+) fails { DecodeError } {
+    let decl_cnt = w_leb_u32(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 0, mut body)?
     for _ in 0..decl_cnt {
-        wire_copy_leb(wasm, mut pos, body_end, mut streams[0])?
-        wire_copy_fixed(wasm, mut pos, body_end, 1, mut streams[0])?
+        w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 0, mut body)?
+        w_fixed(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 0, 1, mut body)?
     }
 
     let depth: u32 = 0
-    while pos < body_end {
-        let op = wasm[pos]
-        pos += 1
-        streams[1].push(op)
+    while (is_pack && p_pos < p_end) || (!is_pack && s_pos[1] < s_end[1]) {
+        let op: u8 = if is_pack {
+            let b = src[p_pos]
+            p_pos += 1
+            streams[1].push(b)
+            b
+        } else {
+            let b = src[s_pos[1]]
+            s_pos[1] = s_pos[1] + 1
+            body.push(b)
+            b
+        }
         if op == 0x0B {
-            if depth == 0 { break }
+            if depth == 0 {
+                if is_pack && p_pos != p_end { fail wire_err(2) }
+                return ()
+            }
             depth -= 1
             continue
         }
         if op >= 0x45 && op <= 0xC4 { continue }
         if op >= 0x28 && op <= 0x3E {
-            p_copy_memarg(wasm, mut pos, body_end, mut streams)?
+            w_memarg(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, mut body)?
             continue
         }
         let sl = wire_single_leb_stream(op)
         if sl < NUM_WIRE_STREAMS {
-            wire_copy_leb(wasm, mut pos, body_end, mut streams[sl])?
+            w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, sl, mut body)?
             continue
         }
         match op {
             0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0xD1 => ()
             0x02 | 0x03 | 0x04 => {
                 depth += 1
-                wire_copy_leb(wasm, mut pos, body_end, mut streams[3])?
+                w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 3, mut body)?
             }
             0x0E => {
-                let n = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[4])?
+                let n = w_leb_u32(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 4, mut body)?
                 for _ in 0..(n.to_u64() + 1) {
-                    wire_copy_leb(wasm, mut pos, body_end, mut streams[4])?
+                    w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 4, mut body)?
                 }
             }
             0x11 | 0x13 => {
-                wire_copy_leb(wasm, mut pos, body_end, mut streams[5])?
-                wire_copy_leb(wasm, mut pos, body_end, mut streams[5])?
+                w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 5, mut body)?
+                w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 5, mut body)?
             }
             0x1C => {
-                let n = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[14])?.to_u64()
-                wire_copy_fixed(wasm, mut pos, body_end, n, mut streams[14])?
+                let n = w_leb_u32(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 14, mut body)?.to_u64()
+                w_fixed(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 14, n, mut body)?
             }
-            0x43 | 0x44 => wire_copy_fixed(wasm, mut pos, body_end, if op == 0x43 { 4u64 } else { 8u64 }, mut streams[12])?
+            0x43 | 0x44 => w_fixed(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 12, if op == 0x43 { 4u64 } else { 8u64 }, mut body)?
             0xFC => {
-                let sub = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[2])?
+                let sub = w_leb_u32(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 2, mut body)?
                 if sub > 17 { fail wire_err(2) }
                 if sub >= 8 {
-                    wire_copy_leb(wasm, mut pos, body_end, mut streams[14])?
+                    w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 14, mut body)?
                     if sub == 8 || sub == 10 || sub == 12 || sub == 14 {
-                        wire_copy_leb(wasm, mut pos, body_end, mut streams[14])?
+                        w_leb(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 14, mut body)?
                     }
                 }
             }
             0xFD => {
-                let sub = wire_copy_leb_u32(wasm, mut pos, body_end, mut streams[2])?
+                let sub = w_leb_u32(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 2, mut body)?
                 let is_mem_lane = sub >= 84 && sub <= 91
                 if sub <= 11 || sub == 92 || sub == 93 || is_mem_lane {
-                    p_copy_memarg(wasm, mut pos, body_end, mut streams)?
-                    if is_mem_lane { wire_copy_fixed(wasm, mut pos, body_end, 1, mut streams[13])? }
+                    w_memarg(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, mut body)?
+                    if is_mem_lane { w_fixed(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 13, 1, mut body)? }
                 } else if sub == 12 || sub == 13 {
-                    wire_copy_fixed(wasm, mut pos, body_end, 16, mut streams[13])?
+                    w_fixed(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 13, 16, mut body)?
                 } else if sub >= 21 && sub <= 34 {
-                    wire_copy_fixed(wasm, mut pos, body_end, 1, mut streams[13])?
+                    w_fixed(is_pack, src, mut p_pos, p_end, mut streams, mut s_pos, s_end, 13, 1, mut body)?
                 }
             }
             _ => fail wire_err(2)
         }
     }
-    if pos != body_end || depth != 0 { fail wire_err(2) }
+    fail wire_err(if is_pack { 2 } else { 1 })
 }
 
-priv fn pack_wire_wasm_into(wasm: Vec<u8>, mut out: Vec<u8>, mut streams: Vec<Vec<u8>>) fails { DecodeError } {
+priv fn pack_wire_wasm_into(
+    wasm: Vec<u8>,
+    mut out: Vec<u8>,
+    mut streams: Vec<Vec<u8>>,
+    mut d_pos: Vec<u64>,
+    d_end: Vec<u64>,
+    mut d_body: Vec<u8>,
+) fails { DecodeError } {
     let n = wasm.len()
     if n < 8 || wasm[0] != 0x00 || wasm[1] != 0x61 || wasm[2] != 0x73 || wasm[3] != 0x6D
         || wasm[4] != 0x01 || wasm[5] != 0x00 || wasm[6] != 0x00 || wasm[7] != 0x00
@@ -232,7 +325,7 @@ priv fn pack_wire_wasm_into(wasm: Vec<u8>, mut out: Vec<u8>, mut streams: Vec<Ve
         let b_len_u64 = body_len.to_u64()
         if b_len_u64 > code_sec_end - cpos { fail wire_err(1) }
         let b_end = cpos + b_len_u64
-        pack_body_into(wasm, mut cpos, b_end, mut streams)?
+        wire_xfer_body(true, wasm, mut cpos, b_end, mut streams, mut d_pos, d_end, mut d_body)?
     }
     if cpos != code_sec_end { fail wire_err(2) }
 
@@ -259,120 +352,16 @@ priv fn pack_wire_wasm_into(wasm: Vec<u8>, mut out: Vec<u8>, mut streams: Vec<Ve
 pub fn pack_wire_wasm(wasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
     let out = Vec.with_capacity<u8>(wasm.len() + 128)
     let streams: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(NUM_WIRE_STREAMS)
-    pack_wire_wasm_into(wasm, mut out, mut streams)?
+    let d_pos: Vec<u64> = []
+    let d_end: Vec<u64> = []
+    let d_body: Vec<u8> = []
+    pack_wire_wasm_into(wasm, mut out, mut streams, mut d_pos, d_end, mut d_body)?
     out
-}
-
-priv fn u_copy_leb(bwasm: Vec<u8>, mut s_pos: Vec<u64>, s_end: Vec<u64>, si: u64, mut body: Vec<u8>) fails { DecodeError } {
-    let p = s_pos[si]
-    wire_copy_leb(bwasm, mut p, s_end[si], mut body)?
-    s_pos[si] = p
-}
-
-priv fn u_copy_leb_u32(bwasm: Vec<u8>, mut s_pos: Vec<u64>, s_end: Vec<u64>, si: u64, mut body: Vec<u8>) -> u32 fails { DecodeError } {
-    let p = s_pos[si]
-    let v = wire_copy_leb_u32(bwasm, mut p, s_end[si], mut body)?
-    s_pos[si] = p
-    v
-}
-
-priv fn u_copy_fixed(bwasm: Vec<u8>, mut s_pos: Vec<u64>, s_end: Vec<u64>, si: u64, cnt: u64, mut body: Vec<u8>) fails { DecodeError } {
-    let p = s_pos[si]
-    wire_copy_fixed(bwasm, mut p, s_end[si], cnt, mut body)?
-    s_pos[si] = p
-}
-
-priv fn u_copy_memarg(bwasm: Vec<u8>, mut s_pos: Vec<u64>, s_end: Vec<u64>, mut body: Vec<u8>) fails { DecodeError } {
-    let align = u_copy_leb_u32(bwasm, mut s_pos, s_end, 8, mut body)?
-    if (align & 0x40) != 0 {
-        u_copy_leb(bwasm, mut s_pos, s_end, 8, mut body)?
-    }
-    u_copy_leb(bwasm, mut s_pos, s_end, 9, mut body)?
-}
-
-priv fn unpack_body_into(
-    bwasm: Vec<u8>,
-    mut s_pos: Vec<u64>,
-    s_end: Vec<u64>,
-    mut body: Vec<u8>,
-) fails { DecodeError } {
-    let decl_cnt = u_copy_leb_u32(bwasm, mut s_pos, s_end, 0, mut body)?
-    for _ in 0..decl_cnt {
-        u_copy_leb(bwasm, mut s_pos, s_end, 0, mut body)?
-        u_copy_fixed(bwasm, mut s_pos, s_end, 0, 1, mut body)?
-    }
-
-    let depth: u32 = 0
-    while s_pos[1] < s_end[1] {
-        let op = bwasm[s_pos[1]]
-        s_pos[1] = s_pos[1] + 1
-        body.push(op)
-        if op == 0x0B {
-            if depth == 0 { return () }
-            depth -= 1
-            continue
-        }
-        if op >= 0x45 && op <= 0xC4 { continue }
-        if op >= 0x28 && op <= 0x3E {
-            u_copy_memarg(bwasm, mut s_pos, s_end, mut body)?
-            continue
-        }
-        let sl = wire_single_leb_stream(op)
-        if sl < NUM_WIRE_STREAMS {
-            u_copy_leb(bwasm, mut s_pos, s_end, sl, mut body)?
-            continue
-        }
-        match op {
-            0x00 | 0x01 | 0x05 | 0x0F | 0x1A | 0x1B | 0xD1 => ()
-            0x02 | 0x03 | 0x04 => {
-                depth += 1
-                u_copy_leb(bwasm, mut s_pos, s_end, 3, mut body)?
-            }
-            0x0E => {
-                let n = u_copy_leb_u32(bwasm, mut s_pos, s_end, 4, mut body)?
-                for _ in 0..(n.to_u64() + 1) {
-                    u_copy_leb(bwasm, mut s_pos, s_end, 4, mut body)?
-                }
-            }
-            0x11 | 0x13 => {
-                u_copy_leb(bwasm, mut s_pos, s_end, 5, mut body)?
-                u_copy_leb(bwasm, mut s_pos, s_end, 5, mut body)?
-            }
-            0x1C => {
-                let n = u_copy_leb_u32(bwasm, mut s_pos, s_end, 14, mut body)?.to_u64()
-                u_copy_fixed(bwasm, mut s_pos, s_end, 14, n, mut body)?
-            }
-            0x43 | 0x44 => u_copy_fixed(bwasm, mut s_pos, s_end, 12, if op == 0x43 { 4u64 } else { 8u64 }, mut body)?
-            0xFC => {
-                let sub = u_copy_leb_u32(bwasm, mut s_pos, s_end, 2, mut body)?
-                if sub > 17 { fail wire_err(2) }
-                if sub >= 8 {
-                    u_copy_leb(bwasm, mut s_pos, s_end, 14, mut body)?
-                    if sub == 8 || sub == 10 || sub == 12 || sub == 14 {
-                        u_copy_leb(bwasm, mut s_pos, s_end, 14, mut body)?
-                    }
-                }
-            }
-            0xFD => {
-                let sub = u_copy_leb_u32(bwasm, mut s_pos, s_end, 2, mut body)?
-                let is_mem_lane = sub >= 84 && sub <= 91
-                if sub <= 11 || sub == 92 || sub == 93 || is_mem_lane {
-                    u_copy_memarg(bwasm, mut s_pos, s_end, mut body)?
-                    if is_mem_lane { u_copy_fixed(bwasm, mut s_pos, s_end, 13, 1, mut body)? }
-                } else if sub == 12 || sub == 13 {
-                    u_copy_fixed(bwasm, mut s_pos, s_end, 13, 16, mut body)?
-                } else if sub >= 21 && sub <= 34 {
-                    u_copy_fixed(bwasm, mut s_pos, s_end, 13, 1, mut body)?
-                }
-            }
-            _ => fail wire_err(2)
-        }
-    }
-    fail wire_err(1)
 }
 
 priv fn unpack_wire_wasm_into(
     bwasm: Vec<u8>,
+    mut d_streams: Vec<Vec<u8>>,
     mut s_pos: Vec<u64>,
     mut s_end: Vec<u64>,
     mut code_payload: Vec<u8>,
@@ -432,11 +421,12 @@ priv fn unpack_wire_wasm_into(
     }
 
     let has_raw_bl = (flags & BWASM_FLAG_RAW_BODY_LENS) != 0
+    let d_p: u64 = 0
     for _ in 0..num_funcs {
         body.clear()
-        unpack_body_into(bwasm, mut s_pos, s_end, mut body)?
+        wire_xfer_body(false, bwasm, mut d_p, 0, mut d_streams, mut s_pos, s_end, mut body)?
         if has_raw_bl {
-            let bl = u_copy_leb_u32(bwasm, mut s_pos, s_end, 15, mut code_payload)?
+            let bl = w_leb_u32(false, bwasm, mut d_p, 0, mut d_streams, mut s_pos, s_end, 15, mut code_payload)?
             if bl.to_u64() != body.len() { fail wire_err(2) }
         } else {
             write_u32_leb(mut code_payload, body.len().to_u32())
@@ -460,11 +450,12 @@ priv fn unpack_wire_wasm_into(
 }
 
 pub fn unpack_wire_wasm(bwasm: Vec<u8>) -> Vec<u8> fails { DecodeError } {
+    let d_streams: Vec<Vec<u8>> = []
     let s_pos: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
     let s_end: Vec<u64> = Vec.with_capacity<u64>(NUM_WIRE_STREAMS)
     let code_payload = Vec.with_capacity<u8>(bwasm.len())
     let body = Vec.with_capacity<u8>(256)
     let out = Vec.with_capacity<u8>(bwasm.len() + 64)
-    unpack_wire_wasm_into(bwasm, mut s_pos, mut s_end, mut code_payload, mut body, mut out)?
+    unpack_wire_wasm_into(bwasm, mut d_streams, mut s_pos, mut s_end, mut code_payload, mut body, mut out)?
     out
 }

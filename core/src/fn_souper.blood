@@ -187,14 +187,9 @@ priv fn pop_i_sp(mut v: Vec<Instr>) -> Instr {
     v.pop() catch { NotFound {} => Instr.Nop }
 }
 
-priv fn is_sp_ctrl(op: Instr) -> bool {
-    match op {
-        Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
-        | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. }
-        | Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
-        | Instr.Unreachable => true
-        _ => false
-    }
+priv fn kb_pop_norm(mut vstack: Vec<KnownBits>, m: u64) -> KnownBits {
+    let k = pop_kb(mut vstack)
+    if k.mask == m { k } else { kb_unk(m) }
 }
 
 pub fn is_uncond_term(op: Instr) -> bool {
@@ -232,7 +227,7 @@ priv fn souper_demanded_bits_func(mut func: FuncBody) -> bool {
             if step_unreach_depth(op, mut unreach_depth) { bb_start = out.len() }
             continue
         }
-        if is_sp_ctrl(op) {
+        if is_control_op(op) {
             out.push(op)
             bb_start = out.len()
             if is_uncond_term(op) { unreach_depth = 1u32 }
@@ -243,6 +238,46 @@ priv fn souper_demanded_bits_func(mut func: FuncBody) -> bool {
             Instr.I32Store16 { .. } | Instr.I64Store16 { .. } => 0xFFFFu64
             Instr.I64Store32 { .. } | Instr.I32WrapI64 => M32
             _ => 0u64
+        }
+        if dem != 0u64 && out.len() >= bb_start + 1 {
+            // Overdrive v18.0 Weapon 5: Demanded-width `i64 -> i32` narrowing on `i32.wrap_i64`!
+            if op is Instr.I32WrapI64 {
+                let p1 = out[out.len() - 1]
+                // 1. `i64.load{8,16,32}_u; i32.wrap_i64` -> `i32.load{8_u,16_u,}`
+                let nar_ld: Option<Instr> = match p1 {
+                    Instr.I64Load8U { align, offset } => .Some(Instr.I32Load8U { align, offset })
+                    Instr.I64Load16U { align, offset } => .Some(Instr.I32Load16U { align, offset })
+                    Instr.I64Load32U { align, offset } => .Some(Instr.I32Load { align, offset })
+                    _ => .None
+                }
+                if nar_ld is .Some(nld) {
+                    out[out.len() - 1] = nld
+                    changed = true
+                    continue
+                }
+                // 2. `i64.extend_i32_{s,u}; i64.const C; i64.{and,or,xor,add,sub}; i32.wrap_i64` -> `i32.const (C as i32); i32.<op>`!
+                if out.len() >= bb_start + 3
+                    && ((out[out.len() - 3] is Instr.I64ExtendI32S) || (out[out.len() - 3] is Instr.I64ExtendI32U))
+                    && out[out.len() - 2] is Instr.I64Const { v: cv }
+                {
+                    let n32: u32 = match p1 {
+                        Instr.I64Add => 0u32
+                        Instr.I64Sub => 1u32
+                        Instr.I64And => 2u32
+                        Instr.I64Or => 3u32
+                        Instr.I64Xor => 35u32
+                        _ => NO_INDEX
+                    }
+                    if n32 != NO_INDEX {
+                        let _ = pop_i_sp(mut out)
+                        let _ = pop_i_sp(mut out)
+                        let _ = pop_i_sp(mut out)
+                        push_i32c_tag(mut out, cv.to_i32(), n32)
+                        changed = true
+                        continue
+                    }
+                }
+            }
         }
         if dem != 0u64 && out.len() >= bb_start + 2 {
             let p1 = out[out.len() - 1]
@@ -283,12 +318,9 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
     let tl = num_params.to_u64() + func.locals.len()
     if n < 4 { return false }
 
-    let loc_gen: Vec<u32> = Vec.with_capacity<u32>(tl)
+    let loc_gen = vec_u32(tl, 0)
     let loc_kb: Vec<KnownBits> = Vec.with_capacity<KnownBits>(tl)
-    for _ in 0..tl {
-        loc_gen.push(0)
-        loc_kb.push(kb_none())
-    }
+    for _ in 0..tl { loc_kb.push(kb_none()) }
     let gen: u32 = 1
 
     let vstack: Vec<KnownBits> = Vec.with_capacity<KnownBits>(32)
@@ -308,7 +340,7 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
             }
             continue
         }
-        if is_sp_ctrl(op) {
+        if is_control_op(op) {
             let is_uncond = is_uncond_term(op)
             let is_fwd = (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })
             // Dominating BrIf fallthrough refinement: `local.get $x; const C; >=_u; br_if` -> `$x <_u C`!
@@ -492,24 +524,18 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                 vstack.push(KnownBits { zero: 0xFFFF_FFFF_FFFF_FF80u64, one: 0u64, mask: M64 })
             }
             Instr.I32And | Instr.I64And => {
-                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
                 let m = if (op is Instr.I32And) { M32 } else { M64 }
-                let aa = if a.mask == m { a } else { kb_unk(m) }
-                let bb = if b.mask == m { b } else { kb_unk(m) }
+                let bb = kb_pop_norm(mut vstack, m); let aa = kb_pop_norm(mut vstack, m)
                 vstack.push(KnownBits { zero: (aa.zero | bb.zero) & m, one: (aa.one & bb.one) & m, mask: m })
             }
             Instr.I32Or | Instr.I64Or => {
-                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
                 let m = if (op is Instr.I32Or) { M32 } else { M64 }
-                let aa = if a.mask == m { a } else { kb_unk(m) }
-                let bb = if b.mask == m { b } else { kb_unk(m) }
+                let bb = kb_pop_norm(mut vstack, m); let aa = kb_pop_norm(mut vstack, m)
                 vstack.push(KnownBits { zero: (aa.zero & bb.zero) & m, one: (aa.one | bb.one) & m, mask: m })
             }
             Instr.I32Xor | Instr.I64Xor => {
-                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
                 let m = if (op is Instr.I32Xor) { M32 } else { M64 }
-                let aa = if a.mask == m { a } else { kb_unk(m) }
-                let bb = if b.mask == m { b } else { kb_unk(m) }
+                let bb = kb_pop_norm(mut vstack, m); let aa = kb_pop_norm(mut vstack, m)
                 vstack.push(KnownBits {
                     zero: ((aa.zero & bb.zero) | (aa.one & bb.one)) & m
                     one: ((aa.zero & bb.one) | (aa.one & bb.zero)) & m
@@ -524,23 +550,14 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
                 vstack.push(kb_sub(a, b))
             }
-            Instr.I32Shl | Instr.I64Shl => {
-                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if (op is Instr.I32Shl) { M32 } else { M64 }
-                let aa = if a.mask == m { a } else { kb_unk(m) }
-                if kb_is_const(b) { vstack.push(kb_shl_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
-            }
-            Instr.I32ShrU | Instr.I64ShrU => {
-                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if (op is Instr.I32ShrU) { M32 } else { M64 }
-                let aa = if a.mask == m { a } else { kb_unk(m) }
-                if kb_is_const(b) { vstack.push(kb_shr_u_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
-            }
-            Instr.I32ShrS | Instr.I64ShrS => {
-                let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if (op is Instr.I32ShrS) { M32 } else { M64 }
-                let aa = if a.mask == m { a } else { kb_unk(m) }
-                if kb_is_const(b) { vstack.push(kb_shr_s_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
+            Instr.I32Shl | Instr.I64Shl | Instr.I32ShrU | Instr.I64ShrU | Instr.I32ShrS | Instr.I64ShrS => {
+                let b = pop_kb(mut vstack)
+                let m = if (op is Instr.I32Shl) || (op is Instr.I32ShrU) || (op is Instr.I32ShrS) { M32 } else { M64 }
+                let aa = kb_pop_norm(mut vstack, m)
+                if !kb_is_const(b) { vstack.push(kb_unk(m)) }
+                else if (op is Instr.I32Shl) || (op is Instr.I64Shl) { vstack.push(kb_shl_c(aa, b.one)) }
+                else if (op is Instr.I32ShrU) || (op is Instr.I64ShrU) { vstack.push(kb_shr_u_c(aa, b.one)) }
+                else { vstack.push(kb_shr_s_c(aa, b.one)) }
             }
             Instr.Select => {
                 let _ = pop_kb(mut vstack); let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
@@ -1016,6 +1033,8 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
             brt_ord += 1u32
             let tbl = func.br_tables[table_idx.to_u64()]
             // 1. Static 1-exception sparse peeling (`>= 3` entries, only 1 differs from default)
+            //    + Overdrive v18.0 Weapon 6: Static 1-range compact-case peeling (e.g. `bloodpsx #21 L1038`:
+            //      `br_table 2 1 1 ... 1 2 0` where all non-default entries form 1 contiguous range `[lo..hi]` + <= 2 outliers!)
             if tbl.len() >= 3 {
                 let diff_idx: u64 = NO_INDEX.to_u64()
                 let diff_cnt: u32 = 0
@@ -1032,6 +1051,54 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
                     push_br(mut out, default_depth)
                     changed = true
                     continue
+                }
+                if tbl.len() >= 6 && tbl.len() <= 32 {
+                    // Check if ONE target `dom_d != default_depth` covers a contiguous span `[lo..hi]` of `>= 6` slots
+                    // and EVERY other slot equals `default_depth` OR one single alternate depth `alt_d` (`<= 2` slots)!
+                    let dom_d = tbl[tbl.len() / 2]
+                    if dom_d != default_depth {
+                        let lo: u64 = NO_INDEX.to_u64()
+                        let hi: u64 = 0
+                        let dom_cnt: u32 = 0
+                        let alt_d: u32 = NO_INDEX
+                        let alt_cnt: u32 = 0
+                        let alt0: u64 = 0
+                        let alt1: u64 = 0
+                        let ok_span = for j in 0..tbl.len() {
+                            let d = tbl[j]
+                            if d == dom_d {
+                                if lo == NO_INDEX.to_u64() { lo = j }
+                                hi = j
+                                dom_cnt += 1
+                            } else if d != default_depth {
+                                if alt_d == NO_INDEX { alt_d = d }
+                                if d != alt_d || alt_cnt >= 2 { break false }
+                                if alt_cnt == 0 { alt0 = j } else { alt1 = j }
+                                alt_cnt += 1
+                            }
+                        } else { true }
+                        if ok_span && dom_cnt >= 6 && (hi - lo + 1) == dom_cnt.to_u64() {
+                            if sel_l == NO_INDEX {
+                                sel_l = num_params + func.locals.len().to_u32()
+                                func.locals.push(ValType.I32)
+                            }
+                            push_ltee(mut out, sel_l)
+                            if lo > 0 { push_i32c_tag(mut out, lo.to_i32(), 1u32) }
+                            push_i32c_tag(mut out, (hi - lo).to_i32(), 8u32)
+                            push_brif(mut out, dom_d)
+                            if alt_cnt >= 1 {
+                                push_lget_i32c_tag(mut out, sel_l, alt0.to_i32(), 5u32)
+                                push_brif(mut out, alt_d)
+                            }
+                            if alt_cnt == 2 {
+                                push_lget_i32c_tag(mut out, sel_l, alt1.to_i32(), 5u32)
+                                push_brif(mut out, alt_d)
+                            }
+                            push_br(mut out, default_depth)
+                            changed = true
+                            continue
+                        }
+                    }
                 }
             }
             // 2. BPGO v2 Top-1..2 dominant-target peeling (`>= 25%` of >= 128 hits, idempotent!)

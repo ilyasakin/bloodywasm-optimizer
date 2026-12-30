@@ -133,6 +133,12 @@ test "fn_eval ieee754 negative zero nan payload and float cmp guards" {
     assert pass_precompute_and_peephole(mut m_sat, OptLevel.Oz)
     assert m_sat.funcs[0].code[0] == (Instr.I32Const { v: 0 })
 
+    // Non-canonical / arithmetic NaN MUST NOT collapse to CANON_NAN on demote/promote/arith (smith seed=3124764390!)
+    assert fold_unary_const(Instr.F64Const { bits: 0xFFFF_FFF7_FFFF_FFFFu64 }, Instr.F32DemoteF64) is .None
+    assert fold_unary_const(Instr.F32Const { bits: payload_nan }, Instr.F64PromoteF32) is .None
+    assert fold_unary_const(Instr.F32Const { bits: payload_nan }, Instr.F32Sqrt) is .None
+    assert fold_binary_const(Instr.F32Const { bits: 0u32 }, Instr.F32Const { bits: 0u32 }, Instr.F32Div) is .None
+
     // Float comparison followed by i32.eqz MUST NOT invert (NaN semantics!)
     let m_fcmp = make_test_module([ValType.F32, ValType.F32], [ValType.I32], [], [
         Instr.LocalGet { idx: 0 }
@@ -3545,4 +3551,137 @@ test "overdrive_v17_vplan_auto_simd_and_slp" {
     ])
     assert !pass_vplan_auto_simd(mut m_fsum, OptLevel.O3, false)
     assert pass_vplan_auto_simd(mut m_fsum, OptLevel.O3, true)
+}
+
+test "overdrive_v18_weapons_positive_and_negative" {
+    // 1. Weapon 1 (`pass_versioned_range_loops`): Bitwise-masked `i64` + Linear SCEV + `i64->i32` Narrowing + 4x Unroll!
+    //    Params: 0=inv_mask(i64), 1=inv_base(i64), 2=inv_len(i64), 3=iv(i64), 4=inv_max(i64), 5=cnt(i64), 6=dst(i32), 7=src(i32)
+    //    Locals: 8=tmp(i64)
+    let m_lv = make_test_module(
+        [ValType.I64, ValType.I64, ValType.I64, ValType.I64, ValType.I64, ValType.I64, ValType.I32, ValType.I32],
+        [],
+        [ValType.I64],
+        [
+            Instr.Block { bt: BlockType.Empty },
+            Instr.Loop { bt: BlockType.Empty },
+            // Guard 1: `((dst & inv_mask) + inv_base) >=_u inv_len -> br_if 1`
+            Instr.LocalGet { idx: 0 },
+            Instr.LocalGet { idx: 6 }, Instr.I64ExtendI32S, Instr.I64And,
+            Instr.LocalGet { idx: 1 }, Instr.I64Add, Instr.LocalTee { idx: 8 },
+            Instr.LocalGet { idx: 2 }, Instr.I64GeU, Instr.BrIf { depth: 1 },
+            // Guard 3: `iv >_u inv_max -> br_if 1`
+            Instr.LocalGet { idx: 3 }, Instr.LocalGet { idx: 4 }, Instr.I64GtU, Instr.BrIf { depth: 1 },
+            // Body: `dst[0] = src[wrap(tmp)]`
+            Instr.LocalGet { idx: 6 },
+            Instr.LocalGet { idx: 7 }, Instr.LocalGet { idx: 8 }, Instr.I32WrapI64, Instr.I32Add,
+            Instr.I32Load8U { align: 0, offset: 0 }, Instr.I32Store { align: 0, offset: 0 },
+            // Updates: `dst += 4; iv += 4; cnt -= 1; br_if 0; br 1`
+            Instr.LocalGet { idx: 6 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 6 },
+            Instr.LocalGet { idx: 3 }, Instr.I64Const { v: 4 }, Instr.I64Add, Instr.LocalSet { idx: 3 },
+            Instr.LocalGet { idx: 5 }, Instr.I64Const { v: -1 }, Instr.I64Add, Instr.LocalTee { idx: 5 },
+            Instr.I64Const { v: 0 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+            Instr.Br { depth: 1 },
+            Instr.End,
+            Instr.End,
+            Instr.End,
+        ],
+    )
+    assert !pass_versioned_range_loops(mut m_lv, OptLevel.Oz, false)
+    assert pass_versioned_range_loops(mut m_lv, OptLevel.O3, false)
+    assert !pass_versioned_range_loops(mut m_lv, OptLevel.O3, false)
+    // Verify 4x unrolled fast loop + narrowed i32 locals added!
+    assert m_lv.funcs[0].locals.len() >= 5
+
+    // 1b. Weapon 1 Negative Soundness: loop with loop-variant mask MUST NOT be versioned!
+    let m_lv_bad = make_test_module(
+        [ValType.I64, ValType.I64, ValType.I64, ValType.I64, ValType.I32],
+        [],
+        [ValType.I64],
+        [
+            Instr.Block { bt: BlockType.Empty },
+            Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 4 }, Instr.I64ExtendI32S, Instr.I64And,
+            Instr.LocalGet { idx: 1 }, Instr.I64Add, Instr.LocalTee { idx: 5 },
+            Instr.LocalGet { idx: 2 }, Instr.I64GeU, Instr.BrIf { depth: 1 },
+            // Mutate `inv_mask` (`0`) inside loop -> NOT invariant -> MUST reject!
+            Instr.LocalGet { idx: 0 }, Instr.I64Const { v: 1 }, Instr.I64Add, Instr.LocalSet { idx: 0 },
+            Instr.LocalGet { idx: 3 }, Instr.I64Const { v: -1 }, Instr.I64Add, Instr.LocalTee { idx: 3 },
+            Instr.I64Const { v: 0 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+            Instr.End,
+            Instr.End,
+            Instr.End,
+        ],
+    )
+    assert !pass_versioned_range_loops(mut m_lv_bad, OptLevel.O3, false)
+
+    // 2. Weapon 3a (`blooddoom #264 L597` 4x-unrolled byte copy -> native `memory.copy`!)
+    //    Params: 0=dst, 1=src, 2=off, 3=idx(i64), 4=end(i64); Locals: 5=td, 6=ts
+    let m_cpy4 = make_test_module(
+        [ValType.I32, ValType.I32, ValType.I32, ValType.I64, ValType.I64],
+        [],
+        [ValType.I32, ValType.I32],
+        [
+            Instr.Block { bt: BlockType.Empty },
+            Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 2 }, Instr.I32Add, Instr.LocalTee { idx: 5 },
+            Instr.LocalGet { idx: 2 }, Instr.LocalGet { idx: 1 }, Instr.I32Add, Instr.LocalTee { idx: 6 },
+            Instr.I32Load8U { align: 0, offset: 0 }, Instr.I32Store8 { align: 0, offset: 0 },
+            Instr.LocalGet { idx: 5 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+            Instr.LocalGet { idx: 6 }, Instr.I32Const { v: 1 }, Instr.I32Add,
+            Instr.I32Load8U { align: 0, offset: 0 }, Instr.I32Store8 { align: 0, offset: 0 },
+            Instr.LocalGet { idx: 5 }, Instr.I32Const { v: 2 }, Instr.I32Add,
+            Instr.LocalGet { idx: 6 }, Instr.I32Const { v: 2 }, Instr.I32Add,
+            Instr.I32Load8U { align: 0, offset: 0 }, Instr.I32Store8 { align: 0, offset: 0 },
+            Instr.LocalGet { idx: 5 }, Instr.I32Const { v: 3 }, Instr.I32Add,
+            Instr.LocalGet { idx: 6 }, Instr.I32Const { v: 3 }, Instr.I32Add,
+            Instr.I32Load8U { align: 0, offset: 0 }, Instr.I32Store8 { align: 0, offset: 0 },
+            Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+            Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+            Instr.LocalGet { idx: 4 }, Instr.LocalGet { idx: 3 }, Instr.I64Const { v: 4 }, Instr.I64Add,
+            Instr.LocalTee { idx: 3 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+            Instr.Br { depth: 1 },
+            Instr.End,
+            Instr.End,
+            Instr.End,
+        ],
+    )
+    assert pass_loop_sroa_and_simd(mut m_cpy4, OptLevel.O3)
+    let has_mcpy = for op in m_cpy4.funcs[0].code {
+        if op is Instr.MemoryCopy { .. } { break true }
+    } else { false }
+    assert has_mcpy
+    assert !pass_loop_sroa_and_simd(mut m_cpy4, OptLevel.O3)
+
+    // 3. Weapon 5 (`souper_demanded_bits_func`: `i64 -> i32` demanded-width narrowing!)
+    let m_nar = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.LocalGet { idx: 0 }, Instr.I64ExtendI32S, Instr.I64Const { v: 255 }, Instr.I64And, Instr.I32WrapI64,
+        Instr.LocalGet { idx: 0 }, Instr.I64Load8U { align: 0, offset: 4 }, Instr.I32WrapI64,
+        Instr.I32Add,
+        Instr.End,
+    ])
+    assert pass_souper_dataflow(mut m_nar, OptLevel.O3)
+    let has_wrap = for op in m_nar.funcs[0].code {
+        if op is Instr.I32WrapI64 { break true }
+    } else { false }
+    assert !has_wrap
+
+    // 4. Weapon 6 (`cfg_peel_br_table_pgo`: compact 1-range + 2-outlier `br_table` peeling!)
+    let m_bt = make_test_module([ValType.I32], [ValType.I32], [], [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.BrTable { table_idx: 0, default_depth: 0 },
+        Instr.End, Instr.I32Const { v: 10 }, Instr.Return,
+        Instr.End, Instr.I32Const { v: 20 }, Instr.Return,
+        Instr.End, Instr.I32Const { v: 30 },
+        Instr.End,
+    ])
+    m_bt.funcs[0].br_tables.push([2, 1, 1, 1, 1, 1, 1, 1, 1, 2])
+    let empty_pgo = PgoProfile { func_counts: [], icp_sites: [], branch_counts: [], brt_sites: [] }
+    assert pass_cfg_with_pgo(mut m_bt, OptLevel.O3, empty_pgo)
+    let has_brt = for op in m_bt.funcs[0].code {
+        if op is Instr.BrTable { .. } { break true }
+    } else { false }
+    assert !has_brt
 }

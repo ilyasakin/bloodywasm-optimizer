@@ -9,12 +9,10 @@ namespace bloodywasm_opt
 priv const F32_SIGN_MASK: u32 = 0x8000_0000
 priv const F32_EXP_MASK: u32 = 0x7F80_0000
 priv const F32_MAG_MASK: u32 = 0x7FFF_FFFF
-priv const F32_CANON_NAN: u32 = 0x7FC0_0000
 
 priv const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000
 priv const F64_EXP_MASK: u64 = 0x7FF0_0000_0000_0000
 priv const F64_MAG_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF
-priv const F64_CANON_NAN: u64 = 0x7FF8_0000_0000_0000
 
 priv const F32_NEG_ONE: u32 = 0xBF80_0000
 priv const F32_NEG_2P31: u32 = 0xCF00_0000
@@ -37,16 +35,8 @@ priv fn is_f32_nan(bits: u32) -> bool {
     (bits & F32_MAG_MASK) > F32_EXP_MASK
 }
 
-priv fn canon_f32(bits: u32) -> u32 {
-    if is_f32_nan(bits) { F32_CANON_NAN } else { bits }
-}
-
 priv fn is_f64_nan(bits: u64) -> bool {
     (bits & F64_MAG_MASK) > F64_EXP_MASK
-}
-
-priv fn canon_f64(bits: u64) -> u64 {
-    if is_f64_nan(bits) { F64_CANON_NAN } else { bits }
 }
 
 priv fn f32_lt_non_nan(a: u32, b: u32) -> bool {
@@ -206,224 +196,174 @@ priv fn eval_i64_extend32_s(x: i64) -> i64 {
 // Unary Constant Folding
 // ============================================================================
 
+priv fn some_i32(v: i32) -> Option<Instr> { .Some(Instr.I32Const { v }) }
+priv fn some_i64(v: i64) -> Option<Instr> { .Some(Instr.I64Const { v }) }
+priv fn some_f32(bits: u32) -> Option<Instr> { .Some(Instr.F32Const { bits }) }
+priv fn some_f64(bits: u64) -> Option<Instr> { .Some(Instr.F64Const { bits }) }
+priv fn some_bool(b: bool) -> Option<Instr> { some_i32(if b { 1 } else { 0 }) }
+priv fn some_f32_non_nan(r: f32) -> Option<Instr> {
+    let rb = r.to_bits()
+    if is_f32_nan(rb) { .None } else { some_f32(rb) }
+}
+priv fn some_f64_non_nan(r: f64) -> Option<Instr> {
+    let rb = r.to_bits()
+    if is_f64_nan(rb) { .None } else { some_f64(rb) }
+}
+priv fn some_f32_op(bits: u32, r: f32) -> Option<Instr> {
+    if is_f32_nan(bits) { .None } else { some_f32_non_nan(r) }
+}
+priv fn some_f64_op(bits: u64, r: f64) -> Option<Instr> {
+    if is_f64_nan(bits) { .None } else { some_f64_non_nan(r) }
+}
+
 pub fn fold_unary_const(c: Instr, op: Instr) -> Option<Instr> {
     match c {
         Instr.I32Const { v } => {
+            let u = v.to_u32()
             match op {
-                Instr.I32Eqz => .Some(Instr.I32Const { v: if v == 0 { 1 } else { 0 } })
-                Instr.I32Clz => .Some(Instr.I32Const { v: std.u32.leading_zeros(v.to_u32()).to_i32() })
-                Instr.I32Ctz => .Some(Instr.I32Const { v: std.u32.trailing_zeros(v.to_u32()).to_i32() })
-                Instr.I32Popcnt => .Some(Instr.I32Const { v: std.u32.popcount(v.to_u32()).to_i32() })
-                Instr.I32Extend8S => .Some(Instr.I32Const { v: eval_i32_extend8_s(v) })
-                Instr.I32Extend16S => .Some(Instr.I32Const { v: eval_i32_extend16_s(v) })
-                Instr.I64ExtendI32S => .Some(Instr.I64Const { v: v.to_i64() })
-                Instr.I64ExtendI32U => .Some(Instr.I64Const { v: v.to_u32().to_u64().to_i64() })
-                Instr.F32ConvertI32S => .Some(Instr.F32Const { bits: v.to_f32().to_bits() })
-                Instr.F32ConvertI32U => .Some(Instr.F32Const { bits: v.to_u32().to_f32().to_bits() })
-                Instr.F64ConvertI32S => .Some(Instr.F64Const { bits: v.to_f64().to_bits() })
-                Instr.F64ConvertI32U => .Some(Instr.F64Const { bits: v.to_u32().to_f64().to_bits() })
-                Instr.F32ReinterpretI32 => .Some(Instr.F32Const { bits: v.to_u32() })
+                Instr.I32Eqz => some_bool(v == 0)
+                Instr.I32Clz => some_i32(std.u32.leading_zeros(u).to_i32())
+                Instr.I32Ctz => some_i32(std.u32.trailing_zeros(u).to_i32())
+                Instr.I32Popcnt => some_i32(std.u32.popcount(u).to_i32())
+                Instr.I32Extend8S => some_i32(eval_i32_extend8_s(v))
+                Instr.I32Extend16S => some_i32(eval_i32_extend16_s(v))
+                Instr.I64ExtendI32S => some_i64(v.to_i64())
+                Instr.I64ExtendI32U => some_i64(u.to_u64().to_i64())
+                Instr.F32ConvertI32S => some_f32(v.to_f32().to_bits())
+                Instr.F32ConvertI32U => some_f32(u.to_f32().to_bits())
+                Instr.F64ConvertI32S => some_f64(v.to_f64().to_bits())
+                Instr.F64ConvertI32U => some_f64(u.to_f64().to_bits())
+                Instr.F32ReinterpretI32 => some_f32(u)
                 _ => .None
             }
         }
         Instr.I64Const { v } => {
+            let u = v.to_u64()
             match op {
-                Instr.I64Eqz => .Some(Instr.I32Const { v: if v == 0 { 1 } else { 0 } })
-                Instr.I64Clz => .Some(Instr.I64Const { v: std.u64.leading_zeros(v.to_u64()).to_i64() })
-                Instr.I64Ctz => .Some(Instr.I64Const { v: std.u64.trailing_zeros(v.to_u64()).to_i64() })
-                Instr.I64Popcnt => .Some(Instr.I64Const { v: std.u64.popcount(v.to_u64()).to_i64() })
-                Instr.I64Extend8S => .Some(Instr.I64Const { v: eval_i64_extend8_s(v) })
-                Instr.I64Extend16S => .Some(Instr.I64Const { v: eval_i64_extend16_s(v) })
-                Instr.I64Extend32S => .Some(Instr.I64Const { v: eval_i64_extend32_s(v) })
-                Instr.I32WrapI64 => .Some(Instr.I32Const { v: (v.to_u64() & 0xFFFF_FFFF).to_u32().to_i32() })
-                Instr.F32ConvertI64S => .Some(Instr.F32Const { bits: v.to_f32().to_bits() })
-                Instr.F32ConvertI64U => .Some(Instr.F32Const { bits: v.to_u64().to_f32().to_bits() })
-                Instr.F64ConvertI64S => .Some(Instr.F64Const { bits: v.to_f64().to_bits() })
-                Instr.F64ConvertI64U => .Some(Instr.F64Const { bits: v.to_u64().to_f64().to_bits() })
-                Instr.F64ReinterpretI64 => .Some(Instr.F64Const { bits: v.to_u64() })
+                Instr.I64Eqz => some_bool(v == 0)
+                Instr.I64Clz => some_i64(std.u64.leading_zeros(u).to_i64())
+                Instr.I64Ctz => some_i64(std.u64.trailing_zeros(u).to_i64())
+                Instr.I64Popcnt => some_i64(std.u64.popcount(u).to_i64())
+                Instr.I64Extend8S => some_i64(eval_i64_extend8_s(v))
+                Instr.I64Extend16S => some_i64(eval_i64_extend16_s(v))
+                Instr.I64Extend32S => some_i64(eval_i64_extend32_s(v))
+                Instr.I32WrapI64 => some_i32((u & 0xFFFF_FFFF).to_u32().to_i32())
+                Instr.F32ConvertI64S => some_f32(v.to_f32().to_bits())
+                Instr.F32ConvertI64U => some_f32(u.to_f32().to_bits())
+                Instr.F64ConvertI64S => some_f64(v.to_f64().to_bits())
+                Instr.F64ConvertI64U => some_f64(u.to_f64().to_bits())
+                Instr.F64ReinterpretI64 => some_f64(u)
                 _ => .None
             }
         }
         Instr.F32Const { bits } => {
+            let f = std.f32.from_bits(bits)
             match op {
-                Instr.F32Abs => .Some(Instr.F32Const { bits: bits & F32_MAG_MASK })
-                Instr.F32Neg => .Some(Instr.F32Const { bits: bits ^ F32_SIGN_MASK })
-                Instr.F32Ceil => {
-                    if is_f32_nan(bits) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                    else { .Some(Instr.F32Const { bits: canon_f32(std.f32.ceil(std.f32.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F32Floor => {
-                    if is_f32_nan(bits) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                    else { .Some(Instr.F32Const { bits: canon_f32(std.f32.floor(std.f32.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F32Trunc => {
-                    if is_f32_nan(bits) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                    else { .Some(Instr.F32Const { bits: canon_f32(std.f32.trunc(std.f32.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F32Nearest => {
-                    if is_f32_nan(bits) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                    else { .Some(Instr.F32Const { bits: canon_f32(std.f32.round_ties_even(std.f32.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F32Sqrt => {
-                    if is_f32_nan(bits) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                    else { .Some(Instr.F32Const { bits: canon_f32(std.f32.sqrt(std.f32.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.I32ReinterpretF32 => .Some(Instr.I32Const { v: bits.to_i32() })
-                Instr.F64PromoteF32 => {
-                    if is_f32_nan(bits) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                    else { .Some(Instr.F64Const { bits: canon_f64(std.f32.from_bits(bits).to_f64().to_bits()) }) }
-                }
-                // Trapping truncations: return None when trap would occur!
+                Instr.F32Abs => some_f32(bits & F32_MAG_MASK)
+                Instr.F32Neg => some_f32(bits ^ F32_SIGN_MASK)
+                Instr.F32Ceil => some_f32_op(bits, std.f32.ceil(f))
+                Instr.F32Floor => some_f32_op(bits, std.f32.floor(f))
+                Instr.F32Trunc => some_f32_op(bits, std.f32.trunc(f))
+                Instr.F32Nearest => some_f32_op(bits, std.f32.round_ties_even(f))
+                Instr.F32Sqrt => some_f32_op(bits, std.f32.sqrt(f))
+                Instr.I32ReinterpretF32 => some_i32(bits.to_i32())
+                Instr.F64PromoteF32 => if is_f32_nan(bits) { .None } else { some_f64_non_nan(f.to_f64()) }
                 Instr.I32TruncF32S => {
-                    if is_f32_nan(bits) || f32_lt_non_nan(bits, F32_NEG_2P31) || !f32_lt_non_nan(bits, F32_POS_2P31) {
-                        return .None
-                    }
-                    let v = if bits == F32_NEG_2P31 { std.i32.MIN } else { std.f32.from_bits(bits).to_i32() }
-                    .Some(Instr.I32Const { v })
+                    if is_f32_nan(bits) || f32_lt_non_nan(bits, F32_NEG_2P31) || !f32_lt_non_nan(bits, F32_POS_2P31) { return .None }
+                    some_i32(if bits == F32_NEG_2P31 { std.i32.MIN } else { f.to_i32() })
                 }
                 Instr.I32TruncF32U => {
-                    if is_f32_nan(bits) || !f32_lt_non_nan(F32_NEG_ONE, bits) || !f32_lt_non_nan(bits, F32_POS_2P32) {
-                        return .None
-                    }
-                    let v = if (bits & F32_SIGN_MASK) != 0 { 0 } else { std.f32.from_bits(bits).to_u32().to_i32() }
-                    .Some(Instr.I32Const { v })
+                    if is_f32_nan(bits) || !f32_lt_non_nan(F32_NEG_ONE, bits) || !f32_lt_non_nan(bits, F32_POS_2P32) { return .None }
+                    some_i32(if (bits & F32_SIGN_MASK) != 0 { 0 } else { f.to_u32().to_i32() })
                 }
                 Instr.I64TruncF32S => {
-                    if is_f32_nan(bits) || f32_lt_non_nan(bits, F32_NEG_2P63) || !f32_lt_non_nan(bits, F32_POS_2P63) {
-                        return .None
-                    }
-                    let v = if bits == F32_NEG_2P63 { std.i64.MIN } else { std.f32.from_bits(bits).to_i64() }
-                    .Some(Instr.I64Const { v })
+                    if is_f32_nan(bits) || f32_lt_non_nan(bits, F32_NEG_2P63) || !f32_lt_non_nan(bits, F32_POS_2P63) { return .None }
+                    some_i64(if bits == F32_NEG_2P63 { std.i64.MIN } else { f.to_i64() })
                 }
                 Instr.I64TruncF32U => {
-                    if is_f32_nan(bits) || !f32_lt_non_nan(F32_NEG_ONE, bits) || !f32_lt_non_nan(bits, F32_POS_2P64) {
-                        return .None
-                    }
-                    let v = if (bits & F32_SIGN_MASK) != 0 { 0 } else { std.f32.from_bits(bits).to_u64().to_i64() }
-                    .Some(Instr.I64Const { v })
+                    if is_f32_nan(bits) || !f32_lt_non_nan(F32_NEG_ONE, bits) || !f32_lt_non_nan(bits, F32_POS_2P64) { return .None }
+                    some_i64(if (bits & F32_SIGN_MASK) != 0 { 0 } else { f.to_u64().to_i64() })
                 }
-                // Saturating truncations (never trap)
                 Instr.I32TruncSatF32S => {
-                    let v = if is_f32_nan(bits) { 0 }
+                    some_i32(if is_f32_nan(bits) { 0 }
                         else if !f32_lt_non_nan(F32_NEG_2P31, bits) { std.i32.MIN }
                         else if !f32_lt_non_nan(bits, F32_POS_2P31) { std.i32.MAX }
-                        else { std.f32.from_bits(bits).to_i32() }
-                    .Some(Instr.I32Const { v })
+                        else { f.to_i32() })
                 }
                 Instr.I32TruncSatF32U => {
-                    let v = if is_f32_nan(bits) || (bits & F32_SIGN_MASK) != 0 { 0 }
+                    some_i32(if is_f32_nan(bits) || (bits & F32_SIGN_MASK) != 0 { 0 }
                         else if !f32_lt_non_nan(bits, F32_POS_2P32) { std.u32.MAX.to_i32() }
-                        else { std.f32.from_bits(bits).to_u32().to_i32() }
-                    .Some(Instr.I32Const { v })
+                        else { f.to_u32().to_i32() })
                 }
                 Instr.I64TruncSatF32S => {
-                    let v = if is_f32_nan(bits) { 0 }
+                    some_i64(if is_f32_nan(bits) { 0 }
                         else if !f32_lt_non_nan(F32_NEG_2P63, bits) { std.i64.MIN }
                         else if !f32_lt_non_nan(bits, F32_POS_2P63) { std.i64.MAX }
-                        else { std.f32.from_bits(bits).to_i64() }
-                    .Some(Instr.I64Const { v })
+                        else { f.to_i64() })
                 }
                 Instr.I64TruncSatF32U => {
-                    let v = if is_f32_nan(bits) || (bits & F32_SIGN_MASK) != 0 { 0 }
+                    some_i64(if is_f32_nan(bits) || (bits & F32_SIGN_MASK) != 0 { 0 }
                         else if !f32_lt_non_nan(bits, F32_POS_2P64) { std.u64.MAX.to_i64() }
-                        else { std.f32.from_bits(bits).to_u64().to_i64() }
-                    .Some(Instr.I64Const { v })
+                        else { f.to_u64().to_i64() })
                 }
                 _ => .None
             }
         }
         Instr.F64Const { bits } => {
+            let f = std.f64.from_bits(bits)
             match op {
-                Instr.F64Abs => .Some(Instr.F64Const { bits: bits & F64_MAG_MASK })
-                Instr.F64Neg => .Some(Instr.F64Const { bits: bits ^ F64_SIGN_MASK })
-                Instr.F64Ceil => {
-                    if is_f64_nan(bits) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                    else { .Some(Instr.F64Const { bits: canon_f64(std.f64.ceil(std.f64.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F64Floor => {
-                    if is_f64_nan(bits) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                    else { .Some(Instr.F64Const { bits: canon_f64(std.f64.floor(std.f64.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F64Trunc => {
-                    if is_f64_nan(bits) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                    else { .Some(Instr.F64Const { bits: canon_f64(std.f64.trunc(std.f64.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F64Nearest => {
-                    if is_f64_nan(bits) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                    else { .Some(Instr.F64Const { bits: canon_f64(std.f64.round_ties_even(std.f64.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.F64Sqrt => {
-                    if is_f64_nan(bits) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                    else { .Some(Instr.F64Const { bits: canon_f64(std.f64.sqrt(std.f64.from_bits(bits)).to_bits()) }) }
-                }
-                Instr.I64ReinterpretF64 => .Some(Instr.I64Const { v: bits.to_i64() })
-                Instr.F32DemoteF64 => {
-                    if is_f64_nan(bits) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                    else { .Some(Instr.F32Const { bits: canon_f32(std.f64.from_bits(bits).to_f32().to_bits()) }) }
-                }
+                Instr.F64Abs => some_f64(bits & F64_MAG_MASK)
+                Instr.F64Neg => some_f64(bits ^ F64_SIGN_MASK)
+                Instr.F64Ceil => some_f64_op(bits, std.f64.ceil(f))
+                Instr.F64Floor => some_f64_op(bits, std.f64.floor(f))
+                Instr.F64Trunc => some_f64_op(bits, std.f64.trunc(f))
+                Instr.F64Nearest => some_f64_op(bits, std.f64.round_ties_even(f))
+                Instr.F64Sqrt => some_f64_op(bits, std.f64.sqrt(f))
+                Instr.I64ReinterpretF64 => some_i64(bits.to_i64())
+                Instr.F32DemoteF64 => if is_f64_nan(bits) { .None } else { some_f32_non_nan(f.to_f32()) }
                 Instr.I32TruncF64S => {
-                    if is_f64_nan(bits) || !f64_lt_non_nan(F64_NEG_2P31_M1, bits) || !f64_lt_non_nan(bits, F64_POS_2P31) {
-                        return .None
-                    }
-                    let v = if !f64_lt_non_nan(F64_NEG_2P31, bits) { std.i32.MIN } else { std.f64.from_bits(bits).to_i32() }
-                    .Some(Instr.I32Const { v })
+                    if is_f64_nan(bits) || !f64_lt_non_nan(F64_NEG_2P31_M1, bits) || !f64_lt_non_nan(bits, F64_POS_2P31) { return .None }
+                    some_i32(if !f64_lt_non_nan(F64_NEG_2P31, bits) { std.i32.MIN } else { f.to_i32() })
                 }
                 Instr.I32TruncF64U => {
-                    if is_f64_nan(bits) || !f64_lt_non_nan(F64_NEG_ONE, bits) || !f64_lt_non_nan(bits, F64_POS_2P32) {
-                        return .None
-                    }
-                    let v = if (bits & F64_SIGN_MASK) != 0 { 0 } else { std.f64.from_bits(bits).to_u32().to_i32() }
-                    .Some(Instr.I32Const { v })
+                    if is_f64_nan(bits) || !f64_lt_non_nan(F64_NEG_ONE, bits) || !f64_lt_non_nan(bits, F64_POS_2P32) { return .None }
+                    some_i32(if (bits & F64_SIGN_MASK) != 0 { 0 } else { f.to_u32().to_i32() })
                 }
                 Instr.I64TruncF64S => {
-                    if is_f64_nan(bits) || f64_lt_non_nan(bits, F64_NEG_2P63) || !f64_lt_non_nan(bits, F64_POS_2P63) {
-                        return .None
-                    }
-                    let v = if bits == F64_NEG_2P63 { std.i64.MIN } else { std.f64.from_bits(bits).to_i64() }
-                    .Some(Instr.I64Const { v })
+                    if is_f64_nan(bits) || f64_lt_non_nan(bits, F64_NEG_2P63) || !f64_lt_non_nan(bits, F64_POS_2P63) { return .None }
+                    some_i64(if bits == F64_NEG_2P63 { std.i64.MIN } else { f.to_i64() })
                 }
                 Instr.I64TruncF64U => {
-                    if is_f64_nan(bits) || !f64_lt_non_nan(F64_NEG_ONE, bits) || !f64_lt_non_nan(bits, F64_POS_2P64) {
-                        return .None
-                    }
-                    let v = if (bits & F64_SIGN_MASK) != 0 { 0 } else { std.f64.from_bits(bits).to_u64().to_i64() }
-                    .Some(Instr.I64Const { v })
+                    if is_f64_nan(bits) || !f64_lt_non_nan(F64_NEG_ONE, bits) || !f64_lt_non_nan(bits, F64_POS_2P64) { return .None }
+                    some_i64(if (bits & F64_SIGN_MASK) != 0 { 0 } else { f.to_u64().to_i64() })
                 }
                 Instr.I32TruncSatF64S => {
-                    let v = if is_f64_nan(bits) { 0 }
+                    some_i32(if is_f64_nan(bits) { 0 }
                         else if !f64_lt_non_nan(F64_NEG_2P31, bits) { std.i32.MIN }
                         else if !f64_lt_non_nan(bits, F64_POS_2P31) { std.i32.MAX }
-                        else { std.f64.from_bits(bits).to_i32() }
-                    .Some(Instr.I32Const { v })
+                        else { f.to_i32() })
                 }
                 Instr.I32TruncSatF64U => {
-                    let v = if is_f64_nan(bits) || (bits & F64_SIGN_MASK) != 0 { 0 }
+                    some_i32(if is_f64_nan(bits) || (bits & F64_SIGN_MASK) != 0 { 0 }
                         else if !f64_lt_non_nan(bits, F64_POS_2P32) { std.u32.MAX.to_i32() }
-                        else { std.f64.from_bits(bits).to_u32().to_i32() }
-                    .Some(Instr.I32Const { v })
+                        else { f.to_u32().to_i32() })
                 }
                 Instr.I64TruncSatF64S => {
-                    let v = if is_f64_nan(bits) { 0 }
+                    some_i64(if is_f64_nan(bits) { 0 }
                         else if !f64_lt_non_nan(F64_NEG_2P63, bits) { std.i64.MIN }
                         else if !f64_lt_non_nan(bits, F64_POS_2P63) { std.i64.MAX }
-                        else { std.f64.from_bits(bits).to_i64() }
-                    .Some(Instr.I64Const { v })
+                        else { f.to_i64() })
                 }
                 Instr.I64TruncSatF64U => {
-                    let v = if is_f64_nan(bits) || (bits & F64_SIGN_MASK) != 0 { 0 }
+                    some_i64(if is_f64_nan(bits) || (bits & F64_SIGN_MASK) != 0 { 0 }
                         else if !f64_lt_non_nan(bits, F64_POS_2P64) { std.u64.MAX.to_i64() }
-                        else { std.f64.from_bits(bits).to_u64().to_i64() }
-                    .Some(Instr.I64Const { v })
+                        else { f.to_u64().to_i64() })
                 }
                 _ => .None
             }
         }
-        Instr.RefNull { .. } => {
-            if (op is Instr.RefIsNull) { .Some(Instr.I32Const { v: 1 }) } else { .None }
-        }
-        Instr.RefFunc { .. } => {
-            if (op is Instr.RefIsNull) { .Some(Instr.I32Const { v: 0 }) } else { .None }
-        }
+        Instr.RefNull { .. } => if (op is Instr.RefIsNull) { some_i32(1) } else { .None }
+        Instr.RefFunc { .. } => if (op is Instr.RefIsNull) { some_i32(0) } else { .None }
         _ => .None
     }
 }
@@ -437,44 +377,31 @@ pub fn fold_binary_const(lhs: Instr, rhs: Instr, op: Instr) -> Option<Instr> {
         let ua = a.to_u32()
         let ub = b.to_u32()
         return match op {
-            Instr.I32Add => .Some(Instr.I32Const { v: wrap_i32_add(a, b) })
-            Instr.I32Sub => .Some(Instr.I32Const { v: wrap_i32_sub(a, b) })
-            Instr.I32Mul => .Some(Instr.I32Const { v: wrap_i32_mul(a, b) })
-            Instr.I32DivS => {
-                if b == 0 || (a == std.i32.MIN && b == -1) { .None }
-                else { .Some(Instr.I32Const { v: a / b }) }
-            }
-            Instr.I32DivU => {
-                if ub == 0 { .None }
-                else { .Some(Instr.I32Const { v: (ua / ub).to_i32() }) }
-            }
-            Instr.I32RemS => {
-                if b == 0 { .None }
-                else if a == std.i32.MIN && b == -1 { .Some(Instr.I32Const { v: 0 }) }
-                else { .Some(Instr.I32Const { v: a % b }) }
-            }
-            Instr.I32RemU => {
-                if ub == 0 { .None }
-                else { .Some(Instr.I32Const { v: (ua % ub).to_i32() }) }
-            }
-            Instr.I32And => .Some(Instr.I32Const { v: (ua & ub).to_i32() })
-            Instr.I32Or => .Some(Instr.I32Const { v: (ua | ub).to_i32() })
-            Instr.I32Xor => .Some(Instr.I32Const { v: (ua ^ ub).to_i32() })
-            Instr.I32Shl => .Some(Instr.I32Const { v: eval_i32_shl(a, b) })
-            Instr.I32ShrS => .Some(Instr.I32Const { v: eval_i32_shr_s(a, b) })
-            Instr.I32ShrU => .Some(Instr.I32Const { v: eval_i32_shr_u(a, b) })
-            Instr.I32Rotl => .Some(Instr.I32Const { v: eval_i32_rotl(a, b) })
-            Instr.I32Rotr => .Some(Instr.I32Const { v: eval_i32_rotr(a, b) })
-            Instr.I32Eq => .Some(Instr.I32Const { v: if a == b { 1 } else { 0 } })
-            Instr.I32Ne => .Some(Instr.I32Const { v: if a != b { 1 } else { 0 } })
-            Instr.I32LtS => .Some(Instr.I32Const { v: if a < b { 1 } else { 0 } })
-            Instr.I32LtU => .Some(Instr.I32Const { v: if ua < ub { 1 } else { 0 } })
-            Instr.I32GtS => .Some(Instr.I32Const { v: if a > b { 1 } else { 0 } })
-            Instr.I32GtU => .Some(Instr.I32Const { v: if ua > ub { 1 } else { 0 } })
-            Instr.I32LeS => .Some(Instr.I32Const { v: if a <= b { 1 } else { 0 } })
-            Instr.I32LeU => .Some(Instr.I32Const { v: if ua <= ub { 1 } else { 0 } })
-            Instr.I32GeS => .Some(Instr.I32Const { v: if a >= b { 1 } else { 0 } })
-            Instr.I32GeU => .Some(Instr.I32Const { v: if ua >= ub { 1 } else { 0 } })
+            Instr.I32Add => some_i32(wrap_i32_add(a, b))
+            Instr.I32Sub => some_i32(wrap_i32_sub(a, b))
+            Instr.I32Mul => some_i32(wrap_i32_mul(a, b))
+            Instr.I32DivS => if b == 0 || (a == std.i32.MIN && b == -1) { .None } else { some_i32(a / b) }
+            Instr.I32DivU => if ub == 0 { .None } else { some_i32((ua / ub).to_i32()) }
+            Instr.I32RemS => if b == 0 { .None } else if a == std.i32.MIN && b == -1 { some_i32(0) } else { some_i32(a % b) }
+            Instr.I32RemU => if ub == 0 { .None } else { some_i32((ua % ub).to_i32()) }
+            Instr.I32And => some_i32((ua & ub).to_i32())
+            Instr.I32Or => some_i32((ua | ub).to_i32())
+            Instr.I32Xor => some_i32((ua ^ ub).to_i32())
+            Instr.I32Shl => some_i32(eval_i32_shl(a, b))
+            Instr.I32ShrS => some_i32(eval_i32_shr_s(a, b))
+            Instr.I32ShrU => some_i32(eval_i32_shr_u(a, b))
+            Instr.I32Rotl => some_i32(eval_i32_rotl(a, b))
+            Instr.I32Rotr => some_i32(eval_i32_rotr(a, b))
+            Instr.I32Eq => some_bool(a == b)
+            Instr.I32Ne => some_bool(a != b)
+            Instr.I32LtS => some_bool(a < b)
+            Instr.I32LtU => some_bool(ua < ub)
+            Instr.I32GtS => some_bool(a > b)
+            Instr.I32GtU => some_bool(ua > ub)
+            Instr.I32LeS => some_bool(a <= b)
+            Instr.I32LeU => some_bool(ua <= ub)
+            Instr.I32GeS => some_bool(a >= b)
+            Instr.I32GeU => some_bool(ua >= ub)
             _ => .None
         }
     }
@@ -483,126 +410,75 @@ pub fn fold_binary_const(lhs: Instr, rhs: Instr, op: Instr) -> Option<Instr> {
         let ua = a.to_u64()
         let ub = b.to_u64()
         return match op {
-            Instr.I64Add => .Some(Instr.I64Const { v: wrap_i64_add(a, b) })
-            Instr.I64Sub => .Some(Instr.I64Const { v: wrap_i64_sub(a, b) })
-            Instr.I64Mul => .Some(Instr.I64Const { v: wrap_i64_mul(a, b) })
-            Instr.I64DivS => {
-                if b == 0 || (a == std.i64.MIN && b == -1) { .None }
-                else { .Some(Instr.I64Const { v: a / b }) }
-            }
-            Instr.I64DivU => {
-                if ub == 0 { .None }
-                else { .Some(Instr.I64Const { v: (ua / ub).to_i64() }) }
-            }
-            Instr.I64RemS => {
-                if b == 0 { .None }
-                else if a == std.i64.MIN && b == -1 { .Some(Instr.I64Const { v: 0 }) }
-                else { .Some(Instr.I64Const { v: a % b }) }
-            }
-            Instr.I64RemU => {
-                if ub == 0 { .None }
-                else { .Some(Instr.I64Const { v: (ua % ub).to_i64() }) }
-            }
-            Instr.I64And => .Some(Instr.I64Const { v: (ua & ub).to_i64() })
-            Instr.I64Or => .Some(Instr.I64Const { v: (ua | ub).to_i64() })
-            Instr.I64Xor => .Some(Instr.I64Const { v: (ua ^ ub).to_i64() })
-            Instr.I64Shl => .Some(Instr.I64Const { v: eval_i64_shl(a, b) })
-            Instr.I64ShrS => .Some(Instr.I64Const { v: eval_i64_shr_s(a, b) })
-            Instr.I64ShrU => .Some(Instr.I64Const { v: eval_i64_shr_u(a, b) })
-            Instr.I64Rotl => .Some(Instr.I64Const { v: eval_i64_rotl(a, b) })
-            Instr.I64Rotr => .Some(Instr.I64Const { v: eval_i64_rotr(a, b) })
-            Instr.I64Eq => .Some(Instr.I32Const { v: if a == b { 1 } else { 0 } })
-            Instr.I64Ne => .Some(Instr.I32Const { v: if a != b { 1 } else { 0 } })
-            Instr.I64LtS => .Some(Instr.I32Const { v: if a < b { 1 } else { 0 } })
-            Instr.I64LtU => .Some(Instr.I32Const { v: if ua < ub { 1 } else { 0 } })
-            Instr.I64GtS => .Some(Instr.I32Const { v: if a > b { 1 } else { 0 } })
-            Instr.I64GtU => .Some(Instr.I32Const { v: if ua > ub { 1 } else { 0 } })
-            Instr.I64LeS => .Some(Instr.I32Const { v: if a <= b { 1 } else { 0 } })
-            Instr.I64LeU => .Some(Instr.I32Const { v: if ua <= ub { 1 } else { 0 } })
-            Instr.I64GeS => .Some(Instr.I32Const { v: if a >= b { 1 } else { 0 } })
-            Instr.I64GeU => .Some(Instr.I32Const { v: if ua >= ub { 1 } else { 0 } })
+            Instr.I64Add => some_i64(wrap_i64_add(a, b))
+            Instr.I64Sub => some_i64(wrap_i64_sub(a, b))
+            Instr.I64Mul => some_i64(wrap_i64_mul(a, b))
+            Instr.I64DivS => if b == 0 || (a == std.i64.MIN && b == -1) { .None } else { some_i64(a / b) }
+            Instr.I64DivU => if ub == 0 { .None } else { some_i64((ua / ub).to_i64()) }
+            Instr.I64RemS => if b == 0 { .None } else if a == std.i64.MIN && b == -1 { some_i64(0) } else { some_i64(a % b) }
+            Instr.I64RemU => if ub == 0 { .None } else { some_i64((ua % ub).to_i64()) }
+            Instr.I64And => some_i64((ua & ub).to_i64())
+            Instr.I64Or => some_i64((ua | ub).to_i64())
+            Instr.I64Xor => some_i64((ua ^ ub).to_i64())
+            Instr.I64Shl => some_i64(eval_i64_shl(a, b))
+            Instr.I64ShrS => some_i64(eval_i64_shr_s(a, b))
+            Instr.I64ShrU => some_i64(eval_i64_shr_u(a, b))
+            Instr.I64Rotl => some_i64(eval_i64_rotl(a, b))
+            Instr.I64Rotr => some_i64(eval_i64_rotr(a, b))
+            Instr.I64Eq => some_bool(a == b)
+            Instr.I64Ne => some_bool(a != b)
+            Instr.I64LtS => some_bool(a < b)
+            Instr.I64LtU => some_bool(ua < ub)
+            Instr.I64GtS => some_bool(a > b)
+            Instr.I64GtU => some_bool(ua > ub)
+            Instr.I64LeS => some_bool(a <= b)
+            Instr.I64LeU => some_bool(ua <= ub)
+            Instr.I64GeS => some_bool(a >= b)
+            Instr.I64GeU => some_bool(ua >= ub)
             _ => .None
         }
     }
 
     if lhs is Instr.F32Const { bits: a } && rhs is Instr.F32Const { bits: b } {
+        let nan = is_f32_nan(a) || is_f32_nan(b)
+        let fa = std.f32.from_bits(a)
+        let fb = std.f32.from_bits(b)
         return match op {
-            Instr.F32Add => {
-                if is_f32_nan(a) || is_f32_nan(b) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                else { .Some(Instr.F32Const { bits: canon_f32((std.f32.from_bits(a) + std.f32.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F32Sub => {
-                if is_f32_nan(a) || is_f32_nan(b) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                else { .Some(Instr.F32Const { bits: canon_f32((std.f32.from_bits(a) - std.f32.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F32Mul => {
-                if is_f32_nan(a) || is_f32_nan(b) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                else { .Some(Instr.F32Const { bits: canon_f32((std.f32.from_bits(a) * std.f32.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F32Div => {
-                if is_f32_nan(a) || is_f32_nan(b) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                else { .Some(Instr.F32Const { bits: canon_f32((std.f32.from_bits(a) / std.f32.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F32Min => {
-                if is_f32_nan(a) || is_f32_nan(b) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                else if f32_lt_non_nan(a, b) { .Some(Instr.F32Const { bits: a }) }
-                else if f32_lt_non_nan(b, a) { .Some(Instr.F32Const { bits: b }) }
-                else { .Some(Instr.F32Const { bits: a | b }) }
-            }
-            Instr.F32Max => {
-                if is_f32_nan(a) || is_f32_nan(b) { .Some(Instr.F32Const { bits: F32_CANON_NAN }) }
-                else if f32_lt_non_nan(b, a) { .Some(Instr.F32Const { bits: a }) }
-                else if f32_lt_non_nan(a, b) { .Some(Instr.F32Const { bits: b }) }
-                else { .Some(Instr.F32Const { bits: a & b }) }
-            }
-            Instr.F32Copysign => .Some(Instr.F32Const { bits: (a & F32_MAG_MASK) | (b & F32_SIGN_MASK) })
-            Instr.F32Eq => .Some(Instr.I32Const { v: if !is_f32_nan(a) && !is_f32_nan(b) && f32_eq_non_nan(a, b) { 1 } else { 0 } })
-            Instr.F32Ne => .Some(Instr.I32Const { v: if is_f32_nan(a) || is_f32_nan(b) || !f32_eq_non_nan(a, b) { 1 } else { 0 } })
-            Instr.F32Lt => .Some(Instr.I32Const { v: if !is_f32_nan(a) && !is_f32_nan(b) && f32_lt_non_nan(a, b) { 1 } else { 0 } })
-            Instr.F32Gt => .Some(Instr.I32Const { v: if !is_f32_nan(a) && !is_f32_nan(b) && f32_lt_non_nan(b, a) { 1 } else { 0 } })
-            Instr.F32Le => .Some(Instr.I32Const { v: if !is_f32_nan(a) && !is_f32_nan(b) && (f32_lt_non_nan(a, b) || f32_eq_non_nan(a, b)) { 1 } else { 0 } })
-            Instr.F32Ge => .Some(Instr.I32Const { v: if !is_f32_nan(a) && !is_f32_nan(b) && (f32_lt_non_nan(b, a) || f32_eq_non_nan(a, b)) { 1 } else { 0 } })
+            Instr.F32Add => if nan { .None } else { some_f32_non_nan(fa + fb) }
+            Instr.F32Sub => if nan { .None } else { some_f32_non_nan(fa - fb) }
+            Instr.F32Mul => if nan { .None } else { some_f32_non_nan(fa * fb) }
+            Instr.F32Div => if nan { .None } else { some_f32_non_nan(fa / fb) }
+            Instr.F32Min => if nan { .None } else { some_f32(if f32_lt_non_nan(a, b) { a } else if f32_lt_non_nan(b, a) { b } else { a | b }) }
+            Instr.F32Max => if nan { .None } else { some_f32(if f32_lt_non_nan(b, a) { a } else if f32_lt_non_nan(a, b) { b } else { a & b }) }
+            Instr.F32Copysign => some_f32((a & F32_MAG_MASK) | (b & F32_SIGN_MASK))
+            Instr.F32Eq => some_bool(!nan && f32_eq_non_nan(a, b))
+            Instr.F32Ne => some_bool(nan || !f32_eq_non_nan(a, b))
+            Instr.F32Lt => some_bool(!nan && f32_lt_non_nan(a, b))
+            Instr.F32Gt => some_bool(!nan && f32_lt_non_nan(b, a))
+            Instr.F32Le => some_bool(!nan && (f32_lt_non_nan(a, b) || f32_eq_non_nan(a, b)))
+            Instr.F32Ge => some_bool(!nan && (f32_lt_non_nan(b, a) || f32_eq_non_nan(a, b)))
             _ => .None
         }
     }
 
     if lhs is Instr.F64Const { bits: a } && rhs is Instr.F64Const { bits: b } {
+        let nan = is_f64_nan(a) || is_f64_nan(b)
+        let fa = std.f64.from_bits(a)
+        let fb = std.f64.from_bits(b)
         return match op {
-            Instr.F64Add => {
-                if is_f64_nan(a) || is_f64_nan(b) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                else { .Some(Instr.F64Const { bits: canon_f64((std.f64.from_bits(a) + std.f64.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F64Sub => {
-                if is_f64_nan(a) || is_f64_nan(b) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                else { .Some(Instr.F64Const { bits: canon_f64((std.f64.from_bits(a) - std.f64.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F64Mul => {
-                if is_f64_nan(a) || is_f64_nan(b) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                else { .Some(Instr.F64Const { bits: canon_f64((std.f64.from_bits(a) * std.f64.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F64Div => {
-                if is_f64_nan(a) || is_f64_nan(b) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                else { .Some(Instr.F64Const { bits: canon_f64((std.f64.from_bits(a) / std.f64.from_bits(b)).to_bits()) }) }
-            }
-            Instr.F64Min => {
-                if is_f64_nan(a) || is_f64_nan(b) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                else if f64_lt_non_nan(a, b) { .Some(Instr.F64Const { bits: a }) }
-                else if f64_lt_non_nan(b, a) { .Some(Instr.F64Const { bits: b }) }
-                else { .Some(Instr.F64Const { bits: a | b }) }
-            }
-            Instr.F64Max => {
-                if is_f64_nan(a) || is_f64_nan(b) { .Some(Instr.F64Const { bits: F64_CANON_NAN }) }
-                else if f64_lt_non_nan(b, a) { .Some(Instr.F64Const { bits: a }) }
-                else if f64_lt_non_nan(a, b) { .Some(Instr.F64Const { bits: b }) }
-                else { .Some(Instr.F64Const { bits: a & b }) }
-            }
-            Instr.F64Copysign => .Some(Instr.F64Const { bits: (a & F64_MAG_MASK) | (b & F64_SIGN_MASK) })
-            Instr.F64Eq => .Some(Instr.I32Const { v: if !is_f64_nan(a) && !is_f64_nan(b) && f64_eq_non_nan(a, b) { 1 } else { 0 } })
-            Instr.F64Ne => .Some(Instr.I32Const { v: if is_f64_nan(a) || is_f64_nan(b) || !f64_eq_non_nan(a, b) { 1 } else { 0 } })
-            Instr.F64Lt => .Some(Instr.I32Const { v: if !is_f64_nan(a) && !is_f64_nan(b) && f64_lt_non_nan(a, b) { 1 } else { 0 } })
-            Instr.F64Gt => .Some(Instr.I32Const { v: if !is_f64_nan(a) && !is_f64_nan(b) && f64_lt_non_nan(b, a) { 1 } else { 0 } })
-            Instr.F64Le => .Some(Instr.I32Const { v: if !is_f64_nan(a) && !is_f64_nan(b) && (f64_lt_non_nan(a, b) || f64_eq_non_nan(a, b)) { 1 } else { 0 } })
-            Instr.F64Ge => .Some(Instr.I32Const { v: if !is_f64_nan(a) && !is_f64_nan(b) && (f64_lt_non_nan(b, a) || f64_eq_non_nan(a, b)) { 1 } else { 0 } })
+            Instr.F64Add => if nan { .None } else { some_f64_non_nan(fa + fb) }
+            Instr.F64Sub => if nan { .None } else { some_f64_non_nan(fa - fb) }
+            Instr.F64Mul => if nan { .None } else { some_f64_non_nan(fa * fb) }
+            Instr.F64Div => if nan { .None } else { some_f64_non_nan(fa / fb) }
+            Instr.F64Min => if nan { .None } else { some_f64(if f64_lt_non_nan(a, b) { a } else if f64_lt_non_nan(b, a) { b } else { a | b }) }
+            Instr.F64Max => if nan { .None } else { some_f64(if f64_lt_non_nan(b, a) { a } else if f64_lt_non_nan(a, b) { b } else { a & b }) }
+            Instr.F64Copysign => some_f64((a & F64_MAG_MASK) | (b & F64_SIGN_MASK))
+            Instr.F64Eq => some_bool(!nan && f64_eq_non_nan(a, b))
+            Instr.F64Ne => some_bool(nan || !f64_eq_non_nan(a, b))
+            Instr.F64Lt => some_bool(!nan && f64_lt_non_nan(a, b))
+            Instr.F64Gt => some_bool(!nan && f64_lt_non_nan(b, a))
+            Instr.F64Le => some_bool(!nan && (f64_lt_non_nan(a, b) || f64_eq_non_nan(a, b)))
+            Instr.F64Ge => some_bool(!nan && (f64_lt_non_nan(b, a) || f64_eq_non_nan(a, b)))
             _ => .None
         }
     }
@@ -615,143 +491,81 @@ pub fn fold_binary_const(lhs: Instr, rhs: Instr, op: Instr) -> Option<Instr> {
 // ============================================================================
 
 pub fn invert_int_cmp(op: Instr) -> Option<Instr> {
-    match op {
-        Instr.I32Eq => .Some(Instr.I32Ne)
-        Instr.I32Ne => .Some(Instr.I32Eq)
-        Instr.I32LtS => .Some(Instr.I32GeS)
-        Instr.I32GeS => .Some(Instr.I32LtS)
-        Instr.I32LtU => .Some(Instr.I32GeU)
-        Instr.I32GeU => .Some(Instr.I32LtU)
-        Instr.I32GtS => .Some(Instr.I32LeS)
-        Instr.I32LeS => .Some(Instr.I32GtS)
-        Instr.I32GtU => .Some(Instr.I32LeU)
-        Instr.I32LeU => .Some(Instr.I32GtU)
-        Instr.I64Eq => .Some(Instr.I64Ne)
-        Instr.I64Ne => .Some(Instr.I64Eq)
-        Instr.I64LtS => .Some(Instr.I64GeS)
-        Instr.I64GeS => .Some(Instr.I64LtS)
-        Instr.I64LtU => .Some(Instr.I64GeU)
-        Instr.I64GeU => .Some(Instr.I64LtU)
-        Instr.I64GtS => .Some(Instr.I64LeS)
-        Instr.I64LeS => .Some(Instr.I64GtS)
-        Instr.I64GtU => .Some(Instr.I64LeU)
-        Instr.I64LeU => .Some(Instr.I64GtU)
-        // IEEE-754 NaN-exact: !(a == b) === (a != b) and !(a != b) === (a == b) even when a or b is NaN!
-        Instr.F32Eq => .Some(Instr.F32Ne)
-        Instr.F32Ne => .Some(Instr.F32Eq)
-        Instr.F64Eq => .Some(Instr.F64Ne)
-        Instr.F64Ne => .Some(Instr.F64Eq)
-        _ => .None
+    let r = match op {
+        Instr.I32Eq => Instr.I32Ne
+        Instr.I32Ne => Instr.I32Eq
+        Instr.I32LtS => Instr.I32GeS
+        Instr.I32GeS => Instr.I32LtS
+        Instr.I32LtU => Instr.I32GeU
+        Instr.I32GeU => Instr.I32LtU
+        Instr.I32GtS => Instr.I32LeS
+        Instr.I32LeS => Instr.I32GtS
+        Instr.I32GtU => Instr.I32LeU
+        Instr.I32LeU => Instr.I32GtU
+        Instr.I64Eq => Instr.I64Ne
+        Instr.I64Ne => Instr.I64Eq
+        Instr.I64LtS => Instr.I64GeS
+        Instr.I64GeS => Instr.I64LtS
+        Instr.I64LtU => Instr.I64GeU
+        Instr.I64GeU => Instr.I64LtU
+        Instr.I64GtS => Instr.I64LeS
+        Instr.I64LeS => Instr.I64GtS
+        Instr.I64GtU => Instr.I64LeU
+        Instr.I64LeU => Instr.I64GtU
+        Instr.F32Eq => Instr.F32Ne
+        Instr.F32Ne => Instr.F32Eq
+        Instr.F64Eq => Instr.F64Ne
+        Instr.F64Ne => Instr.F64Eq
+        _ => { return .None }
     }
+    .Some(r)
 }
 
 pub fn flip_int_cmp_operands(op: Instr) -> Option<Instr> {
-    match op {
-        Instr.I32Eq => .Some(Instr.I32Eq)
-        Instr.I32Ne => .Some(Instr.I32Ne)
-        Instr.I32LtS => .Some(Instr.I32GtS)
-        Instr.I32GtS => .Some(Instr.I32LtS)
-        Instr.I32LtU => .Some(Instr.I32GtU)
-        Instr.I32GtU => .Some(Instr.I32LtU)
-        Instr.I32LeS => .Some(Instr.I32GeS)
-        Instr.I32GeS => .Some(Instr.I32LeS)
-        Instr.I32LeU => .Some(Instr.I32GeU)
-        Instr.I32GeU => .Some(Instr.I32LeU)
-        Instr.I64Eq => .Some(Instr.I64Eq)
-        Instr.I64Ne => .Some(Instr.I64Ne)
-        Instr.I64LtS => .Some(Instr.I64GtS)
-        Instr.I64GtS => .Some(Instr.I64LtS)
-        Instr.I64LtU => .Some(Instr.I64GtU)
-        Instr.I64GtU => .Some(Instr.I64LtU)
-        Instr.I64LeS => .Some(Instr.I64GeS)
-        Instr.I64GeS => .Some(Instr.I64LeS)
-        Instr.I64LeU => .Some(Instr.I64GeU)
-        Instr.I64GeU => .Some(Instr.I64LeU)
-        Instr.F32Eq => .Some(Instr.F32Eq)
-        Instr.F32Ne => .Some(Instr.F32Ne)
-        Instr.F32Lt => .Some(Instr.F32Gt)
-        Instr.F32Gt => .Some(Instr.F32Lt)
-        Instr.F32Le => .Some(Instr.F32Ge)
-        Instr.F32Ge => .Some(Instr.F32Le)
-        Instr.F64Eq => .Some(Instr.F64Eq)
-        Instr.F64Ne => .Some(Instr.F64Ne)
-        Instr.F64Lt => .Some(Instr.F64Gt)
-        Instr.F64Gt => .Some(Instr.F64Lt)
-        Instr.F64Le => .Some(Instr.F64Ge)
-        Instr.F64Ge => .Some(Instr.F64Le)
-        _ => .None
+    let r = match op {
+        Instr.I32Eq | Instr.I32Ne | Instr.I64Eq | Instr.I64Ne | Instr.F32Eq | Instr.F32Ne | Instr.F64Eq | Instr.F64Ne => op
+        Instr.I32LtS => Instr.I32GtS
+        Instr.I32GtS => Instr.I32LtS
+        Instr.I32LtU => Instr.I32GtU
+        Instr.I32GtU => Instr.I32LtU
+        Instr.I32LeS => Instr.I32GeS
+        Instr.I32GeS => Instr.I32LeS
+        Instr.I32LeU => Instr.I32GeU
+        Instr.I32GeU => Instr.I32LeU
+        Instr.I64LtS => Instr.I64GtS
+        Instr.I64GtS => Instr.I64LtS
+        Instr.I64LtU => Instr.I64GtU
+        Instr.I64GtU => Instr.I64LtU
+        Instr.I64LeS => Instr.I64GeS
+        Instr.I64GeS => Instr.I64LeS
+        Instr.I64LeU => Instr.I64GeU
+        Instr.I64GeU => Instr.I64LeU
+        Instr.F32Lt => Instr.F32Gt
+        Instr.F32Gt => Instr.F32Lt
+        Instr.F32Le => Instr.F32Ge
+        Instr.F32Ge => Instr.F32Le
+        Instr.F64Lt => Instr.F64Gt
+        Instr.F64Gt => Instr.F64Lt
+        Instr.F64Le => Instr.F64Ge
+        Instr.F64Ge => Instr.F64Le
+        _ => { return .None }
     }
+    .Some(r)
 }
 
 pub fn instr_produces_bool(op: Instr) -> bool {
-    match op {
-        Instr.I32Eqz => true
-        Instr.I32Eq => true
-        Instr.I32Ne => true
-        Instr.I32LtS => true
-        Instr.I32LtU => true
-        Instr.I32GtS => true
-        Instr.I32GtU => true
-        Instr.I32LeS => true
-        Instr.I32LeU => true
-        Instr.I32GeS => true
-        Instr.I32GeU => true
-        Instr.I64Eqz => true
-        Instr.I64Eq => true
-        Instr.I64Ne => true
-        Instr.I64LtS => true
-        Instr.I64LtU => true
-        Instr.I64GtS => true
-        Instr.I64GtU => true
-        Instr.I64LeS => true
-        Instr.I64LeU => true
-        Instr.I64GeS => true
-        Instr.I64GeU => true
-        Instr.F32Eq => true
-        Instr.F32Ne => true
-        Instr.F32Lt => true
-        Instr.F32Gt => true
-        Instr.F32Le => true
-        Instr.F32Ge => true
-        Instr.F64Eq => true
-        Instr.F64Ne => true
-        Instr.F64Lt => true
-        Instr.F64Gt => true
-        Instr.F64Le => true
-        Instr.F64Ge => true
-        Instr.RefIsNull => true
-        _ => false
-    }
+    let b = simple_opcode_byte(op)
+    (b >= 0x45 && b <= 0x66) || (op is Instr.RefIsNull)
 }
 
-// Single pure 0->1 leaf instruction (cannot trap, no side effects, pushes 1 value).
 pub fn is_pure_leaf(op: Instr) -> bool {
-    match op {
-        Instr.I32Const { .. } => true
-        Instr.I64Const { .. } => true
-        Instr.F32Const { .. } => true
-        Instr.F64Const { .. } => true
-        Instr.LocalGet { .. } => true
-        Instr.GlobalGet { .. } => true
-        Instr.MemorySize { .. } => true
-        Instr.TableSize { .. } => true
-        Instr.RefNull { .. } => true
-        Instr.RefFunc { .. } => true
-        _ => false
-    }
+    is_pure_const_or_local(op) || (op is Instr.MemorySize { .. }) || (op is Instr.TableSize { .. })
 }
 
-// Pure 0->1 leaf that also never depends on mutable state (safe to duplicate/reorder past anything).
 pub fn is_pure_const_or_local(op: Instr) -> bool {
     match op {
-        Instr.I32Const { .. } => true
-        Instr.I64Const { .. } => true
-        Instr.F32Const { .. } => true
-        Instr.F64Const { .. } => true
-        Instr.LocalGet { .. } => true
-        Instr.GlobalGet { .. } => true
-        Instr.RefNull { .. } => true
-        Instr.RefFunc { .. } => true
+        Instr.I32Const { .. } | Instr.I64Const { .. } | Instr.F32Const { .. } | Instr.F64Const { .. }
+        | Instr.LocalGet { .. } | Instr.GlobalGet { .. } | Instr.RefNull { .. } | Instr.RefFunc { .. } => true
         _ => false
     }
 }

@@ -29,8 +29,12 @@ priv fn pop_u32_eg(mut v: Vec<u32>) -> u32 {
     v.pop() catch { NotFound {} => NO_INDEX }
 }
 
-priv fn is_eg_ctrl(op: Instr) -> bool {
-    is_control_op(op)
+priv fn eg_add_c32(mut g: AeGraph, v: i32, orig_c: u32) -> u32 {
+    eg_lookup_or_add(mut g, Instr.I32Const { v }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+}
+
+priv fn eg_add_c64(mut g: AeGraph, v: i64, orig_c: u32) -> u32 {
+    eg_lookup_or_add(mut g, Instr.I64Const { v }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
 }
 
 pub fn is_eg_comm(op: Instr) -> bool {
@@ -90,39 +94,7 @@ priv fn eg_op_key(op: Instr) -> u64 {
         Instr.LocalGet { idx } => 0x1000_0000u64 | idx.to_u64()
         Instr.I32Const { v } => 0x2000_0000_0000_0000u64 | v.to_u32().to_u64()
         Instr.I64Const { v } => 0x3000_0000_0000_0000u64 ^ v.to_u64()
-        Instr.I32Add => 1u64
-        Instr.I32Sub => 2u64
-        Instr.I32Mul => 3u64
-        Instr.I32And => 4u64
-        Instr.I32Or => 5u64
-        Instr.I32Xor => 6u64
-        Instr.I32Shl => 7u64
-        Instr.I32ShrS => 8u64
-        Instr.I32ShrU => 9u64
-        Instr.I32Rotl => 10u64
-        Instr.I32Rotr => 11u64
-        Instr.I32Eq => 12u64
-        Instr.I32Ne => 13u64
-        Instr.I32Eqz => 14u64
-        Instr.I64Add => 21u64
-        Instr.I64Sub => 22u64
-        Instr.I64Mul => 23u64
-        Instr.I64And => 24u64
-        Instr.I64Or => 25u64
-        Instr.I64Xor => 26u64
-        Instr.I64Shl => 27u64
-        Instr.I64ShrS => 28u64
-        Instr.I64ShrU => 29u64
-        Instr.I64Rotl => 30u64
-        Instr.I64Rotr => 31u64
-        Instr.I64Eq => 32u64
-        Instr.I64Ne => 33u64
-        Instr.I64Eqz => 34u64
-        Instr.Select => 40u64
-        Instr.I32WrapI64 => 41u64
-        Instr.I64ExtendI32S => 42u64
-        Instr.I64ExtendI32U => 43u64
-        _ => 99u64
+        _ => simple_opcode_byte(op).to_u64()
     }
 }
 
@@ -266,21 +238,20 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
             Instr.I32Sub | Instr.I32Xor | Instr.I32Ne | Instr.I64Ne
             | Instr.I32LtS | Instr.I32LtU | Instr.I32GtS | Instr.I32GtU
             | Instr.I64LtS | Instr.I64LtU | Instr.I64GtS | Instr.I64GtU => {
-                let z = eg_lookup_or_add(mut g, Instr.I32Const { v: 0 }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                let z = eg_add_c32(mut g, 0, orig_c)
                 eg_improve(mut g, eid, z)
             }
             Instr.I32Eq | Instr.I64Eq
             | Instr.I32LeS | Instr.I32LeU | Instr.I32GeS | Instr.I32GeU
             | Instr.I64LeS | Instr.I64LeU | Instr.I64GeS | Instr.I64GeU => {
-                let one = eg_lookup_or_add(mut g, Instr.I32Const { v: 1 }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                let one = eg_add_c32(mut g, 1, orig_c)
                 eg_improve(mut g, eid, one)
             }
-            Instr.I32And | Instr.I32Or => eg_improve(mut g, eid, a)
+            Instr.I32And | Instr.I32Or | Instr.I64And | Instr.I64Or => eg_improve(mut g, eid, a)
             Instr.I64Sub | Instr.I64Xor => {
-                let z = eg_lookup_or_add(mut g, Instr.I64Const { v: 0 }, NO_INDEX, NO_INDEX, NO_INDEX, orig_c, true)
+                let z = eg_add_c64(mut g, 0i64, orig_c)
                 eg_improve(mut g, eid, z)
             }
-            Instr.I64And | Instr.I64Or => eg_improve(mut g, eid, a)
             _ => ()
         }
         return eid
@@ -315,13 +286,13 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
         if an.op == mul_op && bn.op == mul_op {
             if (op is Instr.I32Add) {
                 if eg_split_const_i32(g, an) is .Some((x1, c1)) && eg_split_const_i32(g, bn) is .Some((x2, c2)) && x1 == x2 {
-                    let cs = eg_lookup_or_add(mut g, Instr.I32Const { v: wrap_i32_add(c1, c2) }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let cs = eg_add_c32(mut g, wrap_i32_add(c1, c2), 1)
                     let alt = eg_lookup_or_add(mut g, mul_op, x1, cs, NO_INDEX, orig_c, false)
                     eg_improve(mut g, eid, alt)
                 }
             } else {
                 if eg_split_const_i64(g, an) is .Some((x1, c1)) && eg_split_const_i64(g, bn) is .Some((x2, c2)) && x1 == x2 {
-                    let cs = eg_lookup_or_add(mut g, Instr.I64Const { v: wrap_i64_add(c1, c2) }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let cs = eg_add_c64(mut g, wrap_i64_add(c1, c2), 1)
                     let alt = eg_lookup_or_add(mut g, mul_op, x1, cs, NO_INDEX, orig_c, false)
                     eg_improve(mut g, eid, alt)
                 }
@@ -333,15 +304,13 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
             let sh_nd = if an.op == shl_op && an.a == b { an } else { bn }
             if (op is Instr.I32Add) {
                 if eg_const_i32(g, sh_nd.b) is .Some(k) && k >= 1 && k <= 6 {
-                    let fac = ((1u32 << k.to_u32()) + 1u32).to_i32()
-                    let fc = eg_lookup_or_add(mut g, Instr.I32Const { v: fac }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let fc = eg_add_c32(mut g, ((1u32 << k.to_u32()) + 1u32).to_i32(), 1)
                     let alt = eg_lookup_or_add(mut g, mul_op, sh_nd.a, fc, NO_INDEX, orig_c, false)
                     eg_improve(mut g, eid, alt)
                 }
             } else {
                 if eg_const_i64(g, sh_nd.b) is .Some(k) && k >= 1i64 && k <= 6i64 {
-                    let fac = ((1u64 << k.to_u64()) + 1u64).to_i64()
-                    let fc = eg_lookup_or_add(mut g, Instr.I64Const { v: fac }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let fc = eg_add_c64(mut g, ((1u64 << k.to_u64()) + 1u64).to_i64(), 1)
                     let alt = eg_lookup_or_add(mut g, mul_op, sh_nd.a, fc, NO_INDEX, orig_c, false)
                     eg_improve(mut g, eid, alt)
                 }
@@ -359,13 +328,13 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
         if an.op == and_op && bn.op == and_op {
             if (op is Instr.I32Or) {
                 if eg_split_const_i32(g, an) is .Some((x1, c1)) && eg_split_const_i32(g, bn) is .Some((x2, c2)) && x1 == x2 {
-                    let cm = eg_lookup_or_add(mut g, Instr.I32Const { v: (c1.to_u32() | c2.to_u32()).to_i32() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let cm = eg_add_c32(mut g, (c1.to_u32() | c2.to_u32()).to_i32(), 1)
                     let alt = eg_lookup_or_add(mut g, and_op, x1, cm, NO_INDEX, orig_c, false)
                     eg_improve(mut g, eid, alt)
                 }
             } else {
                 if eg_split_const_i64(g, an) is .Some((x1, c1)) && eg_split_const_i64(g, bn) is .Some((x2, c2)) && x1 == x2 {
-                    let cm = eg_lookup_or_add(mut g, Instr.I64Const { v: (c1.to_u64() | c2.to_u64()).to_i64() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                    let cm = eg_add_c64(mut g, (c1.to_u64() | c2.to_u64()).to_i64(), 1)
                     let alt = eg_lookup_or_add(mut g, and_op, x1, cm, NO_INDEX, orig_c, false)
                     eg_improve(mut g, eid, alt)
                 }
@@ -385,7 +354,7 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
                     let s1 = k1.to_u32() & 31u32
                     let s2 = k2.to_u32() & 31u32
                     if s1 > 0u32 && s2 > 0u32 && s1 + s2 == 32u32 {
-                        let kc = eg_lookup_or_add(mut g, Instr.I32Const { v: s1.to_i32() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                        let kc = eg_add_c32(mut g, s1.to_i32(), 1)
                         let alt = eg_lookup_or_add(mut g, rotl_op, an.a, kc, NO_INDEX, orig_c, false)
                         eg_improve(mut g, eid, alt)
                     }
@@ -395,7 +364,7 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
                     let s1 = k1.to_u64() & 63u64
                     let s2 = k2.to_u64() & 63u64
                     if s1 > 0u64 && s2 > 0u64 && s1 + s2 == 64u64 {
-                        let kc = eg_lookup_or_add(mut g, Instr.I64Const { v: s1.to_i64() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
+                        let kc = eg_add_c64(mut g, s1.to_i64(), 1)
                         let alt = eg_lookup_or_add(mut g, rotl_op, an.a, kc, NO_INDEX, orig_c, false)
                         eg_improve(mut g, eid, alt)
                     }
@@ -464,13 +433,12 @@ priv fn eg_cached_local(g: AeGraph, eid: u32) -> Option<u32> {
 // Iterative (0-recursion, 0-truncation!) extraction of an EId's minimum-cost representative into `out`!
 // Strictly acyclic (`best_cost` decreases at every descent, `node_ops <= 24` enforced at push).
 priv fn eg_extract(g: AeGraph, root: u32, mut out: Vec<Instr>) {
-    let stk_eid: Vec<u32> = [root]
-    let stk_post: Vec<bool> = [false]
-    while !stk_eid.is_empty() {
-        let eid = pop_u32_eg(mut stk_eid)
-        let is_post = stk_post.pop() catch { NotFound {} => false }
+    let stk: Vec<u32> = [root << 1u32]
+    while !stk.is_empty() {
+        let raw = pop_u32_eg(mut stk)
+        let eid = raw >> 1u32
         let nd = g.nodes[eid.to_u64()]
-        if is_post {
+        if (raw & 1u32) != 0u32 {
             out.push(nd.op)
             continue
         }
@@ -484,23 +452,20 @@ priv fn eg_extract(g: AeGraph, root: u32, mut out: Vec<Instr>) {
             out.push(rep.op)
             continue
         }
-        stk_eid.push(rep_id); stk_post.push(true)
-        if rep.c != NO_INDEX { stk_eid.push(rep.c); stk_post.push(false) }
+        stk.push((rep_id << 1u32) | 1u32)
+        if rep.c != NO_INDEX { stk.push(rep.c << 1u32) }
         // Canonical Wasm order for commutative ops: emit non-const LHS first, const RHS second
-        // (preserves `var; const; op` bigrams for Brotli-11 AND downstream loop/peephole matchers!)
         if rep.a != NO_INDEX && rep.b != NO_INDEX && is_eg_comm(rep.op) {
             let a_is_c = (eg_const_i32(g, rep.a) is .Some(_)) || (eg_const_i64(g, rep.a) is .Some(_))
             let b_is_c = (eg_const_i32(g, rep.b) is .Some(_)) || (eg_const_i64(g, rep.b) is .Some(_))
             if a_is_c && !b_is_c {
-                stk_eid.push(rep.a); stk_post.push(false)
-                stk_eid.push(rep.b); stk_post.push(false)
+                stk.push(rep.a << 1u32); stk.push(rep.b << 1u32)
             } else {
-                stk_eid.push(rep.b); stk_post.push(false)
-                stk_eid.push(rep.a); stk_post.push(false)
+                stk.push(rep.b << 1u32); stk.push(rep.a << 1u32)
             }
         } else {
-            if rep.b != NO_INDEX { stk_eid.push(rep.b); stk_post.push(false) }
-            if rep.a != NO_INDEX { stk_eid.push(rep.a); stk_post.push(false) }
+            if rep.b != NO_INDEX { stk.push(rep.b << 1u32) }
+            if rep.a != NO_INDEX { stk.push(rep.a << 1u32) }
         }
     }
 }
@@ -556,7 +521,7 @@ priv fn aegraph_func(mut func: FuncBody, num_params: u32, size_mode: bool) -> bo
             eg_reset_scope(mut g)
         }
 
-        if is_eg_ctrl(op) {
+        if is_control_op(op) {
             eg_flush_stack(g, mut vstack, mut out, mut improved)
             if is_uncond_term(op) {
                 eg_reset_scope(mut g)
@@ -685,10 +650,7 @@ pub fn pass_aegraph(mut m: Module, level: OptLevel) -> bool {
         return false
     }
     let size_mode = level == OptLevel.Os || level == OptLevel.Oz
-    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
-    for i in 0..m.funcs.len() {
-        param_counts.push(m.func_param_count(i))
-    }
+    let param_counts = build_param_counts(m)
     let any_changed = false
     let idx: u64 = 0
     for f in mut m.funcs {

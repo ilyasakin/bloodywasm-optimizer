@@ -818,22 +818,33 @@ test "v17 simd128 opcodes roundtrip and vplan-auto-simd pipeline gating" {
     assert up.len() == raw.len()
     for i in 0..raw.len() { assert up[i] == raw[i] }
 
-    // Pipeline gating: -O3 + relaxed runs vplan-auto-simd before relaxed-simd-fuse; -Oz omits it
+    // Pipeline gating: -O3 + relaxed runs versioned-range-loops after gvn-licm,
+    // vplan-auto-simd before relaxed-simd-fuse, and partial-inlining before inlining; -Oz omits them
     let o3 = opt_options_from_flags(3 | 0x2000)
     let r3 = optimize_wasm(raw, o3)
     assert r3.ok
+    let gvn_pos: i64 = -1
+    let lv_pos: i64 = -1
     let vp_pos: i64 = -1
     let rel_pos: i64 = -1
+    let pinl_pos: i64 = -1
+    let inl_pos: i64 = -1
     for i in 0..r3.report.passes.len() {
         let nm = r3.report.passes[i].name
+        if nm == "gvn-rle-dse-licm" && gvn_pos < 0 { gvn_pos = i.to_i64() }
+        if nm == "versioned-range-loops" && lv_pos < 0 { lv_pos = i.to_i64() }
         if nm == "vplan-auto-simd" && vp_pos < 0 { vp_pos = i.to_i64() }
         if nm == "relaxed-simd-fuse" && rel_pos < 0 { rel_pos = i.to_i64() }
+        if nm == "partial-inlining" && pinl_pos < 0 { pinl_pos = i.to_i64() }
+        if nm == "inlining" && inl_pos < 0 { inl_pos = i.to_i64() }
     }
-    assert vp_pos >= 0 && rel_pos > vp_pos
+    assert gvn_pos >= 0 && lv_pos > gvn_pos && vp_pos > lv_pos && rel_pos > vp_pos
+    assert pinl_pos > rel_pos && inl_pos > pinl_pos
 
     let rz = optimize_wasm(raw, opt_options_from_flags(5))
     assert rz.ok
     for i in 0..rz.report.passes.len() {
-        assert rz.report.passes[i].name != "vplan-auto-simd"
+        let nm = rz.report.passes[i].name
+        assert nm != "vplan-auto-simd" && nm != "versioned-range-loops" && nm != "partial-inlining"
     }
 }

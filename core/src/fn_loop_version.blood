@@ -1,0 +1,522 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v18.0 Weapon 1: Versioned Invariant-Range Loop Guarding +
+// `i64 -> i32` Narrowing + Trap-Free 4x ILP Unrolling (`fn_loop_version.blood`)
+// Pure Blood (`caps: []`, 0 `unsafe`, iterative O(N), zero recursion).
+//
+// 100% SOUND EVEN WITHOUT `-tnh`!
+// Targets hot innermost countdown loops (e.g. `bloodquake #384 L3668` 55.9% CPU
+// & `L3550`, `blooddoom`, `bloodpsx`) containing loop-invariant upper-bound
+// `br_if` guards:
+//   1. Bitwise-masked: `((expr & inv_mask) + inv_base) >=_u inv_len`
+//      -> safe iff `inv_mask <=_u inv_len && inv_base <_u (inv_len - inv_mask)`
+//   2. `load8_u`/`load16_u` OR-combined: `(load{8,16}_u(...) | inv_hi) >=_u inv_len`
+//      -> safe iff `(inv_hi | {255,65535}) <_u inv_len`
+//   3. Monotonic linear SCEV: `iv {>_u, >=_u} inv_max` (with `iv += S` after check)
+//      -> safe iff `iv + (cnt - 1) * S` doesn't wrap AND `{<=_u, <_u} inv_max`
+// ============================================================================
+
+@derive(Copy)
+priv struct LvGuard {
+    kind: u32    // 1=masked(inv_mask, inv_base, inv_len), 2=load_or(inv_hi, max_v, inv_len), 3=scev(iv, step, inv_max)
+    is64: bool
+    a: u32
+    b: u32
+    c: u32
+    extra: u32   // Type 1: mask_pc; Type 3: is_ge (1 if ge_u else 0)
+    ext_pc: u64
+    and_pc: u64
+    base_pc: u64
+    add_pc: u64
+    tee_pc: u64
+}
+
+priv fn lv_skip_one_val(code: Vec<Instr>, min_pc: u64, end_excl: u64, at: ArityTables) -> u64 {
+    let need: i32 = 1
+    let q = end_excl
+    while q > min_pc && need > 0 {
+        q -= 1
+        let op = code[q]
+        if is_control_op(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+            || instr_writes_memory(op) || (op is Instr.LocalSet { .. }) || (op is Instr.GlobalSet { .. })
+        {
+            return NO_INDEX.to_u64()
+        }
+        if fast_stack_delta(op, at) is .Some((pops, pushes)) {
+            let pi = pops.to_i32()
+            let pu = pushes.to_i32()
+            if need < pu { return NO_INDEX.to_u64() }
+            need = need - pu + pi
+        } else {
+            return NO_INDEX.to_u64()
+        }
+    }
+    if need == 0 { q } else { NO_INDEX.to_u64() }
+}
+
+priv fn lv_emit_cnt_cmp(mut out: Vec<Instr>, cnt_l: u32, is64: bool, val: i64, t32: u32, t64: u32) {
+    if is64 { push_lget_i64c_tag(mut out, cnt_l, val, t64) }
+    else { push_lget_i32c_tag(mut out, cnt_l, val.to_i32(), t32) }
+}
+
+priv fn lv_emit_cnt_sub_latch(mut out: Vec<Instr>, cnt_l: u32, is64: bool, step: i64, min_rem: i64) {
+    if is64 {
+        push_lget_i64c_tag(mut out, cnt_l, step, 13u32)
+        push_ltee(mut out, cnt_l)
+        push_i64c_tag(mut out, min_rem, if min_rem == 0i64 { 20u32 } else { 18u32 })
+    } else {
+        push_lget_i32c_tag(mut out, cnt_l, step.to_i32(), 1u32)
+        push_ltee(mut out, cnt_l)
+        push_i32c_tag(mut out, min_rem.to_i32(), if min_rem == 0i64 { 6u32 } else { 9u32 })
+    }
+    push_brif(mut out, 0)
+}
+
+// Soundly check if local `loc` is dead at `exit_pc` (i.e. zero `LocalGet loc` reachable after `exit_pc`,
+// or immediately overwritten before any read on straight-line path!).
+priv fn lv_local_dead_after(code: Vec<Instr>, exit_pc: u64, loc: u32) -> bool {
+    let n = code.len()
+    let p = exit_pc
+    let depth: u32 = 0
+    while p < n {
+        let op = code[p]
+        if eq_lget(op, loc) { return false }
+        if depth == 0 && (eq_lset(op, loc) || eq_ltee(op, loc)) { return true }
+        if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. }) {
+            depth += 1
+        } else if (op is Instr.End) && depth > 0 {
+            depth -= 1
+        }
+        p += 1
+    }
+    true
+}
+
+// Walk up `up_levels` enclosing blocks from `le` to locate the exact `End` PC jumped to by `br tail_br_d`!
+priv fn lv_branch_target_end(code: Vec<Instr>, le: u64, up_levels: u32) -> u64 {
+    let n = code.len()
+    let rem = up_levels
+    let p = le + 1
+    let inner: u32 = 0
+    while p < n && rem > 0 {
+        let op = code[p]
+        if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. }) {
+            inner += 1
+        } else if op is Instr.End {
+            if inner > 0 { inner -= 1 } else { rem -= 1 }
+        }
+        p += 1
+    }
+    p
+}
+
+priv fn version_range_loops_func(mut func: FuncBody, num_params: u32, at: ArityTables) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 24 || n > 12000 { return false }
+    let has_loop = for k in 0..n { if code[k] is Instr.Loop { .. } { break true } } else { false }
+    if !has_loop { return false }
+
+    let total_locals = num_params + func.locals.len().to_u32()
+    let tl = total_locals.to_u64()
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 160)
+    let new_br_tables: Vec<Vec<u32>> = []
+
+    // Minimal hoisted scratch buffers (only 6 Vecs total -> minimal drop pads!)
+    let wr_cnt = vec_u32(tl, 0u32)
+    let lin_info = vec_u32(tl, 0u32) // bits 0..30 = step, bit 31 = is64
+    let lin_pc = vec_u64(tl, 0u64)
+    let op_fl = vec_u8(120, 0u8)     // bit 0 = del, bit 1 = tee_to_set
+    let guards: Vec<LvGuard> = []
+    let fast_body: Vec<Instr> = []
+
+    let tmp_i32_l: u32 = NO_INDEX
+    let tmp_i64_l: u32 = NO_INDEX
+    let changed = false
+    let i: u64 = 0
+
+    while i < n {
+        let matched = false
+        // Idempotency guard: skip fallback loops right after `Else` OR `br D; end` (unwrapped `else`!)
+        let is_fallback = (i >= 1 && (code[i - 1] is Instr.Else))
+            || (i >= 2 && (code[i - 1] is Instr.End) && (code[i - 2] is Instr.Br { .. }))
+        if !is_fallback && eq_empty_blk(code[i], 1u32) && bmap.match_end[i] != NO_INDEX {
+            let le = bmap.match_end[i].to_u64()
+            let blen = le - i
+            if blen >= 18 && blen <= 116 {
+                // 1. Parse countdown latch + optional trailing `br D (D >= 1)` right before `End`!
+                let tail_br_d: u32 = NO_INDEX
+                let br0_pc: u64 = 0
+                if eq_brif(code[le - 1], 0) {
+                    br0_pc = le - 1
+                } else if le >= i + 10 && code[le - 1] is Instr.Br { depth: td } && td >= 1u32 && eq_brif(code[le - 2], 0) {
+                    tail_br_d = td; br0_pc = le - 2
+                }
+                let cnt_l: u32 = NO_INDEX
+                let cnt_is64 = false
+                let latch_s: u64 = 0
+                if br0_pc > i + 10 {
+                    let is_i64_nz = br0_pc >= i + 7 && (
+                        ((code[br0_pc - 1] is Instr.I64Ne) && eq_i64c(code[br0_pc - 2], 0i64))
+                        || ((code[br0_pc - 1] is Instr.I32Eqz) && (code[br0_pc - 2] is Instr.I64Eqz))
+                    )
+                    if is_i64_nz {
+                        let cl = vp_match_cnt_dec(code, br0_pc - 2, true)
+                        if cl != NO_INDEX { cnt_l = cl; cnt_is64 = true; latch_s = br0_pc - 6 }
+                    } else if br0_pc >= i + 7 && (code[br0_pc - 1] is Instr.I32Ne) && eq_i32c(code[br0_pc - 2], 0) {
+                        let cl = vp_match_cnt_dec(code, br0_pc - 2, false)
+                        if cl != NO_INDEX { cnt_l = cl; latch_s = br0_pc - 6 }
+                    } else if br0_pc >= i + 5 {
+                        let cl = vp_match_cnt_dec(code, br0_pc, false)
+                        if cl != NO_INDEX { cnt_l = cl; latch_s = br0_pc - 4 }
+                    }
+                }
+
+                // 2. Verify innermost straight-line body (only `BrIf D >= 1` control ops; no calls/cnt writes!)
+                let body_s = i + 1
+                let body_e = latch_s
+                let body_ok = cnt_l != NO_INDEX && body_e > body_s + 6 && body_e - body_s <= 112
+                let n_brifs: u32 = 0
+                if body_ok {
+                    for u in 0..tl { wr_cnt[u] = 0u32; lin_info[u] = 0u32; lin_pc[u] = 0u64 }
+                    for p in body_s..body_e {
+                        let op = code[p]
+                        if op is Instr.BrIf { depth } {
+                            if depth == 0 { body_ok = false; break }
+                            n_brifs += 1
+                            continue
+                        }
+                        if is_control_op(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+                            || (op is Instr.MemoryGrow { .. }) || (op is Instr.MemoryCopy { .. })
+                            || (op is Instr.MemoryFill { .. }) || (op is Instr.GlobalSet { .. })
+                        {
+                            body_ok = false; break
+                        }
+                        match op {
+                            Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                                if idx == cnt_l { body_ok = false; break }
+                                if idx.to_u64() < tl {
+                                    let u = idx.to_u64()
+                                    wr_cnt[u] += 1u32
+                                    if (op is Instr.LocalSet { .. }) && p >= body_s + 3 && eq_lget(code[p - 3], idx) {
+                                        if (code[p - 1] is Instr.I64Add) && code[p - 2] is Instr.I64Const { v: sv } && sv > 0 && sv <= 64 {
+                                            lin_info[u] = sv.to_u32() | 0x8000_0000u32; lin_pc[u] = p
+                                        } else if (code[p - 1] is Instr.I32Add) && code[p - 2] is Instr.I32Const { v: sv } && sv > 0 && sv <= 64 {
+                                            lin_info[u] = sv.to_u32(); lin_pc[u] = p
+                                        }
+                                    }
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+
+                // 3. Classify EVERY `br_if D` (`1 <= n_brifs <= 6`) into Guard Type 1 / 2 / 3!
+                if body_ok && n_brifs >= 1 && n_brifs <= 6 {
+                    let bsz = body_e - body_s
+                    for k in 0..bsz { op_fl[k] = 0u8 }
+                    guards.clear()
+
+                    let all_proven = for p in body_s..body_e {
+                        if !(code[p] is Instr.BrIf { .. }) { continue }
+                        let proved = false
+                        // Guard Type 3 (Monotonic linear SCEV): `get iv; get inv_max; (gt_u|ge_u); br_if D`
+                        if p >= body_s + 3
+                            && code[p - 3] is Instr.LocalGet { idx: iv } && iv.to_u64() < tl
+                            && code[p - 2] is Instr.LocalGet { idx: imax } && imax.to_u64() < tl
+                            && wr_cnt[iv.to_u64()] == 1u32 && (lin_info[iv.to_u64()] & 0x7FFF_FFFFu32) > 0u32
+                            && lin_pc[iv.to_u64()] > p
+                            && wr_cnt[imax.to_u64()] == 0u32
+                        {
+                            let is64 = (lin_info[iv.to_u64()] & 0x8000_0000u32) != 0u32
+                            let cmp = code[p - 1]
+                            let is_gt = if is64 { cmp is Instr.I64GtU } else { cmp is Instr.I32GtU }
+                            let is_ge = if is64 { cmp is Instr.I64GeU } else { cmp is Instr.I32GeU }
+                            if is_gt || is_ge {
+                                guards.push(LvGuard {
+                                    kind: 3u32, is64, a: iv, b: lin_info[iv.to_u64()] & 0x7FFF_FFFFu32, c: imax,
+                                    extra: if is_ge { 1u32 } else { 0u32 },
+                                    ext_pc: 0, and_pc: 0, base_pc: 0, add_pc: 0, tee_pc: 0,
+                                })
+                                for q in (p - 3)..(p + 1) { op_fl[q - body_s] = op_fl[q - body_s] | 1u8 }
+                                proved = true
+                            }
+                        }
+
+                        // Guard Type 1 & Type 2 (ending in `tee t; get inv_len; ge_u; br_if D`)
+                        if !proved && p >= body_s + 5
+                            && code[p - 3] is Instr.LocalTee { .. }
+                            && code[p - 2] is Instr.LocalGet { idx: ilen } && ilen.to_u64() < tl && wr_cnt[ilen.to_u64()] == 0u32
+                            && ((code[p - 1] is Instr.I64GeU) || (code[p - 1] is Instr.I32GeU))
+                        {
+                            let is64 = code[p - 1] is Instr.I64GeU
+                            let val_pc = p - 4
+                            let tee_pc = p - 3
+
+                            // Guard Type 1: `... and; get inv_base; add; tee t; get inv_len; ge_u; br_if D`
+                            let is_add = if is64 { code[val_pc] is Instr.I64Add } else { code[val_pc] is Instr.I32Add }
+                            if val_pc >= body_s + 3 && is_add
+                                && code[val_pc - 1] is Instr.LocalGet { idx: ibase }
+                                && ibase.to_u64() < tl && wr_cnt[ibase.to_u64()] == 0u32
+                            {
+                                let and_pc = val_pc - 2
+                                let is_and = if is64 { code[and_pc] is Instr.I64And } else { code[and_pc] is Instr.I32And }
+                                if is_and && and_pc > body_s {
+                                    let imask: u32 = NO_INDEX
+                                    let mask_pc: u64 = 0
+                                    let ext_pc: u64 = 0
+                                    if code[and_pc - 1] is Instr.LocalGet { idx: ml } && ml.to_u64() < tl && wr_cnt[ml.to_u64()] == 0u32 {
+                                        imask = ml; mask_pc = and_pc - 1
+                                    } else {
+                                        let op2_s = lv_skip_one_val(code, body_s, and_pc, at)
+                                        if op2_s != NO_INDEX.to_u64() && op2_s > body_s
+                                            && code[op2_s - 1] is Instr.LocalGet { idx: ml }
+                                            && ml.to_u64() < tl && wr_cnt[ml.to_u64()] == 0u32
+                                        {
+                                            imask = ml; mask_pc = op2_s - 1
+                                            if is64 && ((code[and_pc - 1] is Instr.I64ExtendI32S) || (code[and_pc - 1] is Instr.I64ExtendI32U)) {
+                                                ext_pc = and_pc - 1
+                                            }
+                                        }
+                                    }
+                                    if imask != NO_INDEX {
+                                        guards.push(LvGuard {
+                                            kind: 1u32, is64, a: imask, b: ibase, c: ilen,
+                                            extra: mask_pc.to_u32(), ext_pc, and_pc,
+                                            base_pc: val_pc - 1, add_pc: val_pc, tee_pc,
+                                        })
+                                        op_fl[tee_pc - body_s] = op_fl[tee_pc - body_s] | 2u8
+                                        for q in (p - 2)..(p + 1) { op_fl[q - body_s] = op_fl[q - body_s] | 1u8 }
+                                        proved = true
+                                    }
+                                }
+                            }
+
+                            // Guard Type 2: `<load8_u|load16_u>; get inv_hi; or; tee t; get inv_len; ge_u; br_if D`
+                            let is_or = if is64 { code[val_pc] is Instr.I64Or } else { code[val_pc] is Instr.I32Or }
+                            if !proved && val_pc >= body_s + 2 && is_or
+                                && code[val_pc - 1] is Instr.LocalGet { idx: ihi }
+                                && ihi.to_u64() < tl && wr_cnt[ihi.to_u64()] == 0u32
+                            {
+                                let ld = code[val_pc - 2]
+                                let max_v: u32 = if is64 {
+                                    if ld is Instr.I64Load8U { .. } { 255u32 }
+                                    else if ld is Instr.I64Load16U { .. } { 65535u32 }
+                                    else { 0u32 }
+                                } else {
+                                    if ld is Instr.I32Load8U { .. } { 255u32 }
+                                    else if ld is Instr.I32Load16U { .. } { 65535u32 }
+                                    else { 0u32 }
+                                }
+                                if max_v > 0u32 {
+                                    guards.push(LvGuard {
+                                        kind: 2u32, is64, a: ihi, b: max_v, c: ilen, extra: 0u32,
+                                        ext_pc: 0, and_pc: 0, base_pc: 0, add_pc: 0, tee_pc: 0,
+                                    })
+                                    op_fl[tee_pc - body_s] = op_fl[tee_pc - body_s] | 2u8
+                                    for q in (p - 2)..(p + 1) { op_fl[q - body_s] = op_fl[q - body_s] | 1u8 }
+                                    proved = true
+                                }
+                            }
+                        }
+
+                        if !proved { break false }
+                    } else { true }
+
+                    // 4. Build trap-free `fast_body` (+ bit-exact `i64->i32` narrowing on Type 1!)
+                    if all_proven && !guards.is_empty() {
+                        let exit_pc = if tail_br_d != NO_INDEX {
+                            lv_branch_target_end(code, le, tail_br_d)
+                        } else {
+                            le + 1
+                        }
+                        let nar_idx: u64 = NO_INDEX.to_u64()
+                        let nar_tl: u32 = NO_INDEX
+                        for g in 0..guards.len() {
+                            let gd = guards[g]
+                            if gd.kind == 1u32 && gd.is64 && gd.ext_pc > 0 && gd.tee_pc > 0 {
+                                if code[gd.tee_pc] is Instr.LocalTee { idx: tl_id }
+                                    && tl_id.to_u64() < tl && wr_cnt[tl_id.to_u64()] == 1u32
+                                    && lv_local_dead_after(code, exit_pc, tl_id)
+                                {
+                                    let all_wrap = for p in body_s..body_e {
+                                        if (op_fl[p - body_s] & 1u8) == 0 && eq_lget(code[p], tl_id) {
+                                            if p + 1 >= body_e || !(code[p + 1] is Instr.I32WrapI64) { break false }
+                                        }
+                                    } else { true }
+                                    if all_wrap { nar_idx = g; nar_tl = tl_id; break }
+                                }
+                            }
+                        }
+
+                        let nar_m32: u32 = NO_INDEX
+                        let nar_b32: u32 = NO_INDEX
+                        let nar_t32: u32 = NO_INDEX
+                        if nar_idx != NO_INDEX.to_u64() {
+                            let nl = num_params + func.locals.len().to_u32()
+                            nar_m32 = nl; nar_b32 = nl + 1; nar_t32 = nl + 2
+                            func.locals.push(ValType.I32); func.locals.push(ValType.I32); func.locals.push(ValType.I32)
+                        }
+
+                        fast_body.clear()
+                        let p = body_s
+                        while p < body_e {
+                            let rel = p - body_s
+                            let fl = op_fl[rel]
+                            if (fl & 1u8) != 0 { p += 1; continue }
+                            if nar_idx != NO_INDEX.to_u64() {
+                                let ng = guards[nar_idx]
+                                if p == ng.extra.to_u64() { push_lget(mut fast_body, nar_m32); p += 1; continue }
+                                if p == ng.ext_pc { p += 1; continue }
+                                if p == ng.and_pc { push_tag(mut fast_body, 2u32); p += 1; continue }
+                                if p == ng.base_pc { push_lget(mut fast_body, nar_b32); p += 1; continue }
+                                if p == ng.add_pc { push_tag(mut fast_body, 0u32); p += 1; continue }
+                                if p == ng.tee_pc { push_lset(mut fast_body, nar_t32); p += 1; continue }
+                                if eq_lget(code[p], nar_tl) && p + 1 < body_e && (code[p + 1] is Instr.I32WrapI64) {
+                                    push_lget(mut fast_body, nar_t32); p += 2; continue
+                                }
+                            }
+                            if (fl & 2u8) != 0 && code[p] is Instr.LocalTee { idx: tl_id } {
+                                push_lset(mut fast_body, tl_id); p += 1; continue
+                            }
+                            fast_body.push(code[p])
+                            p += 1
+                        }
+
+                        // 5. Emit ONE combined pre-loop safety predicate `all_safe` -> `if { fast } else { orig }`!
+                        lv_emit_cnt_cmp(mut out, cnt_l, cnt_is64, 0i64, 6u32, 20u32)
+                        lv_emit_cnt_cmp(mut out, cnt_l, cnt_is64, 0x0010_0000i64, 8u32, 17u32)
+                        push_tag(mut out, 2u32)
+
+                        for g in 0..guards.len() {
+                            let gd = guards[g]
+                            if gd.kind == 1u32 {
+                                push_lget2(mut out, gd.a, gd.c)
+                                push_tag(mut out, if gd.is64 { 17u32 } else { 8u32 })
+                                push_lget(mut out, gd.b)
+                                push_lget2(mut out, gd.c, gd.a)
+                                push_tag2(mut out, if gd.is64 { 13u32 } else { 1u32 }, if gd.is64 { 16u32 } else { 7u32 })
+                                push_tag2(mut out, 2u32, 2u32)
+                            } else if gd.kind == 2u32 {
+                                push_lget(mut out, gd.a)
+                                if gd.is64 { push_i64c_tag(mut out, gd.b.to_i64(), 32u32) }
+                                else { push_i32c_tag(mut out, gd.b.to_i32(), 3u32) }
+                                push_lget_tag(mut out, gd.c, if gd.is64 { 16u32 } else { 7u32 })
+                                push_tag(mut out, 2u32)
+                            } else {
+                                let tl_s = if gd.is64 {
+                                    if tmp_i64_l == NO_INDEX {
+                                        tmp_i64_l = num_params + func.locals.len().to_u32()
+                                        func.locals.push(ValType.I64)
+                                    }
+                                    tmp_i64_l
+                                } else {
+                                    if tmp_i32_l == NO_INDEX {
+                                        tmp_i32_l = num_params + func.locals.len().to_u32()
+                                        func.locals.push(ValType.I32)
+                                    }
+                                    tmp_i32_l
+                                }
+                                push_lget(mut out, gd.a)
+                                push_lget(mut out, cnt_l)
+                                if gd.is64 && !cnt_is64 { push_tag(mut out, 33u32) }
+                                else if !gd.is64 && cnt_is64 { push_tag(mut out, 11u32) }
+                                if gd.is64 {
+                                    push_i64c_tag(mut out, 1i64, 13u32)
+                                    if gd.b > 1u32 { push_i64c_tag(mut out, gd.b.to_i64(), 34u32) }
+                                    push_tag(mut out, 12u32)
+                                    push_ltee(mut out, tl_s)
+                                    push_lget_tag(mut out, gd.a, 18u32)
+                                    push_lget2(mut out, tl_s, gd.c)
+                                    push_tag(mut out, if gd.extra != 0u32 { 16u32 } else { 17u32 })
+                                } else {
+                                    push_i32c_tag(mut out, 1, 1u32)
+                                    if gd.b > 1u32 { push_i32c_tag(mut out, gd.b.to_i32(), 22u32) }
+                                    push_tag(mut out, 0u32)
+                                    push_ltee(mut out, tl_s)
+                                    push_lget_tag(mut out, gd.a, 9u32)
+                                    push_lget2(mut out, tl_s, gd.c)
+                                    push_tag(mut out, if gd.extra != 0u32 { 7u32 } else { 8u32 })
+                                }
+                                push_tag2(mut out, 2u32, 2u32)
+                            }
+                        }
+
+                        // Emit `if (all_safe) { [nar_preheader]; fast_4x + rem_1x; [br tail] } else { orig (+1) } end`
+                        push_ctrl(mut out, 2u32)
+                        if nar_idx != NO_INDEX.to_u64() {
+                            let ng = guards[nar_idx]
+                            push_lget_tag(mut out, ng.a, 11u32); push_lset(mut out, nar_m32)
+                            push_lget_tag(mut out, ng.b, 11u32); push_lset(mut out, nar_b32)
+                        }
+                        if fast_body.len() <= 68 {
+                            lv_emit_cnt_cmp(mut out, cnt_l, cnt_is64, 4i64, 9u32, 18u32)
+                            push_ctrl2(mut out, 2u32, 1u32)
+                            for _ in 0u32..4u32 {
+                                for q in 0..fast_body.len() { out.push(fast_body[q]) }
+                            }
+                            lv_emit_cnt_sub_latch(mut out, cnt_l, cnt_is64, 4i64, 4i64)
+                            push_ctrl2(mut out, 4u32, 4u32)
+                            lv_emit_cnt_cmp(mut out, cnt_l, cnt_is64, 0i64, 6u32, 20u32)
+                            push_ctrl2(mut out, 2u32, 1u32)
+                            for q in 0..fast_body.len() { out.push(fast_body[q]) }
+                            lv_emit_cnt_sub_latch(mut out, cnt_l, cnt_is64, 1i64, 0i64)
+                            push_ctrl2(mut out, 4u32, 4u32)
+                        } else {
+                            push_ctrl(mut out, 1u32)
+                            for q in 0..fast_body.len() { out.push(fast_body[q]) }
+                            lv_emit_cnt_sub_latch(mut out, cnt_l, cnt_is64, 1i64, 0i64)
+                            push_ctrl(mut out, 4u32)
+                        }
+                        if tail_br_d != NO_INDEX {
+                            push_br(mut out, tail_br_d)
+                        }
+                        push_ctrl(mut out, 3u32)
+                        emit_slice_inc_br_by_nd(code, i, le + 1, 0, 1, mut out, func.br_tables, mut new_br_tables)
+                        push_ctrl(mut out, 4u32)
+
+                        changed = true
+                        matched = true
+                        i = le + 1
+                    }
+                }
+            }
+        }
+        if !matched {
+            let op = code[i]
+            if op is Instr.BrTable { table_idx, default_depth } {
+                push_br_table_copy(mut out, mut new_br_tables, func.br_tables, table_idx, default_depth)
+            } else {
+                out.push(op)
+            }
+            i += 1
+        }
+    }
+
+    if changed {
+        func.code = move out
+        func.br_tables = move new_br_tables
+    }
+    changed
+}
+
+pub fn pass_versioned_range_loops(mut m: Module, level: OptLevel, tnh: bool) -> bool {
+    let _ = tnh
+    if level != OptLevel.O3 {
+        return false
+    }
+    let at = build_arity_tables(m)
+    let param_counts = build_param_counts(m)
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        if version_range_loops_func(mut f, param_counts[idx], at) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

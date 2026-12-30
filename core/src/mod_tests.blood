@@ -1954,3 +1954,123 @@ test "mod v17 mega-func extracted hot loop preserves canonical Block-Loop shape 
     let ok = try { let _ = decode_module(enc)?; true } catch { DecodeError { .. } => false }
     assert ok
 }
+
+test "mod v18 partial inlining splits cold else path preserving dirty param and enables O3 inline" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32, ValType.I32], results: [ValType.I32] }) // 0: (bus, addr) -> i32
+    m.memories.push(Limits { min: 1, max: .None })
+
+    // func 0: fast/slow accessor with leading Block(Empty), dirty param 1 (`local.tee 1`),
+    // tiny fast RAM branch (<= 15 ops) and huge cold slow branch (>= 70 ops)!
+    let f0_code: Vec<Instr> = [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 0x1FFF_FFFF }, Instr.I32And, Instr.LocalTee { idx: 1 },
+        Instr.I32Const { v: 0x7F_FFFF }, Instr.I32LeU,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+            // Fast path: 5 ops
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Add, Instr.I32Load { align: 2, offset: 0 },
+        Instr.Else,
+    ]
+    // Huge cold path (>= 70 ops)
+    f0_code.push(Instr.LocalGet { idx: 1 })
+    for k in 1..26i32 {
+        f0_code.push(Instr.I32Const { v: k }); f0_code.push(Instr.I32Xor)
+        f0_code.push(Instr.I32Const { v: 3 }); f0_code.push(Instr.I32Add)
+    }
+    f0_code.push(Instr.End)
+    f0_code.push(Instr.Return)
+    f0_code.push(Instr.End)
+    f0_code.push(Instr.Unreachable)
+    f0_code.push(Instr.End)
+    let f0 = make_func(0, [], move f0_code)
+    f0.pgo_id = 77
+    m.funcs.push(move f0)
+
+    // func 1: hot loop caller calling func 0 twice!
+    m.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.Call { func_idx: 0 },
+            Instr.LocalTee { idx: 1 },
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.Call { func_idx: 0 },
+            Instr.LocalTee { idx: 1 },
+            Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 1 }, Instr.End
+    ]))
+    m.exports.push(ExportEntry { name: "run", kind: ExportKind.Func, index: 1 })
+
+    // Must NOT fire in -Oz
+    assert !pass_partial_inlining(mut m, OptLevel.Oz)
+    let orig_len = m.funcs[0].code.len()
+    assert pass_partial_inlining(mut m, OptLevel.O3)
+    // Cloned slow helper at index 2; func 0 shrunk drastically & kept pgo_id == 77!
+    assert m.funcs.len() == 3
+    assert m.funcs[0].pgo_id == 77
+    assert m.funcs[0].code.len() < orig_len / 2
+    // Saved dirty param 1 into a fresh local before `local.tee 1`!
+    assert m.funcs[0].locals.len() == 1
+    // 100% idempotent on second call!
+    assert !pass_partial_inlining(mut m, OptLevel.O3)
+    // Downstream -O3 inlining now inlines shrunk func 0 directly into func 1!
+    assert pass_inlining(mut m, OptLevel.O3)
+    let enc = encode_module(m)
+    assert (try { let _ = decode_module(enc)?; true } catch { DecodeError { .. } => false })
+}
+
+test "mod v18 partial inlining rejects side-effecting prefix and cancels balanced rc retain-release pair" {
+    // Part A (NEGATIVE): side-effecting store in prefix MUST block partial inlining!
+    let m1 = empty_test_module()
+    m1.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] })
+    m1.memories.push(Limits { min: 1, max: .None })
+    let bad: Vec<Instr> = [
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I32 } },
+            Instr.I32Const { v: 1 },
+        Instr.Else,
+    ]
+    bad.push(Instr.LocalGet { idx: 0 })
+    for k in 1..25i32 { bad.push(Instr.I32Const { v: k }); bad.push(Instr.I32Add); bad.push(Instr.I32Const { v: 1 }); bad.push(Instr.I32Xor) }
+    bad.push(Instr.End); bad.push(Instr.End)
+    m1.funcs.push(make_func(0, [], move bad))
+    m1.funcs.push(make_func(0, [], [
+        Instr.Loop { bt: BlockType.Empty }, Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 }, Instr.BrIf { depth: 0 }, Instr.End,
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+    m1.exports.push(ExportEntry { name: "go", kind: ExportKind.Func, index: 1 })
+    assert !pass_partial_inlining(mut m1, OptLevel.O3)
+
+    // Part B (Weapon 3b): balanced RC retain/release pair around pure read-only ops is elided!
+    let m2 = empty_test_module()
+    m2.types.push(FuncType { params: [ValType.I32], results: [] })           // 0: (p) -> ()
+    m2.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 1: (p) -> i32
+    m2.memories.push(Limits { min: 1, max: .None })
+    // func 0: guarded retain(p): if (p != 0) [p] = [p] + 1
+    m2.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.If { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 0 }, Instr.I32Load { align: 2, offset: 0 },
+            Instr.I32Const { v: 1 }, Instr.I32Add, Instr.I32Store { align: 2, offset: 0 },
+        Instr.End, Instr.End
+    ]))
+    // func 1: guarded release(p): if (p != 0) [p] = [p] - 1
+    m2.funcs.push(make_func(0, [], [
+        Instr.LocalGet { idx: 0 }, Instr.If { bt: BlockType.Empty },
+            Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 0 }, Instr.I32Load { align: 2, offset: 0 },
+            Instr.I32Const { v: 1 }, Instr.I32Sub, Instr.I32Store { align: 2, offset: 0 },
+        Instr.End, Instr.End
+    ]))
+    // func 2: retain(p); x = [p+4] + 1; release(p); return x
+    m2.funcs.push(make_func(1, [ValType.I32], [
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Load { align: 2, offset: 4 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 0 }, Instr.Call { func_idx: 1 },
+        Instr.LocalGet { idx: 1 }, Instr.End
+    ]))
+    m2.exports.push(ExportEntry { name: "read_rc", kind: ExportKind.Func, index: 2 })
+
+    assert pass_partial_inlining(mut m2, OptLevel.O3)
+    // Both retain & release calls MUST be eliminated from func 2!
+    let calls: u32 = 0
+    for pc in 0..m2.funcs[2].code.len() { if m2.funcs[2].code[pc] is Instr.Call { .. } { calls += 1 } }
+    assert calls == 0
+}

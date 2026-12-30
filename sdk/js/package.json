@@ -1,7 +1,7 @@
 {
   "name": "bloodywasm-optimizer",
   "version": "2.0.0",
-  "description": "Zero-dependency ESM + TypeScript SDK, ~1.3 KB pure-JS .bwasm unpacker & npx CLI for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer, automatic VPlan SIMD128 vectorizer & columnar wire codec (3.97x Auto-SIMD geomean & 9/9 raw sweep -281.0 KB, -13.4% .bwasm Brotli-11 smaller than Binaryen wasm-opt, 7.8x faster, with General SLP, Relaxed SIMD FMA, MemorySSA & Zero-Import BPGO v2 Auto-PGO).",
+  "description": "Zero-dependency ESM + TypeScript SDK, ~1.3 KB pure-JS .bwasm unpacker & npx CLI for bloodywasm-optimizer — a pure-Blood (caps: []), zero-unsafe, zero-import WebAssembly binary optimizer, automatic VPlan SIMD128 vectorizer & columnar wire codec (4.33x Auto-SIMD geomean, 9/9 raw sweep -281.8 KB, -13.4% .bwasm Brotli-11 smaller than Binaryen wasm-opt, 8.7x faster, with Partial Inlining, 4x Versioned Loop Unroll, General SLP, Relaxed SIMD FMA & Zero-Import BPGO v2 Auto-PGO).",
   "author": "İlyas Akın <ashnwor@gmail.com>",
   "homepage": "https://ilyasakin.dev/bloodywasm-optimizer/",
   "repository": {

@@ -133,8 +133,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
         let np = num_params.to_u64()
         let all_ones: u64 = 0xFFFF_FFFF_FFFF_FFFF
 
-        let loop_w: Vec<u64> = Vec.with_capacity<u64>(n * 4)
-        for _ in 0..(n * 4) { loop_w.push(0) }
+        let loop_w = vec_u64(n * 4, 0)
         let open_is_loop1: Vec<bool> = []
         let open_loop_pcs: Vec<u64> = []
         for i in 0..n {
@@ -614,8 +613,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
 
             let loop_in: Vec<u64> = []
             if has_any_loop {
-                loop_in = Vec.with_capacity<u64>(n * 2)
-                for _ in 0..(n * 2) { loop_in.push(0) }
+                loop_in = vec_u64(n * 2, 0)
             }
 
             let action = vec_u8(n, 0)
@@ -1208,6 +1206,8 @@ priv fn push_pure_sets_into_if(mut func: FuncBody, num_params: u32, at: ArityTab
 
     let bmap = compute_block_map(code)
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let set_buf: Vec<Instr> = []
+    let cond_buf: Vec<Instr> = []
     let changed = false
     let i: u64 = 0
     while i < n {
@@ -1262,8 +1262,7 @@ priv fn push_pure_sets_into_if(mut func: FuncBody, num_params: u32, at: ArityTab
                         if rneed == 0 && rsteps >= 2 {
                             let set_len = cond_s - rhs_s
                             let cond_len = out.len() - cond_s
-                            let set_buf: Vec<Instr> = Vec.with_capacity<Instr>(set_len)
-                            let cond_buf: Vec<Instr> = Vec.with_capacity<Instr>(cond_len)
+                            set_buf.clear(); cond_buf.clear()
                             for p in rhs_s..cond_s { set_buf.push(out[p]) }
                             for p in cond_s..out.len() { cond_buf.push(out[p]) }
                             for _ in 0..(set_len + cond_len) { let _ = pop_l(mut out) }

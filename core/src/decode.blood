@@ -638,6 +638,10 @@ priv fn decode_const_expr_into(mut c: Cursor, data: Vec<u8>, mut ops: Vec<Instr>
             ops.push(Instr.End)
             return ()
         }
+        if (byte >= 0x6A && byte <= 0x6C) || (byte >= 0x7C && byte <= 0x7E) {
+            ops.push(decode_simple_op(byte))
+            continue
+        }
         let op = match byte {
             0x23 => Instr.GlobalGet { idx: c.read_u32_leb(data)? }
             0x41 => Instr.I32Const { v: c.read_i32_leb(data)? }
@@ -646,12 +650,6 @@ priv fn decode_const_expr_into(mut c: Cursor, data: Vec<u8>, mut ops: Vec<Instr>
             0x44 => Instr.F64Const { bits: c.read_f64_bits(data)? }
             0xD0 => Instr.RefNull { rt: decode_reftype(c.read_u8(data)?)? }
             0xD2 => Instr.RefFunc { func_idx: c.read_u32_leb(data)? }
-            0x6A => Instr.I32Add
-            0x6B => Instr.I32Sub
-            0x6C => Instr.I32Mul
-            0x7C => Instr.I64Add
-            0x7D => Instr.I64Sub
-            0x7E => Instr.I64Mul
             _ => fail dec_err(15)
         }
         ops.push(op)

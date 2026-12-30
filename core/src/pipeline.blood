@@ -147,6 +147,8 @@ priv enum PassId {
     RelaxedSimd
     MegaSplit
     VplanSimd
+    PartialInline
+    LoopVersion
 }
 
 priv struct PipeState {
@@ -197,8 +199,10 @@ priv fn pass_id_name(id: PassId, is_post: bool) -> str {
         PassId.RelaxedSimd => 36
         PassId.MegaSplit => 37
         PassId.VplanSimd => 38
+        PassId.PartialInline => 39
+        PassId.LoopVersion => 40
     }
-    let tbl = "strip-custom|simplify-globals|module-dce|gufa-global-effects|devirt-rodata-ipsccp|ip-souper-global-scalarize|tail-recursion-elim|sret-scalarize|traps-never-happen|vacuum-dce-tnh|escape-sra|mem2reg|vacuum-dce|souper-dataflow|aegraph|precompute-peephole|simplify-control-flow|simplify-locals|bce-fusion|loop-sroa-simd|gvn-rle-dse-licm|tree-slp-vectorize|coalesce-reorder-locals|dedup-types|dae|hot-cold-split|inlining|inlining-post-devirt|icf|cross-func-outlining|tail-call-opt|memory-packing|reorder-funcs-globals|wire-cluster|wire-align-canon|pgo-instrument|relaxed-simd-fuse|mega-func-decompose|vplan-auto-simd"
+    let tbl = "strip-custom|simplify-globals|module-dce|gufa-global-effects|devirt-rodata-ipsccp|ip-souper-global-scalarize|tail-recursion-elim|sret-scalarize|traps-never-happen|vacuum-dce-tnh|escape-sra|mem2reg|vacuum-dce|souper-dataflow|aegraph|precompute-peephole|simplify-control-flow|simplify-locals|bce-fusion|loop-sroa-simd|gvn-rle-dse-licm|tree-slp-vectorize|coalesce-reorder-locals|dedup-types|dae|hot-cold-split|inlining|inlining-post-devirt|icf|cross-func-outlining|tail-call-opt|memory-packing|reorder-funcs-globals|wire-cluster|wire-align-canon|pgo-instrument|relaxed-simd-fuse|mega-func-decompose|vplan-auto-simd|partial-inlining|versioned-range-loops"
     let base = pipe_token_str(tbl, idx)
     if is_post { "$base-post" } else { base }
 }
@@ -269,6 +273,8 @@ priv fn exec_pass(
         PassId.RelaxedSimd => pass_relaxed_simd_fuse(mut m, lvl)
         PassId.MegaSplit => pass_mega_func_decompose(mut m, lvl)
         PassId.VplanSimd => pass_vplan_auto_simd(mut m, lvl, opts.traps_never_happen)
+        PassId.PartialInline => pass_partial_inlining(mut m, lvl)
+        PassId.LoopVersion => pass_versioned_range_loops(mut m, lvl, opts.traps_never_happen)
     }
     let before = st.cur_bytes
     if ch {
@@ -324,6 +330,9 @@ priv fn run_func_round(
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.BceFusion, is_post)
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.LoopSroa, is_post)
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.GvnLicm, is_post)
+        if lvl == OptLevel.O3 {
+            let _ = exec_pass(mut m, opts, pgo, mut st, PassId.LoopVersion, is_post)
+        }
         if speed_mode {
             let _ = exec_pass(mut m, opts, pgo, mut st, PassId.TreeSlp, is_post)
             let _ = exec_pass(mut m, opts, pgo, mut st, PassId.VplanSimd, is_post)
@@ -376,14 +385,18 @@ priv fn run_one_iteration(
     // 3. Interprocedural optimizations (-O2, -O3, -Os, -Oz): DAE, Hot-Cold Splitting (-O2/-O3), Inlining, Post-cleanup, ICF, Outlining, Tail-Call
     let ch_dae = exec_pass(mut m, opts, pgo, mut st, PassId.Dae, false)
     let ch_mega = false
+    let ch_pinl = false
     if speed_mode {
         if lvl == OptLevel.O3 {
             ch_mega = exec_pass(mut m, opts, pgo, mut st, PassId.MegaSplit, false)
         }
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.HotCold, false)
+        if lvl == OptLevel.O3 {
+            ch_pinl = exec_pass(mut m, opts, pgo, mut st, PassId.PartialInline, false)
+        }
     }
     let ch_inl = exec_pass(mut m, opts, pgo, mut st, PassId.Inline, false)
-    let inlined_or_dae = ch_dae || ch_inl || ch_mega
+    let inlined_or_dae = ch_dae || ch_inl || ch_mega || ch_pinl
 
     if inlined_or_dae && heavy_round {
         if exec_pass(mut m, opts, pgo, mut st, PassId.Devirt, true) && lvl == OptLevel.O3 {

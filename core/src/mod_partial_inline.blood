@@ -1,0 +1,361 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v18.0 Weapon 2 & 3b:
+//   - Partial Inlining / Fast-Path Splitting (GCC `ipa-split` / LLVM `PartialInliner`)
+//   - Static Balanced RC (`retain`/`release`) Pair Elision (Ullrich & de Moura IFL '19)
+// Pure Blood (caps: []), Zero Unsafe, Zero Recursion, 100% Deterministic & Sound (-O3 ONLY).
+// ============================================================================
+
+priv fn pinl_prefix_is_side_effect_free(op: Instr) -> bool {
+    if instr_writes_memory(op) { return false }
+    match op {
+        Instr.Call { .. } | Instr.CallIndirect { .. }
+        | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. }
+        | Instr.GlobalSet { .. } | Instr.MemoryGrow { .. }
+        | Instr.TableSet { .. } | Instr.TableGrow { .. }
+        | Instr.TableFill { .. } | Instr.TableCopy { .. } | Instr.TableInit { .. }
+        | Instr.DataDrop { .. } | Instr.ElemDrop { .. }
+        | Instr.Loop { .. } => false
+        _ => true
+    }
+}
+
+priv fn pinl_span_has_loop(code: Vec<Instr>, s: u64, e: u64) -> bool {
+    for pc in s..e {
+        if code[pc] is Instr.Loop { .. } { return true }
+    }
+    false
+}
+
+// Match an internal `(param i32) -> ()` RC retain (`inc=true`) or release (`inc=false`) helper.
+// Returns `(ok, is64, has_null_guard, offset)`.
+priv fn match_rc_helper(m: Module, di: u64, is_retain: bool) -> (bool, bool, bool, u32) {
+    let f = m.funcs[di]
+    let tidx = f.type_idx.to_u64()
+    if tidx >= m.types.len() { return (false, false, false, 0u32) }
+    let ft = m.types[tidx]
+    if ft.params.len() != 1 || ft.params[0] != ValType.I32 || !ft.results.is_empty() {
+        return (false, false, false, 0u32)
+    }
+    let code = f.code
+    let clen = code.len()
+    if clen < 6 || clen > 48 { return (false, false, false, 0u32) }
+
+    let has_null_guard = false
+    let ld_off: u32 = NO_INDEX
+    let st_off: u32 = NO_INDEX
+    let is64 = false
+    let saw_delta = false
+    let saw_zero_chk = false
+    let calls: u32 = 0
+
+    for pc in 0..clen {
+        let op = code[pc]
+        let (mb, _, moff) = memarg_opcode_info(op)
+        if mb == 0x28u8 || mb == 0x29u8 {
+            if pc > 0 && eq_lget(code[pc - 1], 0u32) && ld_off == NO_INDEX { ld_off = moff; is64 = mb == 0x29u8 }
+            continue
+        }
+        if mb == 0x36u8 || mb == 0x37u8 {
+            if (mb == 0x37u8) == is64 && st_off == NO_INDEX { st_off = moff }
+            continue
+        }
+        let sb = simple_opcode_byte(op)
+        if sb == 0x6Au8 || sb == 0x6Bu8 {
+            if pc > 0 && (eq_i32c(code[pc - 1], if sb == 0x6Au8 && is_retain { 1 } else if sb == 0x6Au8 { -1 } else { 1 })) {
+                if sb == 0x6Au8 || !is_retain { saw_delta = true }
+            }
+            continue
+        }
+        if sb == 0x7Cu8 || sb == 0x7Du8 {
+            if pc > 0 && (code[pc - 1] is Instr.I64Const { v }) {
+                if (sb == 0x7Cu8 && ((is_retain && v == 1) || (!is_retain && v == -1))) || (sb == 0x7Du8 && !is_retain && v == 1) {
+                    saw_delta = true
+                }
+            }
+            continue
+        }
+        if sb == 0x45u8 || sb == 0x50u8 || sb == 0x4Cu8 || sb == 0x4Du8 || sb == 0x57u8 || sb == 0x58u8 {
+            if pc > 0 && eq_lget(code[pc - 1], 0u32) { has_null_guard = true } else if !is_retain { saw_zero_chk = true }
+            continue
+        }
+        match op {
+            Instr.Loop { .. } | Instr.CallIndirect { .. } | Instr.ReturnCall { .. }
+            | Instr.ReturnCallIndirect { .. } | Instr.GlobalSet { .. } | Instr.MemoryGrow { .. } => {
+                return (false, false, false, 0u32)
+            }
+            Instr.Call { .. } => {
+                calls += 1
+                if is_retain || calls > 1 { return (false, false, false, 0u32) }
+            }
+            Instr.If { .. } => { if pc > 0 && eq_lget(code[pc - 1], 0u32) { has_null_guard = true } }
+            _ => ()
+        }
+    }
+    let ok = ld_off != NO_INDEX && st_off == ld_off && saw_delta && (is_retain || calls == 0 || saw_zero_chk)
+    (ok, is64, has_null_guard, ld_off)
+}
+
+// Weapon 3b: Cancel balanced `local.get $p; call $retain; <pure/ro ops>; local.get $p; call $release`
+priv fn run_rc_pair_elision(mut m: Module) -> bool {
+    let n_funcs = m.funcs.len()
+    if n_funcs < 3 { return false }
+    let num_imp = m.num_imported_funcs()
+
+    let ret_f: Vec<u32> = []
+    let ret_key: Vec<u64> = [] // (has_guard << 33) | (is64 << 32) | off
+    let rel_f: Vec<u32> = []
+    let rel_key: Vec<u64> = []
+
+    for di in 0..n_funcs {
+        let fidx = num_imp + di.to_u32()
+        let (ok1, is64_1, hg1, off1) = match_rc_helper(m, di, true)
+        if ok1 {
+            ret_f.push(fidx)
+            ret_key.push(((if hg1 { 1u64 } else { 0u64 }) << 33) | ((if is64_1 { 1u64 } else { 0u64 }) << 32) | off1.to_u64())
+        } else {
+            let (ok2, is64_2, hg2, off2) = match_rc_helper(m, di, false)
+            if ok2 {
+                rel_f.push(fidx)
+                rel_key.push(((if hg2 { 1u64 } else { 0u64 }) << 33) | ((if is64_2 { 1u64 } else { 0u64 }) << 32) | off2.to_u64())
+            }
+        }
+    }
+    if ret_f.is_empty() || rel_f.is_empty() { return false }
+
+    let any_ch = false
+    for fi in 0..n_funcs {
+        let code = m.funcs[fi].code
+        let clen = code.len()
+        if clen < 5 { continue }
+        let del = mod_vec_bool(clen, false)
+        let fch = false
+        let pc: u64 = 0
+        while pc + 4 < clen {
+            if code[pc] is Instr.LocalGet { idx: ploc } {
+                if code[pc + 1] is Instr.Call { func_idx: c1 } {
+                    let r_i: u64 = NO_SPAN
+                    for ri in 0..ret_f.len() { if ret_f[ri] == c1 { r_i = ri; break } }
+                    if r_i != NO_SPAN {
+                        let rk = ret_key[r_i]
+                        let need_deref = ((rk >> 33) & 1u64) == 0u64
+                        let want_off = (rk & 0xFFFF_FFFFu64).to_u32()
+                        let saw_deref = false
+                        let lim = if pc + 28 < clen { pc + 28 } else { clen - 1 }
+                        let q = pc + 2
+                        let matched_q: u64 = NO_SPAN
+                        while q + 1 < lim {
+                            if eq_lget(code[q], ploc) {
+                                if code[q + 1] is Instr.Call { func_idx: c2 } {
+                                    let pair_ok = for li in 0..rel_f.len() {
+                                        if rel_f[li] == c2 && (rel_key[li] & 0x1_FFFF_FFFFu64) == (rk & 0x1_FFFF_FFFFu64) {
+                                            break true
+                                        }
+                                    } else { false }
+                                    if pair_ok && (!need_deref || saw_deref) {
+                                        matched_q = q
+                                    }
+                                    break
+                                }
+                                let (mb, _, moff) = memarg_opcode_info(code[q + 1])
+                                if mb != 0xFFu8 && mb <= 0x35u8 && moff == want_off { saw_deref = true }
+                            }
+                            let mop = code[q]
+                            if !pinl_prefix_is_side_effect_free(mop) || (mop is Instr.Block { .. })
+                                || (mop is Instr.If { .. }) || (mop is Instr.Else) || (mop is Instr.End)
+                                || (mop is Instr.Br { .. }) || (mop is Instr.BrIf { .. }) || (mop is Instr.BrTable { .. })
+                                || (mop is Instr.Return) || (mop is Instr.Unreachable)
+                            {
+                                break
+                            }
+                            match mop {
+                                Instr.LocalSet { idx } | Instr.LocalTee { idx } => { if idx == ploc { break } }
+                                _ => ()
+                            }
+                            q += 1
+                        }
+                        if matched_q != NO_SPAN {
+                            del[pc] = true; del[pc + 1] = true
+                            del[matched_q] = true; del[matched_q + 1] = true
+                            fch = true
+                            pc = matched_q + 2
+                            continue
+                        }
+                    }
+                }
+            }
+            pc += 1
+        }
+        if fch {
+            let nc: Vec<Instr> = Vec.with_capacity<Instr>(clen)
+            for k in 0..clen { if !del[k] { nc.push(code[k]) } }
+            m.funcs[fi].code = move nc
+            any_ch = true
+        }
+    }
+    any_ch
+}
+
+// Weapon 2: Partial Inlining / Fast-Path Splitting (`GCC ipa-split` / `LLVM PartialInliner`).
+// Clones `F` verbatim as `$F_slow` (exact same signature!) and replaces `F`'s huge cold
+// `else` (or `then`) arm with `local.get orig_params...; call $F_slow; return`!
+pub fn pass_partial_inlining(mut m: Module, level: OptLevel) -> bool {
+    if level != OptLevel.O3 { return false }
+    let n_funcs = m.funcs.len()
+    if n_funcs <= 1 { return false }
+
+    let any_ch = run_rc_pair_elision(mut m)
+    let num_imp = m.num_imported_funcs()
+    let in_loop = mod_vec_bool(n_funcs, false)
+    let calls_self = mod_vec_bool(n_funcs, false)
+    let loop_stk: Vec<bool> = []
+
+    for fi in 0..n_funcs {
+        let code = m.funcs[fi].code
+        let self_idx = num_imp + fi.to_u32()
+        loop_stk.clear()
+        let ld: u32 = 0
+        for pc in 0..code.len() {
+            match code[pc] {
+                Instr.Block { .. } | Instr.If { .. } => loop_stk.push(false)
+                Instr.Loop { .. } => { loop_stk.push(true); ld += 1 }
+                Instr.End => {
+                    if !loop_stk.is_empty() {
+                        let wl = loop_stk.pop() catch { NotFound {} => false }
+                        if wl && ld > 0 { ld -= 1 }
+                    }
+                }
+                Instr.Call { func_idx } | Instr.ReturnCall { func_idx } => {
+                    if func_idx == self_idx { calls_self[fi] = true }
+                    if ld > 0 && func_idx >= num_imp {
+                        let di = (func_idx - num_imp).to_u64()
+                        if di < n_funcs { in_loop[di] = true }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    let max_splits: u32 = if n_funcs > 700 { 8 } else { 16 }
+    let splits: u32 = 0
+
+    for di in 0..n_funcs {
+        if splits >= max_splits { break }
+        if !in_loop[di] || calls_self[di] { continue }
+        let clen = m.funcs[di].code.len()
+        if clen < 75 || clen > 700 { continue }
+        let tidx = m.funcs[di].type_idx.to_u64()
+        if tidx >= m.types.len() { continue }
+        let n_params = m.types[tidx].params.len()
+        if n_params > 6 { continue }
+
+        let code = m.funcs[di].code
+        // Allow 0..16 leading Block(Empty) panic/trap landing-pad shells (like bloodpsx #36!)
+        let lead: u64 = 0
+        while lead < 16 && lead < clen && eq_empty_blk(code[lead], 0u32) { lead += 1 }
+
+        // Scan side-effect-free prologue for a top-level fast/slow `If..Else..End`
+        let lim = if lead + 48 < clen { lead + 48 } else { clen }
+        let d: u32 = 0
+        let found_if: u64 = NO_SPAN
+        let found_else: u64 = NO_SPAN
+        let found_end: u64 = NO_SPAN
+        let cold_is_else = true
+        let param_dirty = mod_vec_bool(n_params, false)
+
+        for pc in lead..lim {
+            let op = code[pc]
+            if !pinl_prefix_is_side_effect_free(op) { break }
+            if d == 0 {
+                if op is Instr.If { bt } {
+                    if !(bt is BlockType.TypeIdx { .. }) {
+                        // Find matching Else & End
+                        let id: u32 = 1
+                        let epc: u64 = NO_SPAN
+                        let endpc: u64 = NO_SPAN
+                        for k in (pc + 1)..clen {
+                            match code[k] {
+                                Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => id += 1
+                                Instr.Else => { if id == 1 { epc = k } }
+                                Instr.End => {
+                                    id -= 1
+                                    if id == 0 { endpc = k; break }
+                                }
+                                _ => ()
+                            }
+                        }
+                        if epc != NO_SPAN && endpc != NO_SPAN {
+                            let then_len = epc - (pc + 1)
+                            let else_len = endpc - (epc + 1)
+                            if then_len <= 65 && else_len >= 60 && !pinl_span_has_loop(code, pc + 1, epc)
+                                && clen - else_len + n_params + 4 <= 135
+                            {
+                                found_if = pc; found_else = epc; found_end = endpc; cold_is_else = true
+                                break
+                            }
+                            if else_len <= 65 && then_len >= 60 && !pinl_span_has_loop(code, epc + 1, endpc)
+                                && clen - then_len + n_params + 4 <= 135
+                            {
+                                found_if = pc; found_else = epc; found_end = endpc; cold_is_else = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            match op {
+                Instr.Block { .. } | Instr.If { .. } => d += 1
+                Instr.End => { if d == 0 { break }; d -= 1 }
+                Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                    let u = idx.to_u64()
+                    if u < n_params { param_dirty[u] = true }
+                }
+                _ => ()
+            }
+        }
+        if found_if == NO_SPAN { continue }
+
+        // Clone original function verbatim as `$F_slow` (100% sound, exact same signature & trap pads!)
+        let slow_body = clone_func_body(m.funcs[di])
+        let old_code = slow_body.code.clone()
+        slow_body.pgo_id = NO_INDEX
+        let slow_idx = num_imp + m.funcs.len().to_u32()
+        m.funcs.push(move slow_body)
+
+        // Save any parameter written in the prologue so `$F_slow` receives exact original args
+        let new_locals = m.funcs[di].locals.clone()
+        let orig_param_loc = mod_vec_u32(n_params, 0u32)
+        let prefix_saves: Vec<Instr> = []
+        for p in 0..n_params {
+            if param_dirty[p] {
+                let sv = n_params.to_u32() + new_locals.len().to_u32()
+                new_locals.push(m.types[tidx].params[p])
+                orig_param_loc[p] = sv
+                push_lget(mut prefix_saves, p.to_u32())
+                push_lset(mut prefix_saves, sv)
+            } else {
+                orig_param_loc[p] = p.to_u32()
+            }
+        }
+
+        let cold_s = if cold_is_else { found_else + 1 } else { found_if + 1 }
+        let cold_e = if cold_is_else { found_end } else { found_else }
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen - (cold_e - cold_s) + prefix_saves.len() + n_params + 4)
+        for k in 0..prefix_saves.len() { new_code.push(prefix_saves[k]) }
+        for pc in 0..cold_s { new_code.push(old_code[pc]) }
+        for p in 0..n_params { push_lget(mut new_code, orig_param_loc[p]) }
+        push_call(mut new_code, slow_idx)
+        new_code.push(Instr.Return)
+        for pc in cold_e..clen { new_code.push(old_code[pc]) }
+
+        // Preserve `m.funcs[di].pgo_id` untouched!
+        m.funcs[di].locals = move new_locals
+        m.funcs[di].code = move new_code
+        splits += 1
+        any_ch = true
+    }
+
+    any_ch
+}

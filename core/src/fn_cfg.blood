@@ -1027,6 +1027,7 @@ priv fn cfg_if_to_select(
     }
     let bmap = compute_block_map(code)
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 16)
+    let cond_buf: Vec<Instr> = []
     let changed = false
     let bb_start: u64 = 0
     let i: u64 = 0
@@ -1102,7 +1103,7 @@ priv fn cfg_if_to_select(
             }
             if ok {
                 let cond_len = out.len() - cond_start
-                let cond_buf: Vec<Instr> = Vec.with_capacity<Instr>(cond_len)
+                cond_buf.clear()
                 for c in cond_start..out.len() { cond_buf.push(out[c]) }
                 for _ in 0..cond_len { let _ = pop_c(mut out) }
                 for p in a_s..a_e { out.push(code[p]) }

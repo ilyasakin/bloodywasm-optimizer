@@ -382,7 +382,7 @@ priv fn inline_eligibility_tier(
             if info.non_trap_calls == 0 && info.n_locals <= 6 && info.instr_count <= 145 && call_count <= 200 {
                 return 1
             }
-            if info.non_trap_calls == 1 && info.all_non_trap_calls_nested && info.has_mem_write && !info.has_loop_or_indirect && info.n_locals <= 6 && info.instr_count <= 82 && call_count <= 200 {
+            if info.non_trap_calls == 1 && info.all_non_trap_calls_nested && !info.has_loop_or_indirect && info.n_locals <= 8 && info.instr_count <= 135 && call_count <= 200 {
                 return 1
             }
         }

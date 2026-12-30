@@ -7,22 +7,25 @@ namespace bloodywasm_opt
 // Compact packed-Vec implementation (7 flat Vecs, helper push_* only).
 // ============================================================================
 
-priv fn mega_mark_locals(code: Vec<Instr>, s: u64, e: u64, writes: bool, mut bits: Vec<bool>) {
-    let n = bits.len()
+// Bitflags per local in `flags: Vec<u8>` (replaces 6 separate Vec<bool> allocs/drops -> ~3 KB smaller Wasm!):
+//   bit 0 (1): rd_in, bit 1 (2): wr_in, bit 2 (4): def_in,
+//   bit 3 (8): live_after, bit 4 (16): live_in_ext, bit 5 (32): killed
+priv fn mega_mark_bits(code: Vec<Instr>, s: u64, e: u64, writes: bool, bit: u8, mut flags: Vec<u8>) {
+    let n = flags.len()
     for pc in s..e {
         let u = match code[pc] {
             Instr.LocalGet { idx } => if !writes { idx.to_u64() } else { n }
             Instr.LocalSet { idx } | Instr.LocalTee { idx } => if writes { idx.to_u64() } else { n }
             _ => n
         }
-        if u < n { bits[u] = true }
+        if u < n { flags[u] = flags[u] | bit }
     }
 }
 
-// Straight-line def-before-read scan (`kill_mode=false` for entry def-init, `true` for post-ke kill)
-priv fn mega_straight_defs(code: Vec<Instr>, start: u64, end: u64, total_locs: u64) -> Vec<bool> {
-    let def_v = mod_vec_bool(total_locs, false)
-    let rd_v = mod_vec_bool(total_locs, false)
+priv fn mega_straight_defs_bit(code: Vec<Instr>, start: u64, end: u64, def_bit: u8, mut flags: Vec<u8>) {
+    let n = flags.len()
+    let seen_bit: u8 = 64u8
+    for i in 0..n { flags[i] = flags[i] & (~seen_bit) }
     let pc = start
     while pc < end {
         match code[pc] {
@@ -30,17 +33,16 @@ priv fn mega_straight_defs(code: Vec<Instr>, start: u64, end: u64, total_locs: u
             | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. } | Instr.Return => break
             Instr.LocalGet { idx } => {
                 let u = idx.to_u64()
-                if u < total_locs && !def_v[u] { rd_v[u] = true }
+                if u < n && (flags[u] & def_bit) == 0u8 { flags[u] = flags[u] | seen_bit }
             }
             Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
                 let u = idx.to_u64()
-                if u < total_locs && !rd_v[u] { def_v[u] = true }
+                if u < n && (flags[u] & seen_bit) == 0u8 { flags[u] = flags[u] | def_bit }
             }
             _ => ()
         }
         pc += 1
     }
-    def_v
 }
 
 priv fn mega_analyze_span(
@@ -62,8 +64,7 @@ priv fn mega_analyze_span(
     let f = m.funcs[fi]
     let code = f.code
     let rel_d: u32 = 0
-    let rd_in = mod_vec_bool(total_locs, false)
-    let wr_in = mod_vec_bool(total_locs, false)
+    let flags = mod_vec_u8(total_locs, 0u8)
 
     for pc in ks..ke {
         match code[pc] {
@@ -78,36 +79,36 @@ priv fn mega_analyze_span(
             }
             Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => return (false, NO_INDEX)
             Instr.GlobalSet { idx } => { if sp_idx != NO_INDEX && idx == sp_idx { return (false, NO_INDEX) } }
-            Instr.LocalGet { idx } => { let u = idx.to_u64(); if u >= total_locs { return (false, NO_INDEX) }; rd_in[u] = true }
-            Instr.LocalSet { idx } | Instr.LocalTee { idx } => { let u = idx.to_u64(); if u >= total_locs { return (false, NO_INDEX) }; wr_in[u] = true }
+            Instr.LocalGet { idx } => { let u = idx.to_u64(); if u >= total_locs { return (false, NO_INDEX) }; flags[u] = flags[u] | 1u8 }
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => { let u = idx.to_u64(); if u >= total_locs { return (false, NO_INDEX) }; flags[u] = flags[u] | 2u8 }
             _ => ()
         }
     }
 
     let hdr = ks
     while hdr < ke && ((code[hdr] is Instr.Block { .. }) || (code[hdr] is Instr.Loop { .. })) { hdr += 1 }
-    let def_in = mega_straight_defs(code, hdr, ke, total_locs)
-    let live_after: Vec<bool> = Vec.with_capacity<bool>(total_locs)
-    let live_in_ext: Vec<bool> = Vec.with_capacity<bool>(total_locs)
-    for l in 0..total_locs { live_after.push(false); live_in_ext.push(l < n_params) }
+    mega_straight_defs_bit(code, hdr, ke, 4u8, mut flags)
+    for l in 0..n_params { if l < total_locs { flags[l] = flags[l] | 16u8 } }
     if !is_tr {
-        mega_mark_locals(code, ke, code.len(), false, mut live_after)
+        mega_mark_bits(code, ke, code.len(), false, 8u8, mut flags)
         if outer_ld > 0 {
-            mega_mark_locals(code, 0, ks, false, mut live_after)
+            mega_mark_bits(code, 0, ks, false, 8u8, mut flags)
         } else {
-            let killed = mega_straight_defs(code, ke, code.len(), total_locs)
-            for l in 0..total_locs { if killed[l] { live_after[l] = false } }
+            mega_straight_defs_bit(code, ke, code.len(), 32u8, mut flags)
+            for l in 0..total_locs { if (flags[l] & 32u8) != 0u8 { flags[l] = flags[l] & (~8u8) } }
         }
     }
-    mega_mark_locals(code, 0, ks, true, mut live_in_ext)
-    if outer_ld > 0 { mega_mark_locals(code, ke, code.len(), true, mut live_in_ext) }
+    mega_mark_bits(code, 0, ks, true, 16u8, mut flags)
+    if outer_ld > 0 { mega_mark_bits(code, ke, code.len(), true, 16u8, mut flags) }
 
     let max_params: u64 = if is_lp { 8 } else { 6 }
     let out_l: u32 = NO_INDEX
     for l in 0..total_locs {
-        if !rd_in[l] && !wr_in[l] { continue }
-        let needs_out = !is_tr && wr_in[l] && live_after[l]
-        let needs_in = !def_in[l] && (live_in_ext[l] || (outer_ld > 0 && wr_in[l]))
+        let fl = flags[l]
+        if (fl & 3u8) == 0u8 { continue }
+        let wr = (fl & 2u8) != 0u8
+        let needs_out = !is_tr && wr && (fl & 8u8) != 0u8
+        let needs_in = (fl & 4u8) == 0u8 && ((fl & 16u8) != 0u8 || (outer_ld > 0 && wr))
         if needs_out {
             if !is_lp || out_l != NO_INDEX { return (false, NO_INDEX) }
             out_l = l.to_u32()
@@ -231,7 +232,7 @@ pub fn pass_mega_func_decompose(mut m: Module, level: OptLevel) -> bool {
         let n_params = m.func_param_count(fi).to_u64()
         let total_locs = n_params + m.funcs[fi].locals.len()
         let is_cold_mega = clen >= 2000 || total_locs >= 48
-        let is_loop_mega = clen >= 3500 || total_locs >= 64
+        let is_loop_mega = clen >= 2500 || total_locs >= 48
         if !is_cold_mega || clen < 64 { continue }
 
         let code = m.funcs[fi].code
@@ -261,7 +262,7 @@ pub fn pass_mega_func_decompose(mut m: Module, level: OptLevel) -> bool {
                         if k == 1u64 && is_loop_mega {
                             let slen = (pc + 1) - s
                             last_lp_s = s; last_lp_e = pc
-                            if slen >= 40 && slen <= 900 {
+                            if slen >= 32 && slen <= 1200 {
                                 c_span.push((s << 32) | (pc + 1))
                                 c_meta.push(1u32 | ((loop_depth & 0xFFu32) << 8))
                                 c_score.push(slen * 4u64)

@@ -28,14 +28,16 @@ priv fn sret_vt_of_mem(mb: u8) -> (ValType, u32) {
     (vt, w)
 }
 
-priv fn store_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32, u32)> {
+priv fn sret_mem_info(op: Instr, f: FuncBody, is_store: bool) -> Option<(ValType, u32, u32, u32, u32)> {
     let (mb, _, offset) = memarg_opcode_info(op)
-    if mb >= 0x36u8 && mb <= 0x3Eu8 {
+    let ok = if is_store { mb >= 0x36u8 && mb <= 0x3Eu8 } else { mb >= 0x28u8 && mb <= 0x35u8 }
+    if ok {
         let (vt, w) = sret_vt_of_mem(mb)
         return .Some((vt, offset, w, 0, 0))
     }
+    let want_sub = if is_store { SIMD_V128_STORE } else { SIMD_V128_LOAD }
     if op is Instr.SimdMem { sub, aux_idx } {
-        if sub == SIMD_V128_STORE && aux_idx.to_u64() < f.simd_mem.len() {
+        if sub == want_sub && aux_idx.to_u64() < f.simd_mem.len() {
             let sm = f.simd_mem[aux_idx.to_u64()]
             return .Some((ValType.V128, sm.offset, 16, sm.align, sm.offset))
         }
@@ -43,20 +45,8 @@ priv fn store_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32,
     .None
 }
 
-priv fn load_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32, u32)> {
-    let (mb, _, offset) = memarg_opcode_info(op)
-    if mb >= 0x28u8 && mb <= 0x35u8 {
-        let (vt, w) = sret_vt_of_mem(mb)
-        return .Some((vt, offset, w, 0, 0))
-    }
-    if op is Instr.SimdMem { sub, aux_idx } {
-        if sub == SIMD_V128_LOAD && aux_idx.to_u64() < f.simd_mem.len() {
-            let sm = f.simd_mem[aux_idx.to_u64()]
-            return .Some((ValType.V128, sm.offset, 16, sm.align, sm.offset))
-        }
-    }
-    .None
-}
+priv fn store_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32, u32)> { sret_mem_info(op, f, true) }
+priv fn load_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32, u32)> { sret_mem_info(op, f, false) }
 
 // Returns `(has_frame, sp_global, sp_local, frame_size)` packed as two `u64`s:
 //   hi = `(has_frame << 32) | sp_global`, lo = `(sp_local << 32) | frame_size`

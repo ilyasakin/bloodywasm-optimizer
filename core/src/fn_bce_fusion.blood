@@ -16,10 +16,6 @@ priv fn pop_i_bf(mut v: Vec<Instr>) -> Instr {
     v.pop() catch { NotFound {} => Instr.Nop }
 }
 
-priv fn is_bf_ctrl(op: Instr) -> bool {
-    is_control_op(op)
-}
-
 // ----------------------------------------------------------------------------
 // Pass 1: RGB+0xFF Alpha Load Fusion (100% sound even on 4 GiB memory!)
 // Matches:
@@ -130,7 +126,7 @@ priv fn find_4x_i64_load8u_chain(
     // with ONLY pure non-memory ops between p0..p3 and NO write to `$p`!
     let i = loop_start + 1
     while i + 16 < loop_end {
-        if is_bf_ctrl(code[i]) { break }
+        if is_control_op(code[i]) { break }
         if code[i] is Instr.LocalGet { idx: ptr_l }
             && eq_mem0(code[i + 1], 1u32)
         {
@@ -253,7 +249,7 @@ priv fn match_4byte_unroll_tail(code: Vec<Instr>, ls: u64, le: u64, ptr_l: u32) 
     // Verify straight-line body `ls+1..body_e` has no control ops and doesn't touch `idx_l`/`end_l`
     for k in (ls + 1)..body_e {
         let op = code[k]
-        if is_bf_ctrl(op) { return .None }
+        if is_control_op(op) { return .None }
         match op {
             Instr.LocalGet { idx } => if idx == idx_l || idx == end_l { return .None }
             Instr.LocalSet { idx } => if idx == idx_l || idx == end_l || idx == ptr_l { return .None }
@@ -320,6 +316,7 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
 
     let out: Vec<Instr> = Vec.with_capacity<Instr>(n + n_loops * 128)
     let new_br_tables: Vec<Vec<u32>> = []
+    let fast_body: Vec<Instr> = []
     let cur_l: u64 = 0
     let pc: u64 = 0
     while pc < n {
@@ -334,8 +331,7 @@ priv fn fuse_4x_i64_load8u_loops(mut func: FuncBody, num_params: u32, mem_always
             let p3 = loops7[lb + 5]
             let ptr_l = loops7[lb + 6].to_u32()
 
-            // Build fused fast path: 16-byte (`2× i64.load`, offset=0 & 8) unrolled loop + 4-byte `i64.load32_u` tail!
-            let fast_body: Vec<Instr> = Vec.with_capacity<Instr>((le - ls) * 4 + 64)
+            fast_body.clear()
             let has_unroll16 = false
             if match_4byte_unroll_tail(code, ls, le, ptr_l) is .Some((idx_l, end_l)) {
                 has_unroll16 = true
@@ -448,7 +444,7 @@ priv fn dominating_bce_func(mut func: FuncBody, num_params: u32) -> bool {
 
     for i in 0..n {
         let op = code[i]
-        if is_bf_ctrl(op) {
+        if is_control_op(op) {
             let is_fwd = (op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })
             if !is_fwd {
                 fact_a.clear()
@@ -549,7 +545,7 @@ priv fn fuse_3x_rgb_i64_load8u_stores(mut func: FuncBody, num_params: u32, at: A
                     st_pc = k
                     break
                 }
-                if is_bf_ctrl(ck) || (ck is Instr.Call { .. }) || (ck is Instr.CallIndirect { .. })
+                if is_control_op(ck) || (ck is Instr.Call { .. }) || (ck is Instr.CallIndirect { .. })
                     || instr_writes_memory(ck)
                     || eq_lset(ck, ptr_l) || eq_ltee(ck, ptr_l)
                 {
@@ -657,8 +653,8 @@ priv fn narrow_extended_locals_func(mut func: FuncBody, num_params: u32) -> bool
     }
 
     // Flat stride-5 `Vec<u32>` per local: [ext_gen, ext_src, or_gen, or_src, or_c_bits]
-    let st5: Vec<u32> = Vec.with_capacity<u32>(tl * 5)
-    for _ in 0..tl { st5.push(0); st5.push(NO_INDEX); st5.push(0); st5.push(NO_INDEX); st5.push(0) }
+    let st5 = vec_u32(tl * 5, 0)
+    for u in 0..tl { st5[u * 5 + 1] = NO_INDEX; st5[u * 5 + 3] = NO_INDEX }
     let active: Vec<u32> = Vec.with_capacity<u32>(16)
     let gen: u32 = 1
 
@@ -668,7 +664,7 @@ priv fn narrow_extended_locals_func(mut func: FuncBody, num_params: u32) -> bool
 
     for i in 0..n {
         let op = code[i]
-        if is_bf_ctrl(op) {
+        if is_control_op(op) {
             if !((op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })) {
                 gen += 1
                 active.clear()
@@ -943,7 +939,7 @@ priv fn fuse_4x_le_word_ops(mut func: FuncBody, num_params: u32, speed_mode: boo
     let i: u64 = 0
     while i < n {
         let op = code[i]
-        if is_bf_ctrl(op) {
+        if is_control_op(op) {
             if !((op is Instr.Block { .. }) || (op is Instr.If { .. }) || (op is Instr.BrIf { .. })) {
                 gen += 1
             }
@@ -1335,7 +1331,7 @@ priv fn collapse_le_unaligned_loads(mut func: FuncBody, num_params: u32) -> bool
             }
         }
 
-        if is_bf_ctrl(op) {
+        if is_control_op(op) {
             if !(op is Instr.Block { .. }) && !(op is Instr.If { .. }) && !(op is Instr.BrIf { .. }) {
                 gen += 1
             }
