@@ -543,7 +543,7 @@ pub fn pass_pgo_instrument(mut m: Module) -> bool {
                 Instr.CallIndirect { table_idx, .. } => {
                     if table_idx == 0 {
                         if icp_cur < n_icp && icp_sites[icp_cur] == ((di << 32) | icp_ord.to_u64()) {
-                            new_code.push(Instr.Call { func_idx: icp_fbase + icp_cur.to_u32() })
+                            push_call(mut new_code, icp_fbase + icp_cur.to_u32())
                             icp_cur += 1
                         }
                         icp_ord += 1
@@ -551,14 +551,14 @@ pub fn pass_pgo_instrument(mut m: Module) -> bool {
                 }
                 Instr.If { .. } => {
                     if br_cur < n_br && br_sites[br_cur] == ((di << 32) | if_ord.to_u64()) {
-                        new_code.push(Instr.Call { func_idx: br_fbase + br_cur.to_u32() })
+                        push_call(mut new_code, br_fbase + br_cur.to_u32())
                         br_cur += 1
                     }
                     if_ord += 1
                 }
                 Instr.BrTable { .. } => {
                     if brt_cur < n_brt && brt_sites[brt_cur] == ((di << 32) | brt_ord.to_u64()) {
-                        new_code.push(Instr.Call { func_idx: brt_fbase + brt_cur.to_u32() })
+                        push_call(mut new_code, brt_fbase + brt_cur.to_u32())
                         brt_cur += 1
                     }
                     brt_ord += 1

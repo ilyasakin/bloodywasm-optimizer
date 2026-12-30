@@ -35,6 +35,7 @@ function printUsage() {
       `  --strip-target-features     Strip target_features custom section\n` +
       `  --optimize-for-wire         Aggressive Brotli/gzip wire-size clustering\n` +
       `  --enable-tail-call          Enable Wasm 2.0 tail-call lowering (return_call)\n` +
+      `  --enable-relaxed-simd       Opt-in Relaxed SIMD FMA & swizzle lowering\n` +
       `  --traps-never-happen, --assume-no-traps\n` +
       `                              Opt-in aggressive speed mode assuming traps never fire\n` +
       `  --pgo-instrument            Emit zero-import Auto-PGO instrumented .wasm\n` +
@@ -66,6 +67,7 @@ function parseArgs(argv) {
     stripTargetFeatures: false,
     optimizeForWire: false,
     enableTailCall: false,
+    enableRelaxedSimd: false,
     trapsNeverHappen: false,
     pgoInstrument: false,
     pgoUsePath: null,
@@ -127,6 +129,9 @@ function parseArgs(argv) {
       opts.hasExplicitOpt = true;
     } else if (a === '--enable-tail-call') {
       opts.enableTailCall = true;
+      opts.hasExplicitOpt = true;
+    } else if (a === '--enable-relaxed-simd') {
+      opts.enableRelaxedSimd = true;
       opts.hasExplicitOpt = true;
     } else if (a === '--traps-never-happen' || a === '--assume-no-traps') {
       opts.trapsNeverHappen = true;
@@ -361,6 +366,7 @@ async function main() {
       stripTargetFeatures: cli.stripTargetFeatures,
       optimizeForWire: cli.optimizeForWire,
       enableTailCall: cli.enableTailCall,
+      enableRelaxedSimd: cli.enableRelaxedSimd,
       trapsNeverHappen: cli.trapsNeverHappen,
       pgoInstrument: cli.pgoInstrument,
       ...(pgoProfileBytes !== undefined ? { pgoProfile: pgoProfileBytes } : {}),

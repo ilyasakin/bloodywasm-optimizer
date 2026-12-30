@@ -289,31 +289,31 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
     // 3. Cancellation & absorption laws:
     //    `(x ^ y) ^ y == x`, `(x + y) - y == x`, `(x - y) + y == x`, `0 - (0 - x) == x`,
     //    `x & (x | y) == x`, `x | (x & y) == x`!
-    if op == Instr.I32Xor || op == Instr.I64Xor {
+    if (op is Instr.I32Xor) || (op is Instr.I64Xor) {
         if an.op == op && (an.a == b || an.b == b) {
             eg_improve(mut g, eid, if an.a == b { an.b } else { an.a })
         } else if bn.op == op && (bn.a == a || bn.b == a) {
             eg_improve(mut g, eid, if bn.a == a { bn.b } else { bn.a })
         }
-    } else if op == Instr.I32Sub || op == Instr.I64Sub {
-        let add_op = if op == Instr.I32Sub { Instr.I32Add } else { Instr.I64Add }
+    } else if (op is Instr.I32Sub) || (op is Instr.I64Sub) {
+        let add_op = if (op is Instr.I32Sub) { Instr.I32Add } else { Instr.I64Add }
         if an.op == add_op && (an.a == b || an.b == b) {
             eg_improve(mut g, eid, if an.a == b { an.b } else { an.a })
         }
         // `0 - (0 - x) == x`
         if bn.op == op {
-            let z0 = if op == Instr.I32Sub { eg_const_i32(g, a) == .Some(0) && eg_const_i32(g, bn.a) == .Some(0) }
+            let z0 = if (op is Instr.I32Sub) { eg_const_i32(g, a) == .Some(0) && eg_const_i32(g, bn.a) == .Some(0) }
                      else { eg_const_i64(g, a) == .Some(0i64) && eg_const_i64(g, bn.a) == .Some(0i64) }
             if z0 { eg_improve(mut g, eid, bn.b) }
         }
-    } else if op == Instr.I32Add || op == Instr.I64Add {
-        let sub_op = if op == Instr.I32Add { Instr.I32Sub } else { Instr.I64Sub }
+    } else if (op is Instr.I32Add) || (op is Instr.I64Add) {
+        let sub_op = if (op is Instr.I32Add) { Instr.I32Sub } else { Instr.I64Sub }
         if an.op == sub_op && an.b == b { eg_improve(mut g, eid, an.a) }
         else if bn.op == sub_op && bn.b == a { eg_improve(mut g, eid, bn.a) }
         // Distributive factoring: `(x * c1) + (x * c2) == x * (c1 + c2)` (order-independent)!
-        let mul_op = if op == Instr.I32Add { Instr.I32Mul } else { Instr.I64Mul }
+        let mul_op = if (op is Instr.I32Add) { Instr.I32Mul } else { Instr.I64Mul }
         if an.op == mul_op && bn.op == mul_op {
-            if op == Instr.I32Add {
+            if (op is Instr.I32Add) {
                 if eg_split_const_i32(g, an) is .Some((x1, c1)) && eg_split_const_i32(g, bn) is .Some((x2, c2)) && x1 == x2 {
                     let cs = eg_lookup_or_add(mut g, Instr.I32Const { v: wrap_i32_add(c1, c2) }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
                     let alt = eg_lookup_or_add(mut g, mul_op, x1, cs, NO_INDEX, orig_c, false)
@@ -328,10 +328,10 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
             }
         }
         // Dual-cost shift-add factoring: `(x << k) + x == x * ((1<<k)+1)` (cost model picks mul in -Oz, shift-add in -O3!)
-        let shl_op = if op == Instr.I32Add { Instr.I32Shl } else { Instr.I64Shl }
+        let shl_op = if (op is Instr.I32Add) { Instr.I32Shl } else { Instr.I64Shl }
         if (an.op == shl_op && an.a == b) || (bn.op == shl_op && bn.a == a) {
             let sh_nd = if an.op == shl_op && an.a == b { an } else { bn }
-            if op == Instr.I32Add {
+            if (op is Instr.I32Add) {
                 if eg_const_i32(g, sh_nd.b) is .Some(k) && k >= 1 && k <= 6 {
                     let fac = ((1u32 << k.to_u32()) + 1u32).to_i32()
                     let fc = eg_lookup_or_add(mut g, Instr.I32Const { v: fac }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
@@ -347,17 +347,17 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
                 }
             }
         }
-    } else if op == Instr.I32And || op == Instr.I64And {
-        let or_op = if op == Instr.I32And { Instr.I32Or } else { Instr.I64Or }
+    } else if (op is Instr.I32And) || (op is Instr.I64And) {
+        let or_op = if (op is Instr.I32And) { Instr.I32Or } else { Instr.I64Or }
         if an.op == or_op && (an.a == b || an.b == b) { eg_improve(mut g, eid, b) }
         else if bn.op == or_op && (bn.a == a || bn.b == a) { eg_improve(mut g, eid, a) }
-    } else if op == Instr.I32Or || op == Instr.I64Or {
-        let and_op = if op == Instr.I32Or { Instr.I32And } else { Instr.I64And }
+    } else if (op is Instr.I32Or) || (op is Instr.I64Or) {
+        let and_op = if (op is Instr.I32Or) { Instr.I32And } else { Instr.I64And }
         if an.op == and_op && (an.a == b || an.b == b) { eg_improve(mut g, eid, b) }
         else if bn.op == and_op && (bn.a == a || bn.b == a) { eg_improve(mut g, eid, a) }
         // Distributive factoring: `(x & m1) | (x & m2) == x & (m1 | m2)` (order-independent)!
         if an.op == and_op && bn.op == and_op {
-            if op == Instr.I32Or {
+            if (op is Instr.I32Or) {
                 if eg_split_const_i32(g, an) is .Some((x1, c1)) && eg_split_const_i32(g, bn) is .Some((x2, c2)) && x1 == x2 {
                     let cm = eg_lookup_or_add(mut g, Instr.I32Const { v: (c1.to_u32() | c2.to_u32()).to_i32() }, NO_INDEX, NO_INDEX, NO_INDEX, 1, true)
                     let alt = eg_lookup_or_add(mut g, and_op, x1, cm, NO_INDEX, orig_c, false)
@@ -372,15 +372,15 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
             }
         }
         // Rotate synthesis across ANY complex subexpression `E`: `(E << k) | (E >>_u (W-k)) == rotl(E, k)`!
-        let shl_op = if op == Instr.I32Or { Instr.I32Shl } else { Instr.I64Shl }
-        let shru_op = if op == Instr.I32Or { Instr.I32ShrU } else { Instr.I64ShrU }
-        let rotl_op = if op == Instr.I32Or { Instr.I32Rotl } else { Instr.I64Rotl }
+        let shl_op = if (op is Instr.I32Or) { Instr.I32Shl } else { Instr.I64Shl }
+        let shru_op = if (op is Instr.I32Or) { Instr.I32ShrU } else { Instr.I64ShrU }
+        let rotl_op = if (op is Instr.I32Or) { Instr.I32Rotl } else { Instr.I64Rotl }
         if (an.op == shl_op && bn.op == shru_op && an.a == bn.a)
             || (an.op == shru_op && bn.op == shl_op && an.a == bn.a)
         {
             let shl_c = if an.op == shl_op { an.b } else { bn.b }
             let shr_c = if an.op == shl_op { bn.b } else { an.b }
-            if op == Instr.I32Or {
+            if (op is Instr.I32Or) {
                 if eg_const_i32(g, shl_c) is .Some(k1) && eg_const_i32(g, shr_c) is .Some(k2) {
                     let s1 = k1.to_u32() & 31u32
                     let s2 = k2.to_u32() & 31u32
@@ -405,7 +405,7 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
     }
 
     // 4. Associative constant reassociation: `(x op c1) op c2 == x op (c1 op c2)` (order-independent!)
-    if op == Instr.I32Add || op == Instr.I32Mul || op == Instr.I32And || op == Instr.I32Or || op == Instr.I32Xor {
+    if (op is Instr.I32Add) || (op is Instr.I32Mul) || (op is Instr.I32And) || (op is Instr.I32Or) || (op is Instr.I32Xor) {
         let cur_nd = g.nodes[eid.to_u64()]
         if eg_split_const_i32(g, cur_nd) is .Some((other_e, c2)) {
             let on = g.nodes[g.nodes[other_e.to_u64()].best_node.to_u64()]
@@ -419,7 +419,7 @@ priv fn eg_add_binary(mut g: AeGraph, op: Instr, a: u32, b: u32) -> u32 {
                 }
             }
         }
-    } else if op == Instr.I64Add || op == Instr.I64Mul || op == Instr.I64And || op == Instr.I64Or || op == Instr.I64Xor {
+    } else if (op is Instr.I64Add) || (op is Instr.I64Mul) || (op is Instr.I64And) || (op is Instr.I64Or) || (op is Instr.I64Xor) {
         let cur_nd = g.nodes[eid.to_u64()]
         if eg_split_const_i64(g, cur_nd) is .Some((other_e, c2)) {
             let on = g.nodes[g.nodes[other_e.to_u64()].best_node.to_u64()]
@@ -610,7 +610,7 @@ priv fn aegraph_func(mut func: FuncBody, num_params: u32, size_mode: bool) -> bo
         }
 
         // Select -> `select(a, a, c) == a` (bounded tree ops <= 24!)
-        if op == Instr.Select && vstack.len() >= 3 {
+        if (op is Instr.Select) && vstack.len() >= 3 {
             let tc = vstack[vstack.len() - 1]
             let tb = vstack[vstack.len() - 2]
             let ta = vstack[vstack.len() - 3]
@@ -661,7 +661,7 @@ priv fn aegraph_func(mut func: FuncBody, num_params: u32, size_mode: bool) -> bo
         }
 
         // Drop of a pure e-graph value -> delete completely!
-        if op == Instr.Drop && !vstack.is_empty() {
+        if (op is Instr.Drop) && !vstack.is_empty() {
             let _ = pop_u32_eg(mut vstack)
             improved = true
             continue

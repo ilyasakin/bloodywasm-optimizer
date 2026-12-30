@@ -419,10 +419,10 @@ pub fn fold_unary_const(c: Instr, op: Instr) -> Option<Instr> {
             }
         }
         Instr.RefNull { .. } => {
-            if op == Instr.RefIsNull { .Some(Instr.I32Const { v: 1 }) } else { .None }
+            if (op is Instr.RefIsNull) { .Some(Instr.I32Const { v: 1 }) } else { .None }
         }
         Instr.RefFunc { .. } => {
-            if op == Instr.RefIsNull { .Some(Instr.I32Const { v: 0 }) } else { .None }
+            if (op is Instr.RefIsNull) { .Some(Instr.I32Const { v: 0 }) } else { .None }
         }
         _ => .None
     }

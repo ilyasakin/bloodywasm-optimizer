@@ -209,18 +209,18 @@ pub fn detect_non_escaping_frame(func: FuncBody, sp_idx: u32, num_params: u32) -
         if is_control_op(op) {
             break
         }
-        if op == (Instr.GlobalGet { idx: sp_idx }) && code[i + 1] is Instr.I32Const { v: raw_k } {
+        if eq_gget(op, sp_idx) && code[i + 1] is Instr.I32Const { v: raw_k } {
             let op2 = code[i + 2]
-            let fsz: i32 = if op2 == Instr.I32Sub {
+            let fsz: i32 = if (op2 is Instr.I32Sub) {
                 raw_k
-            } else if op2 == Instr.I32Add && raw_k < 0 && raw_k != std.i32.MIN {
+            } else if (op2 is Instr.I32Add) && raw_k < 0 && raw_k != std.i32.MIN {
                 wrap_i32_neg(raw_k)
             } else {
                 0
             }
             if fsz > 0 && fsz <= 65536 {
                 if code[i + 3] is Instr.LocalTee { idx } && idx >= num_params
-                    && code[i + 4] == (Instr.GlobalSet { idx: sp_idx })
+                    && eq_gset(code[i + 4], sp_idx)
                 {
                     fl = idx; frame_sz = fsz.to_u32(); writes_sp = true
                     start_pc = i; end_pc = i + 5
@@ -245,10 +245,10 @@ pub fn detect_non_escaping_frame(func: FuncBody, sp_idx: u32, num_params: u32) -
     let p = end_pc
     while p < n {
         let op = code[p]
-        if op == (Instr.LocalSet { idx: fl }) || op == (Instr.LocalTee { idx: fl }) {
+        if eq_lset(op, fl) || eq_ltee(op, fl) {
             return (NO_INDEX, 0u32)
         }
-        if op == (Instr.GlobalGet { idx: sp_idx }) {
+        if eq_gget(op, sp_idx) {
             return (NO_INDEX, 0u32)
         }
         if !writes_sp && ((op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
@@ -256,24 +256,24 @@ pub fn detect_non_escaping_frame(func: FuncBody, sp_idx: u32, num_params: u32) -
         {
             return (NO_INDEX, 0u32)
         }
-        if op == (Instr.GlobalSet { idx: sp_idx }) {
+        if eq_gset(op, sp_idx) {
             // Must be the matching epilogue `fl + frame_sz -> global.set sp_idx`!
             if !(p >= end_pc + 3
-                && code[p - 3] == (Instr.LocalGet { idx: fl })
-                && code[p - 2] == (Instr.I32Const { v: fsz_i32 })
-                && code[p - 1] == Instr.I32Add)
+                && eq_lget(code[p - 3], fl)
+                && eq_i32c(code[p - 2], fsz_i32)
+                && (code[p - 1] is Instr.I32Add))
             {
                 return (NO_INDEX, 0u32)
             }
             p += 1
             continue
         }
-        if op == (Instr.LocalGet { idx: fl }) {
+        if eq_lget(op, fl) {
             // Allowed use 1: epilogue SP restore `fl; const frame_sz; add; global.set sp_idx`
             if p + 3 < n
-                && code[p + 1] == (Instr.I32Const { v: fsz_i32 })
-                && code[p + 2] == Instr.I32Add
-                && code[p + 3] == (Instr.GlobalSet { idx: sp_idx })
+                && eq_i32c(code[p + 1], fsz_i32)
+                && (code[p + 2] is Instr.I32Add)
+                && eq_gset(code[p + 3], sp_idx)
             {
                 p += 4
                 continue
@@ -287,7 +287,7 @@ pub fn detect_non_escaping_frame(func: FuncBody, sp_idx: u32, num_params: u32) -
                 return (NO_INDEX, 0u32)
             }
             // Allowed use 3: direct 3-op scalar store `fl; <leaf != fl>; store` within frame bounds
-            if p + 2 < n && is_pure_leaf(code[p + 1]) && code[p + 1] != (Instr.LocalGet { idx: fl }) {
+            if p + 2 < n && is_pure_leaf(code[p + 1]) && !eq_lget(code[p + 1], fl) {
                 if mem_store_info(code[p + 2]) is .Some((w, off)) {
                     if off.to_u64() + w.to_u64() <= fsz_u64 {
                         p += 3

@@ -71,10 +71,10 @@ priv fn expr_known_bits(
             if has2 && (code[hi - 2] is Instr.I32Const { v }) {
                 let u = v.to_u32().to_u64()
                 let sh = v.to_u32() & 31u32
-                if op == Instr.I32And { return ((~u) & KB_M32, 0u64) }
-                if op == Instr.I32Or { return (0u64, u) }
+                if op is Instr.I32And { return ((~u) & KB_M32, 0u64) }
+                if op is Instr.I32Or { return (0u64, u) }
                 if sh > 0u32 {
-                    if op == Instr.I32ShrU { return ((KB_M32 << (32u32 - sh).to_u64()) & KB_M32, 0u64) }
+                    if op is Instr.I32ShrU { return ((KB_M32 << (32u32 - sh).to_u64()) & KB_M32, 0u64) }
                     return ((1u64 << sh.to_u64()) - 1u64, 0u64)
                 }
             }
@@ -84,10 +84,10 @@ priv fn expr_known_bits(
             if has2 && (code[hi - 2] is Instr.I64Const { v }) {
                 let u = v.to_u64()
                 let sh = u & 63u64
-                if op == Instr.I64And { return (~u, 0u64) }
-                if op == Instr.I64Or { return (0u64, u) }
+                if op is Instr.I64And { return (~u, 0u64) }
+                if op is Instr.I64Or { return (0u64, u) }
                 if sh > 0u64 {
-                    if op == Instr.I64ShrU { return (KB_M64 << (64u64 - sh), 0u64) }
+                    if op is Instr.I64ShrU { return (KB_M64 << (64u64 - sh), 0u64) }
                     return ((1u64 << sh) - 1u64, 0u64)
                 }
             }
@@ -141,11 +141,11 @@ priv fn match_kb_consumer(code: Vec<Instr>, pc: u64, clen: u64, is64: bool, is_p
     if pc + 1 >= clen { return (0u8, 0u64, 0u8) }
     let op1 = code[pc + 1]
     if !is64 {
-        if op1 == Instr.I32Extend8S && (kz & 0xFFFF_FF80u64) == 0xFFFF_FF80u64 { return (1u8, 0u64, 0u8) }
-        if op1 == Instr.I32Extend16S && (kz & 0xFFFF_8000u64) == 0xFFFF_8000u64 { return (1u8, 0u64, 0u8) }
-        if op1 == Instr.I64ExtendI32S && (kz & 0x8000_0000u64) != 0u64 { return (4u8, 0u64, 2u8) }
-        if op1 == Instr.I32Eqz && ko != 0u64 { return (if is_pure { 5u8 } else { 7u8 }, 0u64, 0u8) }
-    } else if op1 == Instr.I64Eqz && ko != 0u64 {
+        if (op1 is Instr.I32Extend8S) && (kz & 0xFFFF_FF80u64) == 0xFFFF_FF80u64 { return (1u8, 0u64, 0u8) }
+        if (op1 is Instr.I32Extend16S) && (kz & 0xFFFF_8000u64) == 0xFFFF_8000u64 { return (1u8, 0u64, 0u8) }
+        if (op1 is Instr.I64ExtendI32S) && (kz & 0x8000_0000u64) != 0u64 { return (4u8, 0u64, 2u8) }
+        if (op1 is Instr.I32Eqz) && ko != 0u64 { return (if is_pure { 5u8 } else { 7u8 }, 0u64, 0u8) }
+    } else if (op1 is Instr.I64Eqz) && ko != 0u64 {
         return (if is_pure { 5u8 } else { 7u8 }, 0u64, 0u8)
     }
     if pc + 2 >= clen { return (0u8, 0u64, 0u8) }
@@ -167,23 +167,23 @@ priv fn match_kb_consumer(code: Vec<Instr>, pc: u64, clen: u64, is64: bool, is_p
     let umax = (~kz) & full
     let non_neg = (kz & sign_b) != 0u64
 
-    if (!is64 && op2 == Instr.I32And) || (is64 && op2 == Instr.I64And) {
+    if (!is64 && (op2 is Instr.I32And)) || (is64 && (op2 is Instr.I64And)) {
         if ((~uc) & (~kz) & full) == 0u64 { return (2u8, 0u64, 0u8) }
         if (uc & (~kz) & full) == 0u64 { return (if is_pure { 6u8 } else { 8u8 }, 0u64, if is64 { 1u8 } else { 0u8 }) }
         return (0u8, 0u64, 0u8)
     }
-    if (!is64 && op2 == Instr.I32Or) || (is64 && op2 == Instr.I64Or) {
+    if (!is64 && (op2 is Instr.I32Or)) || (is64 && (op2 is Instr.I64Or)) {
         if (uc & ko) == uc { return (2u8, 0u64, 0u8) }
         return (0u8, 0u64, 0u8)
     }
-    if (!is64 && op2 == Instr.I32DivS) || (is64 && op2 == Instr.I64DivS) {
+    if (!is64 && (op2 is Instr.I32DivS)) || (is64 && (op2 is Instr.I64DivS)) {
         if non_neg && c_pos && (uc & (uc - 1u64)) == 0u64 {
             if uc == 1u64 { return (2u8, 0u64, 0u8) }
             return (3u8, kb_ctz64(uc), if is64 { 5u8 } else { 3u8 })
         }
         return (0u8, 0u64, 0u8)
     }
-    if (!is64 && op2 == Instr.I32RemS) || (is64 && op2 == Instr.I64RemS) {
+    if (!is64 && (op2 is Instr.I32RemS)) || (is64 && (op2 is Instr.I64RemS)) {
         if non_neg && c_pos && (uc & (uc - 1u64)) == 0u64 {
             if uc == 1u64 { return (if is_pure { 6u8 } else { 8u8 }, 0u64, if is64 { 1u8 } else { 0u8 }) }
             return (3u8, uc - 1u64, if is64 { 6u8 } else { 4u8 })
@@ -425,13 +425,18 @@ priv fn run_ip_souper(mut m: Module, size_mode: bool) -> bool {
                     let use_caller_par = iter == 1 && fi != cdi
                     for p in 0..p_cnt[cdi].to_u64() {
                         if p_st[cbase + p] == 2u8 { continue }
-                        if p < spans.len() && spans[p].start != NO_SPAN {
-                            let (akz, ako) = expr_known_bits(
-                                code, spans[p].start, spans[p].end, fi, num_imp,
-                                true, ret_st, ret_kz, ret_ko,
-                                use_caller_par, fbase, fcnt, p_ro, prev_pst, prev_pkz, prev_pko
-                            )
-                            kb_join_slot(mut p_st, mut p_kz, mut p_ko, cbase + p, akz, ako)
+                        if p < spans.len() {
+                            let sp = unpack_arg_span(spans[p])
+                            if sp.start != NO_SPAN {
+                                let (akz, ako) = expr_known_bits(
+                                    code, sp.start, sp.end, fi, num_imp,
+                                    true, ret_st, ret_kz, ret_ko,
+                                    use_caller_par, fbase, fcnt, p_ro, prev_pst, prev_pkz, prev_pko
+                                )
+                                kb_join_slot(mut p_st, mut p_kz, mut p_ko, cbase + p, akz, ako)
+                            } else {
+                                p_st[cbase + p] = 2u8; p_kz[cbase + p] = 0u64; p_ko[cbase + p] = 0u64
+                            }
                         } else {
                             p_st[cbase + p] = 2u8; p_kz[cbase + p] = 0u64; p_ko[cbase + p] = 0u64
                         }
@@ -595,7 +600,7 @@ priv fn run_static_global_scalarize(mut m: Module, size_mode: bool) -> bool {
     for d in 0..m.data.len() {
         let seg = m.data[d]
         if seg.passive { seg_offs.push(0u64); continue }
-        if seg.mem_idx != 0u32 || seg.offset_expr.len() != 2 || seg.offset_expr[1] != Instr.End { return false }
+        if seg.mem_idx != 0u32 || seg.offset_expr.len() != 2 || !(seg.offset_expr[1] is Instr.End) { return false }
         if seg.offset_expr[0] is Instr.I32Const { v } {
             let off = v.to_u32().to_u64()
             if off + seg.bytes.len() > min_bytes { return false }
@@ -629,8 +634,11 @@ priv fn run_static_global_scalarize(mut m: Module, size_mode: bool) -> bool {
                         } else { has_dyn_load = true }
                     } else if is_s {
                         let spans = find_call_arg_spans_partial(code, pc, 2u32, m)
-                        if spans.len() != 2 || spans[0].start == NO_SPAN || spans[0].end != spans[0].start + 1 || spans[1].start == NO_SPAN { return false }
-                        if code[spans[0].start] is Instr.I32Const { v: base } {
+                        if spans.len() != 2 { return false }
+                        let sp0 = unpack_arg_span(spans[0])
+                        let sp1 = unpack_arg_span(spans[1])
+                        if sp0.start == NO_SPAN || sp0.end != sp0.start + 1 || sp1.start == NO_SPAN { return false }
+                        if code[sp0.start] is Instr.I32Const { v: base } {
                             let eff = base.to_u32().to_u64() + offset.to_u64()
                             if eff + width.to_u64() > min_bytes { return false }
                             if find_or_add_static_slot(mut s_addr, mut s_sz, mut s_kind, mut s_flags, mut s_cnt, eff, width, kind, true) == NO_INDEX { return false }
@@ -704,8 +712,12 @@ priv fn run_static_global_scalarize(mut m: Module, size_mode: bool) -> bool {
             if is_l && pc >= 1 { apc = pc - 1; want_mode = 1u8 }
             else if is_s {
                 let spans = find_call_arg_spans_partial(code, pc, 2u32, m)
-                if spans.len() == 2 && spans[0].start != NO_SPAN && spans[0].end == spans[0].start + 1 && spans[1].start != NO_SPAN {
-                    apc = spans[0].start; want_mode = 2u8
+                if spans.len() == 2 {
+                    let sp0 = unpack_arg_span(spans[0])
+                    let sp1 = unpack_arg_span(spans[1])
+                    if sp0.start != NO_SPAN && sp0.end == sp0.start + 1 && sp1.start != NO_SPAN {
+                        apc = sp0.start; want_mode = 2u8
+                    }
                 }
             }
             if apc != NO_SPAN && act[apc] == 0u8 && (code[apc] is Instr.I32Const { v: base }) {

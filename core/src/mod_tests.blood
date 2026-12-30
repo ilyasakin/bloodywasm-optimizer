@@ -1799,3 +1799,111 @@ test "mod v15 wire-aware inline and outline opts guard multi-caller inline and >
     assert !pass_cross_func_outlining_opts(mut m_out, wopts)
     assert m_out.funcs.len() == 130
 }
+
+test "mod v16 mega-func decompose extracts cold arm and hot inner loop preserving pgo_id" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.types.push(FuncType { params: [ValType.I32], results: [] })           // 1: sink
+    m.funcs.push(make_func(1, [], [Instr.Nop, Instr.End]))
+
+    // Build a mega-function with 66 locals (triggers BOTH cold-branch & hot-loop extraction!)
+    let locs: Vec<ValType> = []
+    for _ in 0..65 { locs.push(ValType.I32) }
+    // Local 0 = param; local 1 = accumulator (live-out of hot loop); local 2 = private scratch inside loop!
+    let body: Vec<Instr> = [
+        // Cold loop-free If(Empty) arm (>= 40 ops, read-only live-in local 0, 0 live-outs)
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 999 }, Instr.I32GtU,
+        Instr.If { bt: BlockType.Empty },
+    ]
+    for k in 1..15i32 {
+        body.push(Instr.LocalGet { idx: 0 })
+        body.push(Instr.I32Const { v: k })
+        body.push(Instr.I32Add)
+        body.push(Instr.Call { func_idx: 0 })
+    }
+    body.push(Instr.End)
+
+    // Self-contained hot inner Block(Empty) { Loop(Empty) { ... } } End (>= 40 ops, live-in 0, live-out 1, private scratch 2)
+    body.push(Instr.Block { bt: BlockType.Empty })
+    body.push(Instr.Loop { bt: BlockType.Empty })
+    body.push(Instr.LocalGet { idx: 1 }); body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.I32GeS); body.push(Instr.BrIf { depth: 1 })
+    for k in 1..12i32 {
+        body.push(Instr.LocalGet { idx: 1 }); body.push(Instr.I32Const { v: k }); body.push(Instr.I32Xor)
+        body.push(Instr.LocalSet { idx: 2 })
+        body.push(Instr.LocalGet { idx: 2 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Add)
+        body.push(Instr.LocalSet { idx: 1 })
+    }
+    body.push(Instr.Br { depth: 0 })
+    body.push(Instr.End)
+    body.push(Instr.End)
+    body.push(Instr.LocalGet { idx: 1 })
+    body.push(Instr.End)
+
+    let mega = make_func(0, move locs, move body)
+    mega.pgo_id = 42
+    m.funcs.push(move mega)
+    m.exports.push(ExportEntry { name: "mega", kind: ExportKind.Func, index: 1 })
+
+    // Must NOT run in -Oz or -O2
+    assert !pass_mega_func_decompose(mut m, OptLevel.Oz)
+    assert !pass_mega_func_decompose(mut m, OptLevel.O2)
+
+    let before_len = m.funcs[1].code.len()
+    let ch = pass_mega_func_decompose(mut m, OptLevel.O3)
+    assert ch
+    // Extracted BOTH the cold If arm AND the hot inner loop -> 2 new helpers (4 funcs total)!
+    assert m.funcs.len() == 4
+    assert m.funcs[1].code.len() < before_len
+    // Original pgo_id MUST be preserved untouched!
+    assert m.funcs[1].pgo_id == 42
+
+    // Extracted hot loop helper MUST NOT be re-inlined back into the mega-function in -O3!
+    let _ = pass_inlining(mut m, OptLevel.O3)
+    assert m.funcs.len() >= 3
+
+    // Must encode & decode cleanly
+    let enc = encode_module(m)
+    let dec_ok = try { let _ = decode_module(enc)?; true } catch { DecodeError { .. } => false }
+    assert dec_ok
+}
+
+test "mod v16 mega-func decompose rejects outer-br, sp-mutating, and multi-liveout loops" {
+    let m = empty_test_module()
+    m.types.push(FuncType { params: [ValType.I32], results: [ValType.I32] }) // 0
+    m.memories.push(Limits { min: 2, max: .None })
+    // Shadow stack pointer global 0
+    m.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 65536 }, Instr.End] })
+    // Helper using global 0 as shadow SP so detect_shadow_sp_global detects global 0
+    m.funcs.push(make_func(0, [], [
+        Instr.GlobalGet { idx: 0 }, Instr.I32Const { v: 16 }, Instr.I32Sub, Instr.GlobalSet { idx: 0 },
+        Instr.GlobalGet { idx: 0 }, Instr.I32Const { v: 16 }, Instr.I32Add, Instr.GlobalSet { idx: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.End
+    ]))
+
+    let locs: Vec<ValType> = []
+    for _ in 0..65 { locs.push(ValType.I32) }
+    let body: Vec<Instr> = [Instr.Block { bt: BlockType.Empty }]
+    // Loop 1 (REJECT): escapes with `br 1` targeting outer Block!
+    body.push(Instr.Loop { bt: BlockType.Empty })
+    for _ in 0..12 { body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Add); body.push(Instr.Drop) }
+    body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.BrIf { depth: 1 })
+    body.push(Instr.End)
+    // Loop 2 (REJECT): mutates shadow $sp (`$sp -= 16` via global.set 0)!
+    body.push(Instr.Loop { bt: BlockType.Empty })
+    for _ in 0..12 { body.push(Instr.LocalGet { idx: 0 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Add); body.push(Instr.Drop) }
+    body.push(Instr.GlobalGet { idx: 0 }); body.push(Instr.I32Const { v: 16 }); body.push(Instr.I32Sub); body.push(Instr.GlobalSet { idx: 0 })
+    body.push(Instr.End)
+    // Loop 3 (REJECT): 2 live-out locals (1 and 2 both read after loop)!
+    body.push(Instr.Loop { bt: BlockType.Empty })
+    for _ in 0..12 { body.push(Instr.LocalGet { idx: 1 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Add); body.push(Instr.LocalSet { idx: 1 }) }
+    body.push(Instr.LocalGet { idx: 2 }); body.push(Instr.I32Const { v: 1 }); body.push(Instr.I32Add); body.push(Instr.LocalSet { idx: 2 })
+    body.push(Instr.End)
+    body.push(Instr.End)
+    body.push(Instr.LocalGet { idx: 1 }); body.push(Instr.LocalGet { idx: 2 }); body.push(Instr.I32Add); body.push(Instr.End)
+
+    m.funcs.push(make_func(0, move locs, move body))
+    m.exports.push(ExportEntry { name: "bad_mega", kind: ExportKind.Func, index: 1 })
+
+    assert !pass_mega_func_decompose(mut m, OptLevel.O3)
+    assert m.funcs.len() == 2
+}

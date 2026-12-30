@@ -123,6 +123,18 @@ pub const SIMD_F64X2_MUL: u32 = 242
 pub const SIMD_F64X2_DIV: u32 = 243
 pub const SIMD_F64X2_MIN: u32 = 244
 pub const SIMD_F64X2_MAX: u32 = 245
+// Verified Wasm Relaxed SIMD (0xFD) sub-opcode constants (strictly opt-in via --enable-relaxed-simd)
+pub const SIMD_I8X16_RELAXED_SWIZZLE: u32 = 256
+pub const SIMD_F32X4_RELAXED_MADD: u32 = 261
+pub const SIMD_F32X4_RELAXED_NMADD: u32 = 262
+pub const SIMD_F64X2_RELAXED_MADD: u32 = 263
+pub const SIMD_F64X2_RELAXED_NMADD: u32 = 264
+pub const SIMD_I8X16_RELAXED_LANESELECT: u32 = 265
+pub const SIMD_I32X4_RELAXED_LANESELECT: u32 = 267
+pub const SIMD_F32X4_RELAXED_MIN: u32 = 269
+pub const SIMD_F32X4_RELAXED_MAX: u32 = 270
+pub const SIMD_F64X2_RELAXED_MIN: u32 = 271
+pub const SIMD_F64X2_RELAXED_MAX: u32 = 272
 
 pub fn func_add_simd_mem(mut f: FuncBody, align: u32, offset: u32) -> u32 {
     let idx = f.simd_mem.len().to_u32()
@@ -1242,7 +1254,7 @@ pub fn detect_shadow_sp_global(m: Module) -> u32 {
                                 bad_const_set = true
                                 break
                             }
-                            if (prev is Instr.LocalTee { .. }) || prev == Instr.I32Add || prev == Instr.I32Sub {
+                            if (prev is Instr.LocalTee { .. }) || (prev is Instr.I32Add) || (prev is Instr.I32Sub) {
                                 frame_sets += 1
                             } else {
                                 other_sets += 1

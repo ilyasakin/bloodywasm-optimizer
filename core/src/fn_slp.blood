@@ -195,7 +195,7 @@ priv fn tree_slp_func(mut func: FuncBody, num_params: u32, sp_idx: u32, at: Arit
         }
 
         // Idempotency guard: never re-bundle scalar fallback right after `Else`!
-        let after_else = i >= 1 && code[i - 1] == Instr.Else
+        let after_else = i >= 1 && (code[i - 1] is Instr.Else)
         let st0 = if !after_else { slp_parse_stmt(code, i, n, at) } else { 0 }
         if st0 > i + 1 && slp_store_kind(code[st0]) is .Some((kind, lanes, width, off0))
             && off0.to_u64() + 16u64 <= 0xFFFF_FFFFu64

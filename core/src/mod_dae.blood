@@ -20,6 +20,7 @@ namespace bloodywasm_opt
 // ============================================================================
 
 pub const NO_SPAN: u64 = 0xFFFF_FFFF_FFFF_FFFF
+priv const PACKED_NO_SPAN: u64 = 0x7FFF_FFFF_FFFF_FFFFu64
 
 @derive(Copy)
 pub struct ArgSpan {
@@ -28,14 +29,21 @@ pub struct ArgSpan {
     is_pure: bool
 }
 
+pub fn unpack_arg_span(packed: u64) -> ArgSpan {
+    let st = (packed >> 32) & 0x7FFF_FFFFu64
+    if st == 0x7FFF_FFFFu64 {
+        ArgSpan { start: NO_SPAN, end: NO_SPAN, is_pure: false }
+    } else {
+        ArgSpan { start: st, end: packed & 0xFFFF_FFFFu64, is_pure: (packed >> 63) != 0u64 }
+    }
+}
+
 // Walk backward from `call_pc` within a straight-line basic block to find the exact
 // contiguous instruction span `[start, end)` for trailing arguments (p = n_params-1 down to 0).
-// Stops gracefully on control flow / unknown-arity SIMD, leaving earlier params with start == NO_SPAN.
-pub fn find_call_arg_spans_partial(code: Vec<Instr>, call_pc: u64, n_params: u32, m: Module) -> Vec<ArgSpan> {
-    let spans: Vec<ArgSpan> = Vec.with_capacity<ArgSpan>(n_params.to_u64())
-    for _ in 0..n_params {
-        spans.push(ArgSpan { start: NO_SPAN, end: NO_SPAN, is_pure: false })
-    }
+// Returns packed `Vec<u64>` (eliminates `Vec<ArgSpan>` monomorphization across all module passes!).
+pub fn find_call_arg_spans_partial(code: Vec<Instr>, call_pc: u64, n_params: u32, m: Module) -> Vec<u64> {
+    let spans: Vec<u64> = Vec.with_capacity<u64>(n_params.to_u64())
+    for _ in 0..n_params { spans.push(PACKED_NO_SPAN) }
     if n_params == 0 {
         return spans
     }
@@ -72,7 +80,8 @@ pub fn find_call_arg_spans_partial(code: Vec<Instr>, call_pc: u64, n_params: u32
         if !ok {
             break
         }
-        spans[p.to_u64()] = ArgSpan { start: cursor, end: span_end, is_pure: pure }
+        let pb: u64 = if pure { 1u64 << 63 } else { 0u64 }
+        spans[p.to_u64()] = pb | ((cursor & 0x7FFF_FFFFu64) << 32) | (span_end & 0xFFFF_FFFFu64)
     }
     spans
 }
@@ -186,7 +195,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
 
                 call_count[callee_di] = call_count[callee_di] + 1
 
-                if pc + 1 >= clen || code[pc + 1] != Instr.Drop {
+                if pc + 1 >= clen || !(code[pc + 1] is Instr.Drop) {
                     all_calls_dropped[callee_di] = false
                 }
 
@@ -195,7 +204,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
                     let spans = find_call_arg_spans_partial(code, pc, np, m)
                     let base = param_offsets[callee_di]
                     for p in 0..np.to_u64() {
-                        let sp = spans[p]
+                        let sp = unpack_arg_span(spans[p])
                         let slot = base + p
                         if sp.start == NO_SPAN {
                             param_all_sliced[slot] = false
@@ -305,7 +314,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
         if ft.results.len() == 1 && all_calls_dropped[di] && !func_has_outer_br(f) {
             let ret_count: u32 = 0
             for pc in 0..f.code.len() {
-                if f.code[pc] == Instr.Return { ret_count += 1 }
+                if f.code[pc] is Instr.Return { ret_count += 1 }
             }
             if cc >= ret_count + 1 {
                 do_drop_res = true
@@ -358,7 +367,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
                 let callee_di = (func_idx - num_imp).to_u64()
                 if callee_di >= n_funcs || !func_rewritten[callee_di] { continue }
 
-                if drop_result[callee_di] && pc + 1 < clen && code[pc + 1] == Instr.Drop {
+                if drop_result[callee_di] && pc + 1 < clen && (code[pc + 1] is Instr.Drop) {
                     delete_mask[pc + 1] = true
                 }
 
@@ -369,7 +378,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
                     for p in 0..np.to_u64() {
                         let act = plan_bits[base + p] & 3u8
                         if act == 1u8 || act == 2u8 {
-                            let sp = spans[p]
+                            let sp = unpack_arg_span(spans[p])
                             if sp.start != NO_SPAN {
                                 if sp.is_pure {
                                     for k in sp.start..sp.end { delete_mask[k] = true }
@@ -451,7 +460,7 @@ priv fn run_dae_round(mut m: Module) -> bool {
         let skip_final_drop = last_idx >= 1 && instr_is_terminator(old_code[last_idx - 1])
         for pc in 0..old_code.len() {
             let op = old_code[pc]
-            if drop_result[di] && (op == Instr.Return || (pc == last_idx && !skip_final_drop)) {
+            if drop_result[di] && ((op is Instr.Return) || (pc == last_idx && !skip_final_drop)) {
                 push_tag(mut new_code, 15u32)
             }
             match op {

@@ -15,6 +15,7 @@ priv struct CliOptions {
     strip_target_features: bool
     optimize_for_wire: bool
     enable_tail_call: bool
+    enable_relaxed_simd: bool
     traps_never_happen: bool
     pgo_instrument: bool
     pgo_use_path: Option<str>
@@ -41,6 +42,7 @@ priv fn CliOptions.default() -> CliOptions {
         strip_target_features: false
         optimize_for_wire: false
         enable_tail_call: false
+        enable_relaxed_simd: false
         traps_never_happen: false
         pgo_instrument: false
         pgo_use_path: .None
@@ -71,6 +73,7 @@ priv fn build_opt_options(cli: CliOptions) -> bloodywasm_opt.OptOptions {
     }
     opts.optimize_for_wire = cli.optimize_for_wire
     opts.enable_tail_call = cli.enable_tail_call
+    opts.enable_relaxed_simd = cli.enable_relaxed_simd
     opts.traps_never_happen = cli.traps_never_happen
     opts.pgo_instrument = cli.pgo_instrument
     opts.emit_wat = cli.emit_wat
@@ -403,6 +406,7 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
     text.push("  --strip-target-features     Strip target_features custom section\n")
     text.push("  --optimize-for-wire         Aggressive Brotli/gzip wire-size clustering\n")
     text.push("  --enable-tail-call          Enable Wasm 2.0 tail-call lowering (return_call)\n")
+    text.push("  --enable-relaxed-simd       Opt-in Wasm Relaxed SIMD fusion (FMA, swizzle, laneselect)\n")
     text.push("  --traps-never-happen, --assume-no-traps\n")
     text.push("                              Opt-in aggressive speed mode assuming traps never fire\n")
     text.push("  --pgo-instrument            Instrument module with zero-import Auto-PGO counters\n")
@@ -484,6 +488,10 @@ priv fn parse_args(args: Vec<str>) -> Result<CliOptions, str> {
             i += 1
         } else if a == "--enable-tail-call" {
             opts.enable_tail_call = true
+            opts.explicit_opt_flag = true
+            i += 1
+        } else if a == "--enable-relaxed-simd" {
+            opts.enable_relaxed_simd = true
             opts.explicit_opt_flag = true
             i += 1
         } else if a == "--traps-never-happen" || a == "--assume-no-traps" {
@@ -663,10 +671,10 @@ test "cli parse_args -O and --keep-debug and --inspect" {
     let .Ok(cli6) = res6 else { assert false; return () }
     assert cli6.pgo_use_path == .Some("prof2.bwo-pgo")
 
-    // Verify Track B --pack-wire / --unpack-wire flags
+    // Verify Track B --pack-wire / --unpack-wire & v16.0 --enable-relaxed-simd flags
     let res7 = parse_args(["--pack-wire", "in.wasm", "-o", "out.bwasm"])
     let .Ok(cli7) = res7 else { assert false; return () }
-    assert cli7.pack_wire && !cli7.unpack_wire && !cli7.explicit_opt_flag
+    assert cli7.pack_wire && !cli7.unpack_wire && !cli7.explicit_opt_flag && !cli7.enable_relaxed_simd
     let res8 = parse_args(["-Oz", "--converge", "--pack-wire", "in.wasm", "-o", "out.bwasm"])
     let .Ok(cli8) = res8 else { assert false; return () }
     assert cli8.pack_wire && cli8.explicit_opt_flag && cli8.converge
@@ -674,4 +682,8 @@ test "cli parse_args -O and --keep-debug and --inspect" {
     let .Ok(cli9) = res9 else { assert false; return () }
     assert cli9.unpack_wire && !cli9.pack_wire
     assert parse_args(["--pack-wire", "--unpack-wire", "in.wasm"]).is_err()
+    let res10 = parse_args(["-O3", "--enable-relaxed-simd", "in.wasm"])
+    let .Ok(cli10) = res10 else { assert false; return () }
+    assert cli10.enable_relaxed_simd && cli10.explicit_opt_flag
+    assert build_opt_options(cli10).enable_relaxed_simd
 }

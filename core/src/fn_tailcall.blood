@@ -69,8 +69,8 @@ pub fn pass_tail_call_opt(mut m: Module, opts: OptOptions) -> bool {
                     i += 1
                 }
                 Instr.Call { func_idx } => {
-                    let is_tail_ret = i + 1 < n && f.code[i + 1] == Instr.Return
-                    let is_tail_end = depth == 0 && i + 1 == n - 1 && f.code[i + 1] == Instr.End
+                    let is_tail_ret = i + 1 < n && (f.code[i + 1] is Instr.Return)
+                    let is_tail_end = depth == 0 && i + 1 == n - 1 && (f.code[i + 1] is Instr.End)
                     if (is_tail_ret || is_tail_end) && func_idx.to_u64() < func_tidx.len() {
                         let callee_ti = func_tidx[func_idx.to_u64()].to_u64()
                         if callee_ti < type_results.len() && results_eq(type_results[callee_ti], caller_res) {
@@ -84,8 +84,8 @@ pub fn pass_tail_call_opt(mut m: Module, opts: OptOptions) -> bool {
                     i += 1
                 }
                 Instr.CallIndirect { type_idx, table_idx } => {
-                    let is_tail_ret = i + 1 < n && f.code[i + 1] == Instr.Return
-                    let is_tail_end = depth == 0 && i + 1 == n - 1 && f.code[i + 1] == Instr.End
+                    let is_tail_ret = i + 1 < n && (f.code[i + 1] is Instr.Return)
+                    let is_tail_end = depth == 0 && i + 1 == n - 1 && (f.code[i + 1] is Instr.End)
                     if (is_tail_ret || is_tail_end) && type_idx.to_u64() < type_results.len() {
                         if results_eq(type_results[type_idx.to_u64()], caller_res) {
                             out.push(Instr.ReturnCallIndirect { type_idx, table_idx })

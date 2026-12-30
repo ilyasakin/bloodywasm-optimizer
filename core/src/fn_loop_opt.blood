@@ -56,6 +56,38 @@ pub fn vec_instr(n: u64, v: Instr) -> Vec<Instr> {
     for _ in 0..n { out.push(v) }
     out
 }
+pub fn eq_lget(op: Instr, idx: u32) -> bool { if op is Instr.LocalGet { idx: x } { x == idx } else { false } }
+pub fn eq_lset(op: Instr, idx: u32) -> bool { if op is Instr.LocalSet { idx: x } { x == idx } else { false } }
+pub fn eq_ltee(op: Instr, idx: u32) -> bool { if op is Instr.LocalTee { idx: x } { x == idx } else { false } }
+pub fn eq_i32c(op: Instr, v: i32) -> bool { if op is Instr.I32Const { v: x } { x == v } else { false } }
+pub fn eq_i64c(op: Instr, v: i64) -> bool { if op is Instr.I64Const { v: x } { x == v } else { false } }
+pub fn eq_empty_blk(op: Instr, k: u32) -> bool {
+    if k == 0u32 { if op is Instr.Block { bt } { bt == BlockType.Empty } else { false } }
+    else if k == 1u32 { if op is Instr.Loop { bt } { bt == BlockType.Empty } else { false } }
+    else { if op is Instr.If { bt } { bt == BlockType.Empty } else { false } }
+}
+pub fn eq_gget(op: Instr, idx: u32) -> bool { if op is Instr.GlobalGet { idx: x } { x == idx } else { false } }
+pub fn eq_gset(op: Instr, idx: u32) -> bool { if op is Instr.GlobalSet { idx: x } { x == idx } else { false } }
+pub fn eq_br(op: Instr, depth: u32) -> bool { if op is Instr.Br { depth: d } { d == depth } else { false } }
+pub fn eq_brif(op: Instr, depth: u32) -> bool { if op is Instr.BrIf { depth: d } { d == depth } else { false } }
+pub fn eq_mem0(op: Instr, k: u32) -> bool {
+    // 0=I32Load8U(0,0), 1=I64Load8U(0,0), 2=I32Store8(0,0)
+    if k == 0u32 { if op is Instr.I32Load8U { align: 0, offset: 0 } { true } else { false } }
+    else if k == 1u32 { if op is Instr.I64Load8U { align: 0, offset: 0 } { true } else { false } }
+    else { if op is Instr.I32Store8 { align: 0, offset: 0 } { true } else { false } }
+}
+pub fn push_mem(mut out: Vec<Instr>, k: u32, align: u32, offset: u32) {
+    // 0=I32Load, 1=I32Store, 2=I64Load, 3=I64Load32U, 4=I32Store16, 5=I32Store8
+    let op = match k {
+        0u32 => Instr.I32Load { align, offset }
+        1u32 => Instr.I32Store { align, offset }
+        2u32 => Instr.I64Load { align, offset }
+        3u32 => Instr.I64Load32U { align, offset }
+        4u32 => Instr.I32Store16 { align, offset }
+        _ => Instr.I32Store8 { align, offset }
+    }
+    out.push(op)
+}
 pub fn push_br_table_copy(
     mut out: Vec<Instr>,
     mut new_br_tables: Vec<Vec<u32>>,
@@ -207,13 +239,32 @@ priv fn emit_horiz_extract4(mut out: Vec<Instr>, acc_l: u32, vacc_l: u32, red_op
     push_lset(mut out, acc_l)
 }
 
-priv fn emit_simd_memchr_core(mut func: FuncBody, mut out: Vec<Instr>, p_l: u32, tgt: i32) {
+priv fn emit_simd_memchr_64_core(mut func: FuncBody, mut out: Vec<Instr>, p_l: u32, v_ndl: u32) {
+    push_ctrl(mut out, 1u32)
+    // Page-safe 64-byte guard: `(p & 65535) > 65472` -> fall through to 16 B/iter loop!
+    push_lget_i32c_tag(mut out, p_l, 65535, 2u32)
+    push_i32c_tag(mut out, 65472, 19u32)
+    push_brif(mut out, 1)
+    let off: u32 = 0u32
+    while off < 64u32 {
+        push_lget(mut out, p_l)
+        out.push(instr_v128_load(mut func, 0, off))
+        push_lget(mut out, v_ndl)
+        push_simd(mut out, SIMD_I8X16_EQ)
+        if off > 0u32 { push_simd(mut out, SIMD_V128_OR) }
+        off += 16u32
+    }
+    push_simd(mut out, SIMD_I8X16_BITMASK)
+    push_brif(mut out, 1)
+    emit_ptr_add(mut out, p_l, 64)
+}
+
+priv fn emit_simd_memchr_core(mut func: FuncBody, mut out: Vec<Instr>, p_l: u32, v_ndl: u32) {
     push_ctrl(mut out, 1u32)
     emit_page_safe_br(mut out, p_l, 1)
     push_lget(mut out, p_l)
     out.push(instr_v128_load(mut func, 0, 0))
-    push_i32c(mut out, tgt)
-    push_simd(mut out, SIMD_I8X16_SPLAT)
+    push_lget(mut out, v_ndl)
     push_simd(mut out, SIMD_I8X16_EQ)
     push_simd(mut out, SIMD_I8X16_BITMASK)
     push_brif(mut out, 1)
@@ -233,22 +284,22 @@ priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> b
 
     while i < n {
         // Pattern A: `local.set $idx` (preceded by `i32.const 0`) followed by `loop { idx != END; if { ... } end } end`
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
             && out.len() >= 2
-            && out[out.len() - 2] == (Instr.I32Const { v: 0 })
+            && eq_i32c(out[out.len() - 2], 0)
             && out[out.len() - 1] is Instr.LocalSet { idx: idx_l }
         {
             let le = bmap.match_end[i].to_u64()
             let blen = le - i
             // Expect `i+1`: local.get $idx, `i+2`: i32.const END, `i+3`: i32.ne, `i+4`: if (empty, no else, end == le - 1)
             if (blen == 16 || blen == 18)
-                && code[i + 1] == (Instr.LocalGet { idx: idx_l })
+                && eq_lget(code[i + 1], idx_l)
                 && code[i + 2] is Instr.I32Const { v: end_v }
                 && end_v > 0 && end_v <= 65536
-                && code[i + 3] == Instr.I32Ne
-                && code[i + 4] == (Instr.If { bt: BlockType.Empty })
+                && (code[i + 3] is Instr.I32Ne)
+                && eq_empty_blk(code[i + 4], 2u32)
                 && bmap.match_else[i + 4] == NO_INDEX
                 && bmap.match_end[i + 4] == (le - 1).to_u32()
             {
@@ -258,18 +309,18 @@ priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> b
                 let base_l: u32 = 0
                 let base_off: i32 = 0
                 let val_pc: u64 = 0
-                if blen == 16 && code[i + 7] == Instr.I32Add {
-                    if code[i + 5] == (Instr.LocalGet { idx: idx_l }) && code[i + 6] is Instr.LocalGet { idx: bl } && bl != idx_l {
+                if blen == 16 && (code[i + 7] is Instr.I32Add) {
+                    if eq_lget(code[i + 5], idx_l) && code[i + 6] is Instr.LocalGet { idx: bl } && bl != idx_l {
                         addr_ok = true; base_l = bl; base_off = 0; val_pc = i + 8
-                    } else if code[i + 6] == (Instr.LocalGet { idx: idx_l }) && code[i + 5] is Instr.LocalGet { idx: bl } && bl != idx_l {
+                    } else if eq_lget(code[i + 6], idx_l) && code[i + 5] is Instr.LocalGet { idx: bl } && bl != idx_l {
                         addr_ok = true; base_l = bl; base_off = 0; val_pc = i + 8
                     }
                 } else if blen == 18
                     && code[i + 5] is Instr.LocalGet { idx: bl } && bl != idx_l
                     && code[i + 6] is Instr.I32Const { v: off_v } && off_v >= 0 && off_v <= 65536
-                    && code[i + 7] == Instr.I32Add
-                    && code[i + 8] == (Instr.LocalGet { idx: idx_l })
-                    && code[i + 9] == Instr.I32Add
+                    && (code[i + 7] is Instr.I32Add)
+                    && eq_lget(code[i + 8], idx_l)
+                    && (code[i + 9] is Instr.I32Add)
                 {
                     addr_ok = true; base_l = bl; base_off = off_v; val_pc = i + 10
                 }
@@ -288,11 +339,11 @@ priv fn lower_scalar_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> b
                     }
 
                     if fill_byte >= 0 && stride > 0 && (end_v % stride == 0)
-                        && code[val_pc + 2] == (Instr.LocalGet { idx: idx_l })
-                        && code[val_pc + 3] == (Instr.I32Const { v: stride })
-                        && code[val_pc + 4] == Instr.I32Add
-                        && code[val_pc + 5] == (Instr.LocalSet { idx: idx_l })
-                        && code[val_pc + 6] == (Instr.Br { depth: 1 })
+                        && eq_lget(code[val_pc + 2], idx_l)
+                        && eq_i32c(code[val_pc + 3], stride)
+                        && (code[val_pc + 4] is Instr.I32Add)
+                        && eq_lset(code[val_pc + 5], idx_l)
+                        && eq_br(code[val_pc + 6], 1)
                     {
                         if mem_always_lt_4g {
                             let _ = pop_i_lo(mut out)
@@ -348,24 +399,24 @@ priv fn lower_countdown_fill_loops(mut func: FuncBody, mem_always_lt_4g: bool) -
 
     while i < n {
         if i + 16 < n
-            && code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] == (i + 16).to_u32()
             && code[i + 1] is Instr.LocalGet { idx: n_l }
-            && code[i + 2] == Instr.I64Eqz
+            && (code[i + 2] is Instr.I64Eqz)
             && code[i + 3] is Instr.BrIf { depth: exit_d }
             && exit_d >= 1
             && code[i + 4] is Instr.LocalGet { idx: p_l }
             && p_l != n_l
-            && code[i + 7] == (Instr.LocalGet { idx: n_l })
-            && ((code[i + 8] == (Instr.I64Const { v: -1 }) && code[i + 9] == Instr.I64Add)
-                || (code[i + 8] == (Instr.I64Const { v: 1 }) && code[i + 9] == Instr.I64Sub))
-            && code[i + 10] == (Instr.LocalSet { idx: n_l })
-            && code[i + 11] == (Instr.LocalGet { idx: p_l })
+            && eq_lget(code[i + 7], n_l)
+            && ((eq_i64c(code[i + 8], -1) && (code[i + 9] is Instr.I64Add))
+                || (eq_i64c(code[i + 8], 1) && (code[i + 9] is Instr.I64Sub)))
+            && eq_lset(code[i + 10], n_l)
+            && eq_lget(code[i + 11], p_l)
             && code[i + 12] is Instr.I32Const { v: stride }
-            && code[i + 13] == Instr.I32Add
-            && code[i + 14] == (Instr.LocalSet { idx: p_l })
-            && code[i + 15] == (Instr.Br { depth: 0 })
+            && (code[i + 13] is Instr.I32Add)
+            && eq_lset(code[i + 14], p_l)
+            && eq_br(code[i + 15], 0)
         {
             let st_op = code[i + 6]
             let fill_byte: i32 = -1
@@ -452,24 +503,28 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
 
     while i < n {
         if i + 20 < n
-            && code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+            && eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] == (i + 20).to_u32()
             && code[i + 1] is Instr.LocalGet { idx: dst_l }
             && code[i + 2] is Instr.LocalGet { idx: src_l }
             && dst_l != src_l
             && code[i + 13] is Instr.LocalGet { idx: cnt_l }
             && cnt_l != dst_l && cnt_l != src_l
-            && code[i + 16] == (Instr.LocalTee { idx: cnt_l })
-            && code[i + 17] == (Instr.I64Const { v: 0 })
-            && code[i + 18] == Instr.I64Ne
-            && code[i + 19] == (Instr.BrIf { depth: 0 })
+            && eq_ltee(code[i + 16], cnt_l)
+            && eq_i64c(code[i + 17], 0)
+            && (code[i + 18] is Instr.I64Ne)
+            && eq_brif(code[i + 19], 0)
         {
-            // Check matching load/store width W (`4`, `8`, or `16` for v128!)
+            // Check matching load/store width W (`1`, `2`, `4`, `8`, or `16` for v128!)
             let ld = code[i + 3]
             let st = code[i + 4]
             let w: i32 = 0
-            if ld is Instr.I32Load { offset: 0, .. } && st is Instr.I32Store { offset: 0, .. } {
+            if ld is Instr.I32Load8U { offset: 0, .. } && st is Instr.I32Store8 { offset: 0, .. } {
+                w = 1
+            } else if ld is Instr.I32Load16U { offset: 0, .. } && st is Instr.I32Store16 { offset: 0, .. } {
+                w = 2
+            } else if ld is Instr.I32Load { offset: 0, .. } && st is Instr.I32Store { offset: 0, .. } {
                 w = 4
             } else if ld is Instr.I64Load { offset: 0, .. } && st is Instr.I64Store { offset: 0, .. } {
                 w = 8
@@ -481,24 +536,24 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
                 }
             }
             // Check src/dst increment by W (in either order: src then dst, OR dst then src!)
-            let inc_a = code[i + 5] == (Instr.LocalGet { idx: src_l })
-                && code[i + 6] == (Instr.I32Const { v: w }) && code[i + 7] == Instr.I32Add
-                && code[i + 8] == (Instr.LocalSet { idx: src_l })
-                && code[i + 9] == (Instr.LocalGet { idx: dst_l })
-                && code[i + 10] == (Instr.I32Const { v: w }) && code[i + 11] == Instr.I32Add
-                && code[i + 12] == (Instr.LocalSet { idx: dst_l })
-            let inc_b = code[i + 5] == (Instr.LocalGet { idx: dst_l })
-                && code[i + 6] == (Instr.I32Const { v: w }) && code[i + 7] == Instr.I32Add
-                && code[i + 8] == (Instr.LocalSet { idx: dst_l })
-                && code[i + 9] == (Instr.LocalGet { idx: src_l })
-                && code[i + 10] == (Instr.I32Const { v: w }) && code[i + 11] == Instr.I32Add
-                && code[i + 12] == (Instr.LocalSet { idx: src_l })
+            let inc_a = eq_lget(code[i + 5], src_l)
+                && eq_i32c(code[i + 6], w) && (code[i + 7] is Instr.I32Add)
+                && eq_lset(code[i + 8], src_l)
+                && eq_lget(code[i + 9], dst_l)
+                && eq_i32c(code[i + 10], w) && (code[i + 11] is Instr.I32Add)
+                && eq_lset(code[i + 12], dst_l)
+            let inc_b = eq_lget(code[i + 5], dst_l)
+                && eq_i32c(code[i + 6], w) && (code[i + 7] is Instr.I32Add)
+                && eq_lset(code[i + 8], dst_l)
+                && eq_lget(code[i + 9], src_l)
+                && eq_i32c(code[i + 10], w) && (code[i + 11] is Instr.I32Add)
+                && eq_lset(code[i + 12], src_l)
             // Check cnt step: `-STEP; add` or `STEP; sub` where `STEP == 1` or `STEP == w`!
             let step: i64 = 0
             if code[i + 14] is Instr.I64Const { v: cv } {
-                if code[i + 15] == Instr.I64Add && cv < 0 && cv != std.i64.MIN {
+                if (code[i + 15] is Instr.I64Add) && cv < 0 && cv != std.i64.MIN {
                     step = wrap_i64_neg(cv)
-                } else if code[i + 15] == Instr.I64Sub && cv > 0 {
+                } else if (code[i + 15] is Instr.I64Sub) && cv > 0 {
                     step = cv
                 }
             }
@@ -509,7 +564,8 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
                     shift = 0
                     max_cnt = 0x1000_0000
                 } else if step == 1 {
-                    if w == 4 { shift = 2; max_cnt = 0x0400_0000 }
+                    if w == 2 { shift = 1; max_cnt = 0x0800_0000 }
+                    else if w == 4 { shift = 2; max_cnt = 0x0400_0000 }
                     else if w == 8 { shift = 3; max_cnt = 0x0200_0000 }
                     else if w == 16 { shift = 4; max_cnt = 0x0100_0000 }
                 }
@@ -579,22 +635,22 @@ priv fn lower_forward_copy_loops(mut func: FuncBody, mem_always_lt_4g: bool) -> 
 // fast-skip loop guarded by `(p & 65535) <= 65520` (same-64KiB-page proof:
 // 100% trap-exact on arbitrary Wasm modules!) & `remaining >= 16`!
 // ----------------------------------------------------------------------------
-priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
+priv fn vectorize_memchr_loops(mut func: FuncBody, num_params: u32) -> bool {
     let code = func.code
     let n = code.len()
     if n < 20 {
         return false
     }
     let bmap = compute_block_map(code)
-    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 48)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 96)
     let changed = false
     let i: u64 = 0
 
     while i < n {
         // Idempotency guard: skip if a SIMD128 `memchr` prefix was already emitted right before `i`!
         let already_simd = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty }) {
-            let scan_s = if i > 36 { i - 36 } else { 0 }
+        if eq_empty_blk(code[i], 1u32) {
+            let scan_s = if i > 96 { i - 96 } else { 0 }
             let sk = scan_s
             while sk < i {
                 if code[sk] == (Instr.SimdOp { sub: SIMD_I8X16_BITMASK }) {
@@ -607,35 +663,54 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
 
         // Pattern A (`bloodpdf #15` Loop `@2` — countdown `n` & pointer `p`):
         if !already_simd && i + 20 < n
-            && code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && eq_empty_blk(code[i], 1u32)
             && bmap.match_end[i] == (i + 20).to_u32()
             && code[i + 1] is Instr.LocalGet { idx: n_l }
-            && code[i + 2] == Instr.I64Eqz
-            && code[i + 3] == Instr.I32Eqz
-            && code[i + 4] == (Instr.If { bt: BlockType.Empty })
+            && (code[i + 2] is Instr.I64Eqz)
+            && (code[i + 3] is Instr.I32Eqz)
+            && eq_empty_blk(code[i + 4], 2u32)
             && bmap.match_else[i + 4] == NO_INDEX
             && bmap.match_end[i + 4] == (i + 19).to_u32()
-            && code[i + 5] == (Instr.LocalGet { idx: n_l })
-            && ((code[i + 6] == (Instr.I64Const { v: 1 }) && code[i + 7] == Instr.I64Sub)
-                || (code[i + 6] == (Instr.I64Const { v: -1 }) && code[i + 7] == Instr.I64Add))
-            && code[i + 8] == (Instr.LocalSet { idx: n_l })
+            && eq_lget(code[i + 5], n_l)
+            && ((eq_i64c(code[i + 6], 1) && (code[i + 7] is Instr.I64Sub))
+                || (eq_i64c(code[i + 6], -1) && (code[i + 7] is Instr.I64Add)))
+            && eq_lset(code[i + 8], n_l)
             && code[i + 9] is Instr.LocalGet { idx: p_l }
             && p_l != n_l
-            && code[i + 10] == (Instr.I32Load8U { align: 0, offset: 0 })
-            && code[i + 11] == (Instr.LocalGet { idx: p_l })
-            && code[i + 12] == (Instr.I32Const { v: 1 })
-            && code[i + 13] == Instr.I32Add
-            && code[i + 14] == (Instr.LocalSet { idx: p_l })
+            && eq_mem0(code[i + 10], 0u32)
+            && eq_lget(code[i + 11], p_l)
+            && eq_i32c(code[i + 12], 1)
+            && (code[i + 13] is Instr.I32Add)
+            && eq_lset(code[i + 14], p_l)
             && code[i + 15] is Instr.I32Const { v: tgt }
             && tgt >= 0 && tgt <= 255
-            && code[i + 16] == Instr.I32Ne
-            && code[i + 17] == (Instr.BrIf { depth: 1 })
+            && (code[i + 16] is Instr.I32Ne)
+            && eq_brif(code[i + 17], 1)
             && code[i + 18] is Instr.Br { .. }
         {
+            // Weapon 3: Hoist `v_ndl = i8x16.splat(tgt)` ONCE before both 64 B/iter & 16 B/iter loops!
+            let v_ndl = num_params + func.locals.len().to_u32()
+            func.locals.push(ValType.V128)
             push_ctrl(mut out, 0u32)
             push_lget_i64c_tag(mut out, n_l, 16, 16u32)
             push_brif(mut out, 0)
-            emit_simd_memchr_core(mut func, mut out, p_l, tgt)
+            push_i32c(mut out, tgt)
+            push_simd(mut out, SIMD_I8X16_SPLAT)
+            push_lset(mut out, v_ndl)
+            // 4x unrolled 64 B/iter fast scan (`rem >= 64 && (p & 65535) <= 65472`)
+            push_ctrl(mut out, 0u32)
+            push_lget_i64c_tag(mut out, n_l, 64, 16u32)
+            push_brif(mut out, 0)
+            emit_simd_memchr_64_core(mut func, mut out, p_l, v_ndl)
+            push_lget_i64c_tag(mut out, n_l, 64, 13u32)
+            push_ltee(mut out, n_l)
+            push_i64c_tag(mut out, 64, 18u32)
+            push_brif(mut out, 0)
+            push_ctrl2(mut out, 4u32, 4u32)
+            // 16 B/iter tail scan reusing hoisted `$v_ndl` (guard `n_l >= 16`)
+            push_lget_i64c_tag(mut out, n_l, 16, 16u32)
+            push_brif(mut out, 0)
+            emit_simd_memchr_core(mut func, mut out, p_l, v_ndl)
             push_lget_i64c_tag(mut out, n_l, 16, 13u32)
             push_ltee(mut out, n_l)
             push_i64c_tag(mut out, 16, 18u32)
@@ -663,44 +738,45 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
         //     local.get $i; i64.const 1; i64.add; local.set $i
         //     br 1
         //   end
-        if !already_simd && code[i] == (Instr.Loop { bt: BlockType.Empty }) && bmap.match_end[i] != NO_INDEX {
+        if !already_simd && eq_empty_blk(code[i], 1u32) && bmap.match_end[i] != NO_INDEX {
             let le = bmap.match_end[i].to_u64()
             if le > i + 20 && le - i <= 50
-                && code[i + 1] == (Instr.Block { bt: BlockType.Empty })
-                && code[i + 2] == (Instr.Block { bt: BlockType.Empty })
+                && eq_empty_blk(code[i + 1], 0u32)
+                && eq_empty_blk(code[i + 2], 0u32)
                 && bmap.match_end[i + 1] == (le - 1).to_u32()
                 && bmap.match_end[i + 2] != NO_INDEX
                 && code[i + 3] is Instr.LocalGet { idx: c_l1 }
                 && code[i + 4] is Instr.LocalGet { idx: c_l2 }
                 && c_l1 != c_l2
-                && code[i + 5] == Instr.I64Ne
-                && code[i + 6] == (Instr.If { bt: BlockType.Empty })
+                && (code[i + 5] is Instr.I64Ne)
+                && eq_empty_blk(code[i + 6], 2u32)
                 && bmap.match_else[i + 6] == NO_INDEX
                 && code[i + 7] is Instr.LocalGet { idx: p_l }
                 && p_l != c_l1 && p_l != c_l2
-                && code[i + 8] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && eq_mem0(code[i + 8], 0u32)
                 && code[i + 9] is Instr.I32Const { v: tgt }
                 && tgt >= 0 && tgt <= 255
-                && code[i + 10] == Instr.I32Ne
-                && code[i + 11] == (Instr.BrIf { depth: 1 })
+                && (code[i + 10] is Instr.I32Ne)
+                && eq_brif(code[i + 11], 1)
             {
                 let b2_end = bmap.match_end[i + 2].to_u64()
                 // Identify which of (c_l1, c_l2) is incremented (`idx_l`) vs bound (`end_l`)!
                 if b2_end + 10 == le - 1
-                    && code[b2_end + 1] == (Instr.LocalGet { idx: p_l })
-                    && code[b2_end + 2] == (Instr.I32Const { v: 1 })
-                    && code[b2_end + 3] == Instr.I32Add
-                    && code[b2_end + 4] == (Instr.LocalSet { idx: p_l })
+                    && eq_lget(code[b2_end + 1], p_l)
+                    && eq_i32c(code[b2_end + 2], 1)
+                    && (code[b2_end + 3] is Instr.I32Add)
+                    && eq_lset(code[b2_end + 4], p_l)
                     && code[b2_end + 5] is Instr.LocalGet { idx: idx_l }
                     && (idx_l == c_l1 || idx_l == c_l2)
-                    && code[b2_end + 6] == (Instr.I64Const { v: 1 })
-                    && code[b2_end + 7] == Instr.I64Add
-                    && code[b2_end + 8] == (Instr.LocalSet { idx: idx_l })
-                    && code[b2_end + 9] == (Instr.Br { depth: 1 })
+                    && eq_i64c(code[b2_end + 6], 1)
+                    && (code[b2_end + 7] is Instr.I64Add)
+                    && eq_lset(code[b2_end + 8], idx_l)
+                    && eq_br(code[b2_end + 9], 1)
                 {
                     let end_l = if idx_l == c_l1 { c_l2 } else { c_l1 }
-                    // Prepend 16-byte SIMD128 fast-skip loop (strictly guarded by `i < end && (end - i) >= 16`
-                    // AND `(p & 65535) <= 65520` -> 100% sound & trap-exact!)
+                    // Weapon 3: Hoisted `v_ndl` + 4x 64 B/iter fast scan + 16 B/iter tail scan!
+                    let v_ndl = num_params + func.locals.len().to_u32()
+                    func.locals.push(ValType.V128)
                     push_ctrl(mut out, 0u32)
                     push_lget2(mut out, idx_l, end_l)
                     push_tag_brif(mut out, 18u32, 0)
@@ -708,7 +784,29 @@ priv fn vectorize_memchr_loops(mut func: FuncBody) -> bool {
                     push_tag(mut out, 13u32)
                     push_i64c_tag(mut out, 16, 16u32)
                     push_brif(mut out, 0)
-                    emit_simd_memchr_core(mut func, mut out, p_l, tgt)
+                    push_i32c(mut out, tgt)
+                    push_simd(mut out, SIMD_I8X16_SPLAT)
+                    push_lset(mut out, v_ndl)
+                    // 4x 64 B/iter fast loop
+                    push_ctrl(mut out, 0u32)
+                    push_lget2(mut out, end_l, idx_l)
+                    push_tag(mut out, 13u32)
+                    push_i64c_tag(mut out, 64, 16u32)
+                    push_brif(mut out, 0)
+                    emit_simd_memchr_64_core(mut func, mut out, p_l, v_ndl)
+                    push_lget_i64c_tag(mut out, idx_l, 64, 12u32)
+                    push_lset(mut out, idx_l)
+                    push_lget2(mut out, end_l, idx_l)
+                    push_tag(mut out, 13u32)
+                    push_i64c_tag(mut out, 64, 18u32)
+                    push_brif(mut out, 0)
+                    push_ctrl2(mut out, 4u32, 4u32)
+                    // 16 B/iter tail loop reusing hoisted `$v_ndl`
+                    push_lget2(mut out, end_l, idx_l)
+                    push_tag(mut out, 13u32)
+                    push_i64c_tag(mut out, 16, 16u32)
+                    push_brif(mut out, 0)
+                    emit_simd_memchr_core(mut func, mut out, p_l, v_ndl)
                     push_lget_i64c_tag(mut out, idx_l, 16, 12u32)
                     push_lset(mut out, idx_l)
                     push_lget2(mut out, end_l, idx_l)
@@ -795,8 +893,8 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
     while i < n {
         let matched = false
         // Match call-free innermost `Loop { Empty }` (not already inside `Else`!)
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let le = bmap.match_end[i].to_u64()
@@ -808,7 +906,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                 if i + 5 < le
                     && code[i + 1] is Instr.LocalGet { idx: hl }
                     && code[i + 2] is Instr.I64Load { offset: 16, .. }
-                    && code[i + 3] == Instr.I64Eqz
+                    && (code[i + 3] is Instr.I64Eqz)
                     && code[i + 4] is Instr.BrIf { depth: bd } && bd >= 1
                 {
                     has_bail = true
@@ -818,21 +916,21 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
 
                 // 2. Check countdown tail near `le`: `get cnt; const -1; add; tee cnt; eqz; eqz; br_if 0`
                 //    (optionally followed by 1 `br $outer` right before `le`!)
-                let br_pc = if code[le - 1] == (Instr.BrIf { depth: 0 }) {
+                let br_pc = if eq_brif(code[le - 1], 0) {
                     le - 1
-                } else if le >= i + 10 && (code[le - 1] is Instr.Br { .. }) && code[le - 2] == (Instr.BrIf { depth: 0 }) {
+                } else if le >= i + 10 && (code[le - 1] is Instr.Br { .. }) && eq_brif(code[le - 2], 0) {
                     le - 2
                 } else {
                     0
                 }
                 let cnt_l: u32 = NO_INDEX
                 if has_bail && br_pc > i + 25
-                    && code[br_pc - 1] == Instr.I32Eqz
-                    && code[br_pc - 2] == Instr.I64Eqz
+                    && (code[br_pc - 1] is Instr.I32Eqz)
+                    && (code[br_pc - 2] is Instr.I64Eqz)
                     && code[br_pc - 3] is Instr.LocalTee { idx: cl }
-                    && code[br_pc - 4] == Instr.I64Add
-                    && code[br_pc - 5] == (Instr.I64Const { v: -1 })
-                    && code[br_pc - 6] == (Instr.LocalGet { idx: cl })
+                    && (code[br_pc - 4] is Instr.I64Add)
+                    && eq_i64c(code[br_pc - 5], -1)
+                    && eq_lget(code[br_pc - 6], cl)
                     && cl != hdr_l
                 {
                     cnt_l = cl
@@ -858,39 +956,39 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                         // Must be call-free & innermost (no inner loops/blocks/calls/other writes!)
                         if (op is Instr.Loop { .. }) || (op is Instr.Block { .. }) || (op is Instr.If { .. })
                             || (op is Instr.Br { .. }) || (op is Instr.BrIf { .. }) || (op is Instr.BrTable { .. })
-                            || op == Instr.Return || op == Instr.Unreachable
+                            || (op is Instr.Return) || (op is Instr.Unreachable)
                             || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
-                            || op == (Instr.LocalSet { idx: hdr_l }) || op == (Instr.LocalTee { idx: hdr_l })
+                            || eq_lset(op, hdr_l) || eq_ltee(op, hdr_l)
                         {
                             ok = false; break
                         }
                         if st_pc == 0 && p + 25 < br_pc
-                            && op == (Instr.LocalGet { idx: hdr_l })
+                            && eq_lget(op, hdr_l)
                             && code[p + 1] is Instr.I32Load { offset: 0, .. }
                             && code[p + 2] is Instr.LocalSet { idx: tl }
-                            && code[p + 3] == (Instr.LocalGet { idx: tl })
+                            && eq_lget(code[p + 3], tl)
                             && code[p + 4] is Instr.LocalGet { idx: ol }
-                            && code[p + 5] == Instr.I32Add
+                            && (code[p + 5] is Instr.I32Add)
                             && code[p + 6] is Instr.LocalGet { idx: vl }
-                            && code[p + 7] == (Instr.I32Store8 { align: 0, offset: 0 })
-                            && code[p + 8] == (Instr.LocalGet { idx: hdr_l })
+                            && eq_mem0(code[p + 7], 2u32)
+                            && eq_lget(code[p + 8], hdr_l)
                             && code[p + 9] is Instr.I32Load { offset: 0, .. }
-                            && code[p + 10] == (Instr.LocalGet { idx: ol })
-                            && code[p + 11] == Instr.I32Add
-                            && code[p + 12] == (Instr.LocalTee { idx: tl })
-                            && code[p + 13] == (Instr.I32Const { v: 1 })
-                            && code[p + 14] == Instr.I32Add
-                            && code[p + 15] == (Instr.LocalGet { idx: vl })
-                            && code[p + 16] == (Instr.I32Const { v: 8 })
-                            && code[p + 17] == Instr.I32ShrU
-                            && code[p + 18] == (Instr.I32Store8 { align: 0, offset: 0 })
-                            && code[p + 19] == (Instr.LocalGet { idx: tl })
-                            && code[p + 20] == (Instr.I32Const { v: 2 })
-                            && code[p + 21] == Instr.I32Add
-                            && code[p + 22] == (Instr.LocalGet { idx: vl })
-                            && code[p + 23] == (Instr.I32Const { v: 16 })
-                            && code[p + 24] == Instr.I32ShrU
-                            && code[p + 25] == (Instr.I32Store8 { align: 0, offset: 0 })
+                            && eq_lget(code[p + 10], ol)
+                            && (code[p + 11] is Instr.I32Add)
+                            && eq_ltee(code[p + 12], tl)
+                            && eq_i32c(code[p + 13], 1)
+                            && (code[p + 14] is Instr.I32Add)
+                            && eq_lget(code[p + 15], vl)
+                            && eq_i32c(code[p + 16], 8)
+                            && (code[p + 17] is Instr.I32ShrU)
+                            && eq_mem0(code[p + 18], 2u32)
+                            && eq_lget(code[p + 19], tl)
+                            && eq_i32c(code[p + 20], 2)
+                            && (code[p + 21] is Instr.I32Add)
+                            && eq_lget(code[p + 22], vl)
+                            && eq_i32c(code[p + 23], 16)
+                            && (code[p + 24] is Instr.I32ShrU)
+                            && eq_mem0(code[p + 25], 2u32)
                             && tl != hdr_l && ol != hdr_l && vl != hdr_l && ol != tl
                         {
                             st_pc = p
@@ -913,18 +1011,18 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     let cnt_writes: u32 = 0
                     for p in bail_end..br_pc {
                         let op = code[p]
-                        if op == (Instr.LocalSet { idx: off_l }) || op == (Instr.LocalTee { idx: off_l }) {
+                        if eq_lset(op, off_l) || eq_ltee(op, off_l) {
                             off_writes += 1
-                            if p >= bail_end + 3 && op == (Instr.LocalSet { idx: off_l })
-                                && code[p - 3] == (Instr.LocalGet { idx: off_l })
+                            if p >= bail_end + 3 && eq_lset(op, off_l)
+                                && eq_lget(code[p - 3], off_l)
                                 && code[p - 2] is Instr.I32Const { v: sv }
                                 && sv >= 2 && sv <= 65536 && (sv & 1) == 0
-                                && code[p - 1] == Instr.I32Add
+                                && (code[p - 1] is Instr.I32Add)
                             {
                                 stride = sv
                             }
                         }
-                        if (op == (Instr.LocalSet { idx: cnt_l }) || op == (Instr.LocalTee { idx: cnt_l })) && p != br_pc - 3 {
+                        if (eq_lset(op, cnt_l) || eq_ltee(op, cnt_l)) && p != br_pc - 3 {
                             cnt_writes += 1
                         }
                         if tex_pc == 0 && p < st_pc && p + 1 < st_pc
@@ -939,7 +1037,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     // Verify `tex_hdr_l` is invariant across the loop (if found)
                     if tex_hdr_l != NO_INDEX {
                         for p in bail_end..br_pc {
-                            if code[p] == (Instr.LocalSet { idx: tex_hdr_l }) || code[p] == (Instr.LocalTee { idx: tex_hdr_l }) {
+                            if eq_lset(code[p], tex_hdr_l) || eq_ltee(code[p], tex_hdr_l) {
                                 tex_hdr_l = NO_INDEX
                                 tex_pc = 0
                                 break
@@ -971,13 +1069,13 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     push_lget_i64c_tag(mut out, cnt_l, 1, 13u32)
                     push_i64c_tag(mut out, 4095, 17u32)
                     push_lget(mut out, hdr_l)
-                    out.push(Instr.I64Load { align: 3, offset: 16 })
+                    push_mem(mut out, 2u32, 3, 16)
                     push_tag2(mut out, 14u32, 4u32)
                     push_tag(mut out, 2u32)
                     push_ctrl(mut out, 2u32)
                     // Compute `fb_l = [hdr+0]`, `fbs_l = fb_l + off_l`, `fbe_l = fbs_l + cnt*stride + 4`
                     push_lget(mut out, hdr_l)
-                    out.push(Instr.I32Load { align: 2, offset: 0 })
+                    push_mem(mut out, 0u32, 2, 0)
                     push_ltee(mut out, fb_l)
                     push_lget_tag(mut out, off_l, 0u32)
                     push_ltee(mut out, fbs_l)
@@ -999,7 +1097,7 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                     // Hoist `tex_ptr` once before fast loop!
                     if tex_hdr_l != NO_INDEX {
                         push_lget(mut out, tex_hdr_l)
-                        out.push(Instr.I32Load { align: 2, offset: tex_off })
+                        push_mem(mut out, 0u32, 2, tex_off)
                         push_lset(mut out, tex_l_reg)
                     }
                     // Build hoisted fast loop (no bail check, hoisted `fb_l` & `tex_l_reg`, `store16 + store8`!)
@@ -1018,12 +1116,12 @@ priv fn hoist_versioned_strided_loops(mut func: FuncBody, num_params: u32) -> bo
                             push_tag(mut fast_l, 0u32)
                             push_ltee(mut fast_l, tmp_l)
                             push_lget(mut fast_l, col_l)
-                            fast_l.push(Instr.I32Store16 { align: 0, offset: 0 })
+                            push_mem(mut fast_l, 4u32, 0, 0)
                             push_lget_i32c_tag(mut fast_l, tmp_l, 2, 0u32)
                             push_lget(mut fast_l, col_l)
                             push_i32c(mut fast_l, 16)
                             fast_l.push(Instr.I32ShrU)
-                            fast_l.push(Instr.I32Store8 { align: 0, offset: 0 })
+                            push_mem(mut fast_l, 5u32, 0, 0)
                             q += 26
                             continue
                         }
@@ -1131,8 +1229,8 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
     let i: u64 = 0
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 2 && code[i - 1] == Instr.End && code[i - 2] == (Instr.Br { depth: 1 }))
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 2 && (code[i - 1] is Instr.End) && eq_br(code[i - 2], 1))
             && bmap.match_end[i] != NO_INDEX
         {
             let le = bmap.match_end[i].to_u64()
@@ -1148,8 +1246,8 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
                     let op = code[p]
                     if op is Instr.LocalGet { idx: hl }
                         && code[p + 1] is Instr.I64Load { align: al, offset: off }
-                        && code[p + 2] == Instr.I64Eqz
-                        && code[p + 3] == (Instr.If { bt: BlockType.Empty })
+                        && (code[p + 2] is Instr.I64Eqz)
+                        && eq_empty_blk(code[p + 3], 2u32)
                         && bmap.match_else[p + 3] == NO_INDEX
                         && bmap.match_end[p + 3] != NO_INDEX
                     {
@@ -1163,7 +1261,7 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
                     // Must be strictly straight-line with zero side effects before `cond_pc`!
                     if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. })
                         || (op is Instr.Br { .. }) || (op is Instr.BrIf { .. }) || (op is Instr.BrTable { .. })
-                        || op == Instr.Return || op == Instr.Unreachable
+                        || (op is Instr.Return) || (op is Instr.Unreachable)
                         || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
                         || (op is Instr.ReturnCall { .. }) || (op is Instr.ReturnCallIndirect { .. })
                         || (op is Instr.GlobalSet { .. }) || (op is Instr.TableSet { .. }) || (op is Instr.TableGrow { .. })
@@ -1183,7 +1281,7 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
                     while q < le {
                         let qop = code[q]
                         if qop is Instr.Loop { .. } { ok = false; break }
-                        if qop == (Instr.LocalSet { idx: hdr_l }) || qop == (Instr.LocalTee { idx: hdr_l }) {
+                        if eq_lset(qop, hdr_l) || eq_ltee(qop, hdr_l) {
                             ok = false; break
                         }
                         let is_call = (qop is Instr.Call { .. }) || (qop is Instr.CallIndirect { .. })
@@ -1204,7 +1302,7 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
                         push_ctrl(mut out, 0u32) // $bail
                         push_ctrl(mut out, 1u32)
                         push_lget(mut out, hdr_l)
-                        out.push(Instr.I64Load { align: ld_al, offset: ld_off })
+                        push_mem(mut out, 2u32, ld_al, ld_off)
                         push_tag_brif(mut out, 14u32, 1)
                         // Emit `<prefix>` (`i+1..cond_pc`) and `<suffix>` (`if_end+1..le`) with `init_nd = 1`, `delta = 2`!
                         emit_slice_inc_br_by_nd(code, i + 1, cond_pc, 1, 2, mut out, func.br_tables, mut new_br_tables)
@@ -1259,7 +1357,7 @@ priv fn split_cold_call_loops(mut func: FuncBody) -> bool {
 // ----------------------------------------------------------------------------
 priv fn emit_inverted_cond(code: Vec<Instr>, cond_s: u64, brif_pc: u64, mut out: Vec<Instr>) {
     let last = code[brif_pc - 1]
-    if last == Instr.I32Eqz && brif_pc > cond_s + 1 {
+    if (last is Instr.I32Eqz) && brif_pc > cond_s + 1 {
         for p in cond_s..(brif_pc - 1) { out.push(code[p]) }
         return
     }
@@ -1284,14 +1382,14 @@ priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
     while i < n {
         let matched = false
         if i + 6 < n
-            && code[i] == (Instr.Block { bt: BlockType.Empty })
-            && code[i + 1] == (Instr.Loop { bt: BlockType.Empty })
+            && eq_empty_blk(code[i], 0u32)
+            && eq_empty_blk(code[i + 1], 1u32)
             && bmap.match_end[i] != NO_INDEX
             && bmap.match_end[i + 1] != NO_INDEX
         {
             let be = bmap.match_end[i].to_u64()
             let le = bmap.match_end[i + 1].to_u64()
-            if be == le + 1 && le >= i + 6 && le - i <= 240 && code[le - 1] == (Instr.Br { depth: 0 }) {
+            if be == le + 1 && le >= i + 6 && le - i <= 240 && eq_br(code[le - 1], 0) {
                 // Find pure non-memory 1..4 op condition ending in `BrIf { depth: 1 }`
                 let cond_s = i + 2
                 let brif_pc: u64 = 0
@@ -1300,7 +1398,7 @@ priv fn invert_while_loops(mut func: FuncBody, at: ArityTables) -> bool {
                 let k = cond_s
                 while k < lim {
                     let cop = code[k]
-                    if cop == (Instr.BrIf { depth: 1 }) {
+                    if eq_brif(cop, 1) {
                         if h == 1 && k > cond_s { brif_pc = k }
                         break
                     }
@@ -1441,21 +1539,21 @@ priv fn emit_disjoint_range_guard(mut out: Vec<Instr>, a_l: u32, b_l: u32, cnt_l
 
 priv fn match_ptr_inc(code: Vec<Instr>, pc: u64, stride: i32) -> u32 {
     if code[pc] is Instr.LocalGet { idx: p }
-        && code[pc + 1] == (Instr.I32Const { v: stride })
-        && code[pc + 2] == Instr.I32Add
-        && code[pc + 3] == (Instr.LocalSet { idx: p })
+        && eq_i32c(code[pc + 1], stride)
+        && (code[pc + 2] is Instr.I32Add)
+        && eq_lset(code[pc + 3], p)
     { p } else { NO_INDEX }
 }
 
 priv fn match_cnt_dec_br0(code: Vec<Instr>, pc: u64, le: u64, step: i64) -> u32 {
     if pc + 6 == le - 1
         && code[pc] is Instr.LocalGet { idx: cl }
-        && ((code[pc + 1] == (Instr.I64Const { v: -step }) && code[pc + 2] == Instr.I64Add)
-            || (code[pc + 1] == (Instr.I64Const { v: step }) && code[pc + 2] == Instr.I64Sub))
-        && code[pc + 3] == (Instr.LocalTee { idx: cl })
-        && ((code[pc + 4] == Instr.I64Eqz && code[pc + 5] == Instr.I32Eqz)
-            || (code[pc + 4] == (Instr.I64Const { v: 0i64 }) && code[pc + 5] == Instr.I64Ne))
-        && code[le - 1] == (Instr.BrIf { depth: 0 })
+        && ((eq_i64c(code[pc + 1], -step) && (code[pc + 2] is Instr.I64Add))
+            || (eq_i64c(code[pc + 1], step) && (code[pc + 2] is Instr.I64Sub)))
+        && eq_ltee(code[pc + 3], cl)
+        && (((code[pc + 4] is Instr.I64Eqz) && (code[pc + 5] is Instr.I32Eqz))
+            || (eq_i64c(code[pc + 4], 0i64) && (code[pc + 5] is Instr.I64Ne)))
+        && eq_brif(code[le - 1], 0)
     { cl } else { NO_INDEX }
 }
 
@@ -1480,8 +1578,8 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_
 
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let scan_s = if i > 32 { i - 32 } else { 0 }
@@ -1492,7 +1590,7 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_
             let blen = le - i
             if !already_vec && blen >= 16 && blen <= 28
                 && code[i + 1] is Instr.LocalGet { idx: p_l }
-                && code[i + 2] == (Instr.LocalGet { idx: p_l })
+                && eq_lget(code[i + 2], p_l)
             {
                 let is_f32 = (code[i + 3] is Instr.F32Load { offset: 0, .. })
                     && (code[i + 6] is Instr.F32Store { offset: 0, .. })
@@ -1508,11 +1606,11 @@ priv fn vectorize_inplace_map_loops(mut func: FuncBody, jp: FuncJitProfile, mem_
                     let q_l: u32 = NO_INDEX
                     let inc_pc: u64 = i + 7
                     if i + 16 < le
-                        && code[i + 7] == (Instr.LocalGet { idx: p_l })
-                        && code[i + 8] == (Instr.I32Const { v: 4 })
-                        && code[i + 9] == Instr.I32Add
+                        && eq_lget(code[i + 7], p_l)
+                        && eq_i32c(code[i + 8], 4)
+                        && (code[i + 9] is Instr.I32Add)
                         && code[i + 10] is Instr.LocalTee { idx: ql } && ql != p_l
-                        && code[i + 11] == (Instr.LocalGet { idx: ql })
+                        && eq_lget(code[i + 11], ql)
                         && code[i + 12] == code[i + 3]
                         && code[i + 13] == c_op
                         && code[i + 14] == code[i + 5]
@@ -1592,8 +1690,8 @@ priv fn vectorize_multi_array_map_loops(mut func: FuncBody, jp: FuncJitProfile, 
 
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let scan_s = if i > 32 { i - 32 } else { 0 }
@@ -1728,8 +1826,8 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
 
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let scan_s = if i > 40 { i - 40 } else { 0 }
@@ -1751,7 +1849,7 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
                 if !is_dot
                     && code[i + 2] is Instr.LocalGet { idx: al } && al != acc_l
                     && code[i + 3] is Instr.I32Load { offset: 0, .. }
-                    && code[i + 5] == (Instr.LocalSet { idx: acc_l })
+                    && eq_lset(code[i + 5], acc_l)
                     && match_ptr_inc(code, i + 6, 4) == al
                 {
                     let rop = code[i + 4]
@@ -1773,9 +1871,9 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
                     && code[i + 3] is Instr.I32Load { offset: 0, .. }
                     && code[i + 4] is Instr.LocalGet { idx: bl } && bl != acc_l && bl != al
                     && code[i + 5] is Instr.I32Load { offset: 0, .. }
-                    && code[i + 6] == Instr.I32Mul
-                    && code[i + 7] == Instr.I32Add
-                    && code[i + 8] == (Instr.LocalSet { idx: acc_l })
+                    && (code[i + 6] is Instr.I32Mul)
+                    && (code[i + 7] is Instr.I32Add)
+                    && eq_lset(code[i + 8], acc_l)
                 {
                     let p0 = match_ptr_inc(code, i + 9, 4)
                     let p1 = match_ptr_inc(code, i + 13, 4)
@@ -1809,7 +1907,7 @@ priv fn vectorize_i32_reduction_loops(mut func: FuncBody, num_params: u32, jp: F
                     }
 
                     push_ctrl(mut out, 2u32)
-                    let id_v = if red_op == Instr.I32And { -1 } else { 0 }
+                    let id_v = if (red_op is Instr.I32And) { -1 } else { 0 }
                     push_i32c(mut out, id_v)
                     push_simd(mut out, SIMD_I32X4_SPLAT)
                     if do_2x {
@@ -1884,7 +1982,7 @@ priv fn vectorize_memcmp_loops(mut func: FuncBody, jp: FuncJitProfile) -> bool {
     while i < n {
         let matched = false
         if i + 23 < n
-            && code[i] == (Instr.Loop { bt: BlockType.Empty })
+            && eq_empty_blk(code[i], 1u32)
             && bmap.match_end[i] == (i + 23).to_u32()
         {
             let scan_s = if i > 44 { i - 44 } else { 0 }
@@ -1893,22 +1991,22 @@ priv fn vectorize_memcmp_loops(mut func: FuncBody, jp: FuncJitProfile) -> bool {
             } else { false }
             if !already_vec
                 && code[i + 1] is Instr.LocalGet { idx: cnt_l }
-                && code[i + 2] == Instr.I64Eqz
+                && (code[i + 2] is Instr.I64Eqz)
                 && code[i + 3] is Instr.BrIf { depth: d_eq } && d_eq >= 1
                 && code[i + 4] is Instr.LocalGet { idx: a_l } && a_l != cnt_l
-                && code[i + 5] == (Instr.I32Load8U { align: 0, offset: 0 })
+                && eq_mem0(code[i + 5], 0u32)
                 && code[i + 6] is Instr.LocalGet { idx: b_l } && b_l != cnt_l && b_l != a_l
-                && code[i + 7] == (Instr.I32Load8U { align: 0, offset: 0 })
-                && code[i + 8] == Instr.I32Ne
+                && eq_mem0(code[i + 7], 0u32)
+                && (code[i + 8] is Instr.I32Ne)
                 && code[i + 9] is Instr.BrIf { depth: d_ne } && d_ne >= 1
-                && code[i + 22] == (Instr.Br { depth: 0 })
+                && eq_br(code[i + 22], 0)
             {
                 let p0 = match_ptr_inc(code, i + 10, 1)
                 let p1 = match_ptr_inc(code, i + 14, 1)
-                let cnt_dec = code[i + 18] == (Instr.LocalGet { idx: cnt_l })
-                    && ((code[i + 19] == (Instr.I64Const { v: -1i64 }) && code[i + 20] == Instr.I64Add)
-                        || (code[i + 19] == (Instr.I64Const { v: 1i64 }) && code[i + 20] == Instr.I64Sub))
-                    && code[i + 21] == (Instr.LocalSet { idx: cnt_l })
+                let cnt_dec = eq_lget(code[i + 18], cnt_l)
+                    && ((eq_i64c(code[i + 19], -1i64) && (code[i + 20] is Instr.I64Add))
+                        || (eq_i64c(code[i + 19], 1i64) && (code[i + 20] is Instr.I64Sub)))
+                    && eq_lset(code[i + 21], cnt_l)
                 if cnt_dec && ((p0 == a_l && p1 == b_l) || (p0 == b_l && p1 == a_l))
                     && jit_allow_loop_unroll(jp, 24u32, 0u32)
                 {
@@ -2011,8 +2109,8 @@ priv fn vectorize_predicated_loops(mut func: FuncBody, jp: FuncJitProfile, mem_a
 
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let scan_s = if i > 40 { i - 40 } else { 0 }
@@ -2034,7 +2132,7 @@ priv fn vectorize_predicated_loops(mut func: FuncBody, jp: FuncJitProfile, mem_a
                 let ccmp_pc = st_pc - 3
                 let ld_pc = st_pc - 4
                 let src_pc = st_pc - 5
-                if code[sel_pc] == Instr.Select && code[src_pc] is Instr.LocalGet { idx: src_l }
+                if (code[sel_pc] is Instr.Select) && code[src_pc] is Instr.LocalGet { idx: src_l }
                     && ((!is_2arr && src_l == dst_l) || (is_2arr && src_l != dst_l))
                 {
                     let ld_op = code[ld_pc]
@@ -2058,9 +2156,9 @@ priv fn vectorize_predicated_loops(mut func: FuncBody, jp: FuncJitProfile, mem_a
                         if span_tf == 2 && kind_const_ok(code[i + 2], kind, false) && kind_const_ok(code[i + 3], kind, false) {
                             vt_c = code[i + 2]; vf_c = code[i + 3]; tf_ok = true
                         } else if span_tf == 3 {
-                            if code[i + 2] == (Instr.LocalGet { idx: src_l }) && code[i + 3] == ld_op && kind_const_ok(code[i + 4], kind, false) {
+                            if eq_lget(code[i + 2], src_l) && code[i + 3] == ld_op && kind_const_ok(code[i + 4], kind, false) {
                                 vt_is_ld = true; vf_c = code[i + 4]; tf_ok = true
-                            } else if kind_const_ok(code[i + 2], kind, false) && code[i + 3] == (Instr.LocalGet { idx: src_l }) && code[i + 4] == ld_op {
+                            } else if kind_const_ok(code[i + 2], kind, false) && eq_lget(code[i + 3], src_l) && code[i + 4] == ld_op {
                                 vt_c = code[i + 2]; vf_is_ld = true; tf_ok = true
                             }
                         }
@@ -2149,8 +2247,8 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
 
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let le = bmap.match_end[i].to_u64()
@@ -2168,12 +2266,12 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
                 && code[i + 1] is Instr.LocalGet { idx: dst_l }
                 && ((code[i + 2] is Instr.LocalGet { .. }) || (code[i + 2] is Instr.I32Const { .. }))
                 && code[i + 3] is Instr.LocalGet { idx: src_l }
-                && code[i + 4] == (Instr.I32Load8U { align: 0, offset: 0 })
-                && code[i + 5] == (Instr.I32Const { v: 15 })
-                && code[i + 6] == Instr.I32And
-                && code[i + 7] == Instr.I32Add
-                && code[i + 8] == (Instr.I32Load8U { align: 0, offset: 0 })
-                && code[i + 9] == (Instr.I32Store8 { align: 0, offset: 0 })
+                && eq_mem0(code[i + 4], 0u32)
+                && eq_i32c(code[i + 5], 15)
+                && (code[i + 6] is Instr.I32And)
+                && (code[i + 7] is Instr.I32Add)
+                && eq_mem0(code[i + 8], 0u32)
+                && eq_mem0(code[i + 9], 2u32)
                 && jit_allow_loop_unroll(jp, 25u32, 1u32)
             {
                 let lut_op = code[i + 2]
@@ -2242,9 +2340,9 @@ priv fn vectorize_widening_and_swizzle_loops(mut func: FuncBody, num_params: u32
                 && code[i + 3] is Instr.I32Load16S { offset: 0, .. }
                 && code[i + 4] is Instr.LocalGet { idx: b_l } && b_l != acc_l && b_l != a_l
                 && code[i + 5] is Instr.I32Load16S { offset: 0, .. }
-                && code[i + 6] == Instr.I32Mul
-                && code[i + 7] == Instr.I32Add
-                && code[i + 8] == (Instr.LocalSet { idx: acc_l })
+                && (code[i + 6] is Instr.I32Mul)
+                && (code[i + 7] is Instr.I32Add)
+                && eq_lset(code[i + 8], acc_l)
                 && jit_allow_loop_unroll(jp, 24u32, 1u32)
             {
                 let p0 = match_ptr_inc(code, i + 9, 2)
@@ -2309,9 +2407,9 @@ priv fn vectorize_slp_4x_const_stores(mut func: FuncBody) -> bool {
     while i < n {
         if i + 11 < n
             && code[i] is Instr.I32Const { v: base_a }
-            && code[i + 3] == (Instr.I32Const { v: base_a })
-            && code[i + 6] == (Instr.I32Const { v: base_a })
-            && code[i + 9] == (Instr.I32Const { v: base_a })
+            && eq_i32c(code[i + 3], base_a)
+            && eq_i32c(code[i + 6], base_a)
+            && eq_i32c(code[i + 9], base_a)
             && code[i + 1] == code[i + 4] && code[i + 1] == code[i + 7] && code[i + 1] == code[i + 10]
         {
             let c_op = code[i + 1]
@@ -2346,6 +2444,111 @@ priv fn vectorize_slp_4x_const_stores(mut func: FuncBody) -> bool {
                     changed = true
                     i += 12
                     continue
+                }
+            }
+        }
+        out.push(code[i])
+        i += 1
+    }
+    if changed { func.code = move out }
+    changed
+}
+
+// Overdrive v16.0 Weapon 4: Constant-Trip Small-Loop Full Unrolling (`2..=4` iters)
+// & Flag Specialization (100% sound, JIT-gated, zero branch-depth rewriting via `Block(Empty)`!).
+// Matches:
+//   `i32.const C0; local.set $iv; loop { <body (no inner loops, no writes to $iv, no br to loop)>
+//    local.get $iv; i32.const STEP; i32.add; local.tee $iv; i32.const C1; <lt_u|lt_s|ne>; br_if 0 } end`
+// with exact `trip in 2..=4` and `body_len * trip <= 220`, substituting `I32Const(C0 + t*STEP)` for
+// every `LocalGet $iv` inside each unrolled copy so downstream peephole/CFG folds `select`/`if (iv & 1)`!
+priv fn unroll_const_trip_loops(mut func: FuncBody, jp: FuncJitProfile) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 12 || n > 2500 { return false }
+    let has_loop = for k in 0..n { if code[k] is Instr.Loop { .. } { break true } } else { false }
+    if !has_loop { return false }
+
+    let bmap = compute_block_map(code)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 64)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        if i >= 2 && i + 10 < n && eq_empty_blk(code[i], 1u32) && bmap.match_end[i] != NO_INDEX
+            && out.len() >= 2
+            && out[out.len() - 2] is Instr.I32Const { v: c0 }
+            && out[out.len() - 1] is Instr.LocalSet { idx: iv_l }
+        {
+            let le = bmap.match_end[i].to_u64()
+            if le > i + 8 && le - i <= 88
+                && eq_lget(code[le - 7], iv_l)
+                && code[le - 6] is Instr.I32Const { v: step }
+                && (code[le - 5] is Instr.I32Add)
+                && eq_ltee(code[le - 4], iv_l)
+                && code[le - 3] is Instr.I32Const { v: c1 }
+                && eq_brif(code[le - 1], 0)
+            {
+                let cmp = code[le - 2]
+                let is_lt = (cmp is Instr.I32LtU) || (cmp is Instr.I32LtS)
+                let is_ne = cmp is Instr.I32Ne
+                let trip: i64 = 0
+                if step > 0 && c0 >= 0 && c1 > c0 && (is_lt || is_ne) {
+                    let diff = c1.to_i64() - c0.to_i64()
+                    let st64 = step.to_i64()
+                    if is_ne {
+                        if diff % st64 == 0 { trip = diff / st64 }
+                    } else {
+                        trip = (diff + st64 - 1) / st64
+                    }
+                }
+                let body_s = i + 1
+                let body_e = le - 7
+                let blen = body_e - body_s
+                if trip >= 2 && trip <= 4 && blen > 0 && blen * trip.to_u64() <= 220
+                    && jit_allow_loop_unroll(jp, blen.to_u32(), trip.to_u32())
+                {
+                    // Verify body has no inner loops, no writes to `$iv`, no `BrTable`, and no `Br`/`BrIf` targeting loop depth!
+                    let ok = true
+                    let rd: u32 = 0
+                    for p in body_s..body_e {
+                        let op = code[p]
+                        match op {
+                            Instr.Loop { .. } | Instr.BrTable { .. } => { ok = false; break }
+                            Instr.Block { .. } | Instr.If { .. } => { rd += 1 }
+                            Instr.End => { if rd > 0 { rd -= 1 } }
+                            Instr.Br { depth } | Instr.BrIf { depth } => {
+                                if depth == rd { ok = false; break }
+                            }
+                            Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                                if idx == iv_l { ok = false; break }
+                            }
+                            _ => ()
+                        }
+                    }
+                    if ok && rd == 0 {
+                        // Drop initial `c0; local.set $iv`, emit `Block(Empty)` with unrolled specialized copies + exact final `$iv`!
+                        let _ = pop_i_lo(mut out)
+                        let _ = pop_i_lo(mut out)
+                        push_ctrl(mut out, 0u32)
+                        let t: i64 = 0
+                        while t < trip {
+                            let cur_v = (c0.to_i64() + t * step.to_i64()).to_i32()
+                            for p in body_s..body_e {
+                                if eq_lget(code[p], iv_l) {
+                                    push_i32c(mut out, cur_v)
+                                } else {
+                                    out.push(code[p])
+                                }
+                            }
+                            t += 1
+                        }
+                        let final_v = (c0.to_i64() + trip * step.to_i64()).to_i32()
+                        push_i32c(mut out, final_v)
+                        push_lset(mut out, iv_l)
+                        push_ctrl(mut out, 4u32)
+                        changed = true
+                        i = le + 1
+                        continue
+                    }
                 }
             }
         }
@@ -2413,7 +2616,10 @@ pub fn pass_loop_sroa_and_simd(mut m: Module, level: OptLevel) -> bool {
         if speed_mode && has_mem0 && vectorize_slp_4x_const_stores(mut f) {
             any_changed = true
         }
-        if speed_mode && has_mem0 && vectorize_memchr_loops(mut f) {
+        if speed_mode && has_mem0 && vectorize_memchr_loops(mut f, np) {
+            any_changed = true
+        }
+        if speed_mode && unroll_const_trip_loops(mut f, analyze_func_jit(f, np)) {
             any_changed = true
         }
         if speed_mode && has_mem0 && split_cold_call_loops(mut f) {

@@ -60,7 +60,7 @@ priv fn pass_hot_cold_split_scan_func(
                 let blen = be - bs
                 if blen < 10 || blen > 120 { continue }
 
-                let is_trap = code[be - 1] == Instr.Unreachable
+                let is_trap = code[be - 1] is Instr.Unreachable
                 if !is_trap {
                     // BOLT SplitFunctions v2: under BPGO v2, also outline 0-hit non-trapping
                     // If(Empty) arms (>= 12 ops, not_taken >= 100, taken == 0) out of hot callers!
@@ -199,12 +199,12 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
             if op is Instr.LocalGet { idx: lidx } {
                 let slot: u32 = 0
                 for li in 0..locs.len() { if locs[li] == lidx { slot = li.to_u32(); break } }
-                h_code.push(Instr.LocalGet { idx: slot })
+                push_lget(mut h_code, slot)
             } else {
                 h_code.push(op)
             }
         }
-        h_code.push(Instr.End)
+        push_ctrl(mut h_code, 4u32)
 
         let tidx = find_or_add_func_type(mut m, move param_vts, [])
         let helper_idx = num_imp + m.funcs.len().to_u32()
@@ -253,13 +253,13 @@ pub fn pass_hot_cold_split_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) 
                             let exists = for li in 0..seen.len() { if seen[li] == lidx { break true } } else { false }
                             if !exists {
                                 seen.push(lidx)
-                                new_code.push(Instr.LocalGet { idx: lidx })
+                                push_lget(mut new_code, lidx)
                             }
                         }
                     }
-                    new_code.push(Instr.Call { func_idx: sp_hidx[k_i] })
+                    push_call(mut new_code, sp_hidx[k_i])
                     if sp_trap[k_i] {
-                        new_code.push(Instr.Unreachable)
+                        push_unreach(mut new_code)
                     }
                     pc = be
                     si += 1

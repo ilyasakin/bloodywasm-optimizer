@@ -126,18 +126,18 @@ priv fn kb_eval_cmp(a: KnownBits, b: KnownBits, op: Instr) -> Option<i32> {
     if m == 0u64 || b.mask != m { return .None }
     let provably_ne = ((a.one & b.zero) | (a.zero & b.one)) != 0u64
     let both_const = kb_is_const(a) && kb_is_const(b)
-    if op == Instr.I32Eq || op == Instr.I64Eq {
+    if (op is Instr.I32Eq) || (op is Instr.I64Eq) {
         if provably_ne { return .Some(0) }
         if both_const { return .Some(if a.one == b.one { 1 } else { 0 }) }
         return .None
     }
-    if op == Instr.I32Ne || op == Instr.I64Ne {
+    if (op is Instr.I32Ne) || (op is Instr.I64Ne) {
         if provably_ne { return .Some(1) }
         if both_const { return .Some(if a.one != b.one { 1 } else { 0 }) }
         return .None
     }
-    let is_signed = op == Instr.I32LtS || op == Instr.I64LtS || op == Instr.I32LeS || op == Instr.I64LeS
-        || op == Instr.I32GtS || op == Instr.I64GtS || op == Instr.I32GeS || op == Instr.I64GeS
+    let is_signed = (op is Instr.I32LtS) || (op is Instr.I64LtS) || (op is Instr.I32LeS) || (op is Instr.I64LeS)
+        || (op is Instr.I32GtS) || (op is Instr.I64GtS) || (op is Instr.I32GeS) || (op is Instr.I64GeS)
     let sbit: u64 = if !is_signed { 0u64 } else if m == M32 { 0x8000_0000u64 } else { 0x8000_0000_0000_0000u64 }
     let a_min = (a.one & (sbit ^ M64)) | (a.zero & sbit)
     let a_max = (((a.zero & (sbit ^ M64)) | (a.one & sbit)) ^ M64) & m
@@ -199,16 +199,16 @@ priv fn is_sp_ctrl(op: Instr) -> bool {
 
 pub fn is_uncond_term(op: Instr) -> bool {
     (op is Instr.Br { .. }) || (op is Instr.BrTable { .. })
-        || op == Instr.Return || (op is Instr.ReturnCall { .. })
-        || (op is Instr.ReturnCallIndirect { .. }) || op == Instr.Unreachable
+        || (op is Instr.Return) || (op is Instr.ReturnCall { .. })
+        || (op is Instr.ReturnCallIndirect { .. }) || (op is Instr.Unreachable)
 }
 
 pub fn step_unreach_depth(op: Instr, mut depth: u32) -> bool {
     if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. }) {
         depth += 1u32
-    } else if op == Instr.Else {
+    } else if (op is Instr.Else) {
         if depth == 1u32 { depth = 0u32; return true }
-    } else if op == Instr.End {
+    } else if (op is Instr.End) {
         depth -= 1u32
         if depth == 0u32 { return true }
     }
@@ -254,10 +254,10 @@ priv fn souper_demanded_bits_func(mut func: FuncBody) -> bool {
             }
             if c_u is .Some(cv) {
                 let is_i32_c = p2 is Instr.I32Const { .. }
-                let strip = (is_i32_c && p1 == Instr.I32And && (cv & dem) == dem)
-                    || (!is_i32_c && p1 == Instr.I64And && (cv & dem) == dem)
-                    || (is_i32_c && (p1 == Instr.I32Or || p1 == Instr.I32Xor || p1 == Instr.I32Add) && (cv & dem) == 0u64)
-                    || (!is_i32_c && (p1 == Instr.I64Or || p1 == Instr.I64Xor || p1 == Instr.I64Add) && (cv & dem) == 0u64)
+                let strip = (is_i32_c && (p1 is Instr.I32And) && (cv & dem) == dem)
+                    || (!is_i32_c && (p1 is Instr.I64And) && (cv & dem) == dem)
+                    || (is_i32_c && ((p1 is Instr.I32Or) || (p1 is Instr.I32Xor) || (p1 is Instr.I32Add)) && (cv & dem) == 0u64)
+                    || (!is_i32_c && ((p1 is Instr.I64Or) || (p1 is Instr.I64Xor) || (p1 is Instr.I64Add)) && (cv & dem) == 0u64)
                 if strip {
                     let _ = pop_i_sp(mut out)
                     let _ = pop_i_sp(mut out)
@@ -321,19 +321,19 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                     let cur_k = if loc_gen[lu] == gen { loc_kb[lu] } else { kb_none() }
                     if rhs is Instr.I32Const { v: c } {
                         let base = if cur_k.mask == M32 { cur_k } else { kb_unk(M32) }
-                        if cmp == Instr.I32GeU && c.to_u32() > 0u32 {
+                        if (cmp is Instr.I32GeU) && c.to_u32() > 0u32 {
                             loc_kb[lu] = KnownBits { zero: base.zero | high_zero_mask_lt(c.to_u32().to_u64(), M32), one: base.one, mask: M32 }
                             if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
-                        } else if cmp == Instr.I32LtS && c == 0 {
+                        } else if (cmp is Instr.I32LtS) && c == 0 {
                             loc_kb[lu] = KnownBits { zero: base.zero | 0x8000_0000u64, one: base.one, mask: M32 }
                             if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
                         }
                     } else if rhs is Instr.I64Const { v: c } {
                         let base = if cur_k.mask == M64 { cur_k } else { kb_unk(M64) }
-                        if cmp == Instr.I64GeU && c.to_u64() > 0u64 {
+                        if (cmp is Instr.I64GeU) && c.to_u64() > 0u64 {
                             loc_kb[lu] = KnownBits { zero: base.zero | high_zero_mask_lt(c.to_u64(), M64), one: base.one, mask: M64 }
                             if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
-                        } else if cmp == Instr.I64LtS && c == 0i64 {
+                        } else if (cmp is Instr.I64LtS) && c == 0i64 {
                             loc_kb[lu] = KnownBits { zero: base.zero | 0x8000_0000_0000_0000u64, one: base.one, mask: M64 }
                             if (loc_kb[lu].zero & loc_kb[lu].one) == 0u64 { loc_gen[lu] = gen }
                         }
@@ -354,9 +354,9 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
 
         let avail = out.len() - bb_start
         // 1. Provable unary `eqz` folding (`x | nz_const; eqz -> drop; 0`!)
-        if (op == Instr.I32Eqz || op == Instr.I64Eqz) && !vstack.is_empty() {
+        if ((op is Instr.I32Eqz) || (op is Instr.I64Eqz)) && !vstack.is_empty() {
             let a = vstack[vstack.len() - 1]
-            let want_m = if op == Instr.I32Eqz { M32 } else { M64 }
+            let want_m = if (op is Instr.I32Eqz) { M32 } else { M64 }
             if a.mask == want_m && (a.one != 0u64 || a.zero == want_m) {
                 let res: i32 = if a.one != 0u64 { 0 } else { 1 }
                 let _ = pop_kb(mut vstack)
@@ -391,9 +391,9 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                 continue
             }
             // 3. Redundant `& const M` or `| const M` using deep KnownBits (not just single local!)
-            if (op == Instr.I32And || op == Instr.I64And) && avail >= 1 {
-                let want_m = if op == Instr.I32And { M32 } else { M64 }
-                let match_c = if op == Instr.I32And { out[out.len() - 1] is Instr.I32Const { .. } } else { out[out.len() - 1] is Instr.I64Const { .. } }
+            if ((op is Instr.I32And) || (op is Instr.I64And)) && avail >= 1 {
+                let want_m = if (op is Instr.I32And) { M32 } else { M64 }
+                let match_c = if (op is Instr.I32And) { out[out.len() - 1] is Instr.I32Const { .. } } else { out[out.len() - 1] is Instr.I64Const { .. } }
                 if a.mask == want_m && kb_is_const(b) && match_c {
                     let a_poss = kb_umax(a)
                     if (a_poss & b.one) == a_poss {
@@ -404,9 +404,9 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
                     }
                 }
             }
-            if (op == Instr.I32Or || op == Instr.I64Or) && avail >= 1 {
-                let want_m = if op == Instr.I32Or { M32 } else { M64 }
-                let match_c = if op == Instr.I32Or { out[out.len() - 1] is Instr.I32Const { .. } } else { out[out.len() - 1] is Instr.I64Const { .. } }
+            if ((op is Instr.I32Or) || (op is Instr.I64Or)) && avail >= 1 {
+                let want_m = if (op is Instr.I32Or) { M32 } else { M64 }
+                let match_c = if (op is Instr.I32Or) { out[out.len() - 1] is Instr.I32Const { .. } } else { out[out.len() - 1] is Instr.I64Const { .. } }
                 if a.mask == want_m && kb_is_const(b) && match_c {
                     if (a.one & b.one) == b.one {
                         let _ = pop_kb(mut vstack)
@@ -493,21 +493,21 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
             }
             Instr.I32And | Instr.I64And => {
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if op == Instr.I32And { M32 } else { M64 }
+                let m = if (op is Instr.I32And) { M32 } else { M64 }
                 let aa = if a.mask == m { a } else { kb_unk(m) }
                 let bb = if b.mask == m { b } else { kb_unk(m) }
                 vstack.push(KnownBits { zero: (aa.zero | bb.zero) & m, one: (aa.one & bb.one) & m, mask: m })
             }
             Instr.I32Or | Instr.I64Or => {
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if op == Instr.I32Or { M32 } else { M64 }
+                let m = if (op is Instr.I32Or) { M32 } else { M64 }
                 let aa = if a.mask == m { a } else { kb_unk(m) }
                 let bb = if b.mask == m { b } else { kb_unk(m) }
                 vstack.push(KnownBits { zero: (aa.zero & bb.zero) & m, one: (aa.one | bb.one) & m, mask: m })
             }
             Instr.I32Xor | Instr.I64Xor => {
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if op == Instr.I32Xor { M32 } else { M64 }
+                let m = if (op is Instr.I32Xor) { M32 } else { M64 }
                 let aa = if a.mask == m { a } else { kb_unk(m) }
                 let bb = if b.mask == m { b } else { kb_unk(m) }
                 vstack.push(KnownBits {
@@ -526,19 +526,19 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
             }
             Instr.I32Shl | Instr.I64Shl => {
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if op == Instr.I32Shl { M32 } else { M64 }
+                let m = if (op is Instr.I32Shl) { M32 } else { M64 }
                 let aa = if a.mask == m { a } else { kb_unk(m) }
                 if kb_is_const(b) { vstack.push(kb_shl_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
             }
             Instr.I32ShrU | Instr.I64ShrU => {
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if op == Instr.I32ShrU { M32 } else { M64 }
+                let m = if (op is Instr.I32ShrU) { M32 } else { M64 }
                 let aa = if a.mask == m { a } else { kb_unk(m) }
                 if kb_is_const(b) { vstack.push(kb_shr_u_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
             }
             Instr.I32ShrS | Instr.I64ShrS => {
                 let b = pop_kb(mut vstack); let a = pop_kb(mut vstack)
-                let m = if op == Instr.I32ShrS { M32 } else { M64 }
+                let m = if (op is Instr.I32ShrS) { M32 } else { M64 }
                 let aa = if a.mask == m { a } else { kb_unk(m) }
                 if kb_is_const(b) { vstack.push(kb_shr_s_c(aa, b.one)) } else { vstack.push(kb_unk(m)) }
             }
@@ -582,7 +582,7 @@ priv fn souper_known_bits_func(mut func: FuncBody, num_params: u32, at: ArityTab
 priv fn local_written_in_slice(code: Vec<Instr>, s: u64, e: u64, loc: u32, skip_pc: u64) -> bool {
     for p in s..e {
         if p == skip_pc { continue }
-        if code[p] == (Instr.LocalSet { idx: loc }) || code[p] == (Instr.LocalTee { idx: loc }) {
+        if eq_lset(code[p], loc) || eq_ltee(code[p], loc) {
             return true
         }
     }
@@ -602,16 +602,16 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
 
     while i < n {
         let matched = false
-        if code[i] == (Instr.Loop { bt: BlockType.Empty })
-            && !(i >= 1 && code[i - 1] == Instr.Else)
+        if eq_empty_blk(code[i], 1u32)
+            && !(i >= 1 && (code[i - 1] is Instr.Else))
             && bmap.match_end[i] != NO_INDEX
         {
             let le = bmap.match_end[i].to_u64()
             if le >= i + 12 && le - i <= 120 {
                 // Find loop back-edge `BrIf { depth: 0 }` at `le - 1` (or `le - 2` before trailing `Br`)
-                let br_pc: u64 = if code[le - 1] == (Instr.BrIf { depth: 0 }) {
+                let br_pc: u64 = if eq_brif(code[le - 1], 0) {
                     le - 1
-                } else if le >= i + 13 && (code[le - 1] is Instr.Br { .. }) && code[le - 2] == (Instr.BrIf { depth: 0 }) {
+                } else if le >= i + 13 && (code[le - 1] is Instr.Br { .. }) && eq_brif(code[le - 2], 0) {
                     le - 2
                 } else { 0 }
 
@@ -654,23 +654,23 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                             && code[i + 2] is Instr.LocalGet { idx: a1 }
                             && a0 != a1
                         {
-                            if code[i + 3] == Instr.I64GeU
+                            if (code[i + 3] is Instr.I64GeU)
                                 && code[i + 4] is Instr.BrIf { depth: bd } && bd >= 1
                             {
                                 iv_l = a0; len_l = a1; chk_end = i + 5
                             } else if i + 6 < br_pc
-                                && code[i + 3] == Instr.I64Add
+                                && (code[i + 3] is Instr.I64Add)
                                 && code[i + 4] is Instr.LocalGet { idx: ll }
-                                && code[i + 5] == Instr.I64GeU
+                                && (code[i + 5] is Instr.I64GeU)
                                 && code[i + 6] is Instr.BrIf { depth: bd } && bd >= 1
                             {
                                 base_l = a0; iv_l = a1; len_l = ll; chk_end = i + 7
                             } else if i + 7 < br_pc
                                 && code[i + 3] is Instr.LocalTee { idx: pv }
                                 && pv != a0 && pv != a1
-                                && code[i + 4] == Instr.I64Add
+                                && (code[i + 4] is Instr.I64Add)
                                 && code[i + 5] is Instr.LocalGet { idx: ll }
-                                && code[i + 6] == Instr.I64GeU
+                                && (code[i + 6] is Instr.I64GeU)
                                 && code[i + 7] is Instr.BrIf { depth: bd } && bd >= 1
                             {
                                 base_l = a0; iv_l = a1; iv_prev_l = pv; len_l = ll; chk_end = i + 8
@@ -692,14 +692,14 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                         for p in chk_end..br_pc {
                             let op = code[p]
                             if (op is Instr.Block { .. }) || (op is Instr.If { .. }) { cur_nd += 1 }
-                            else if op == Instr.End && cur_nd > 0 { cur_nd -= 1 }
-                            if op == (Instr.LocalSet { idx: iv_l }) || op == (Instr.LocalTee { idx: iv_l }) {
+                            else if (op is Instr.End) && cur_nd > 0 { cur_nd -= 1 }
+                            if eq_lset(op, iv_l) || eq_ltee(op, iv_l) {
                                 iv_writes += 1
                                 if cur_nd == 0 && p >= chk_end + 3
-                                    && (code[p - 3] == (Instr.LocalGet { idx: iv_l })
-                                        || (iv_prev_l != NO_INDEX && code[p - 3] == (Instr.LocalGet { idx: iv_prev_l })))
-                                    && code[p - 2] == (Instr.I64Const { v: 1 })
-                                    && code[p - 1] == Instr.I64Add
+                                    && (eq_lget(code[p - 3], iv_l)
+                                        || (iv_prev_l != NO_INDEX && eq_lget(code[p - 3], iv_prev_l)))
+                                    && eq_i64c(code[p - 2], 1)
+                                    && (code[p - 1] is Instr.I64Add)
                                 {
                                     inc_pc = p
                                 }
@@ -718,27 +718,27 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
                     let cnt_l: u32 = NO_INDEX
                     if inv_ok && br_pc >= chk_end + 4 {
                         if iv_prev_l != NO_INDEX
-                            && code[br_pc - 3] == (Instr.LocalGet { idx: iv_prev_l })
+                            && eq_lget(code[br_pc - 3], iv_prev_l)
                             && code[br_pc - 2] is Instr.LocalGet { idx: ll }
                             && ll != iv_l && ll != iv_prev_l
                             && !local_written_in_slice(code, i + 1, le, ll, 0)
-                            && code[br_pc - 1] == Instr.I64LtU
+                            && (code[br_pc - 1] is Instr.I64LtU)
                         {
                             exit_kind = 1; lim_l = ll
                         } else if inc_pc == br_pc - 3
-                            && code[inc_pc] == (Instr.LocalTee { idx: iv_l })
+                            && eq_ltee(code[inc_pc], iv_l)
                             && code[br_pc - 2] is Instr.I64Const { v: cv } && cv > 0i64
-                            && code[br_pc - 1] == Instr.I64Ne
+                            && (code[br_pc - 1] is Instr.I64Ne)
                         {
                             exit_kind = 2; lim_c = cv
                         } else if br_pc >= chk_end + 6
-                            && code[br_pc - 1] == Instr.I32Eqz
-                            && code[br_pc - 2] == Instr.I64Eqz
+                            && (code[br_pc - 1] is Instr.I32Eqz)
+                            && (code[br_pc - 2] is Instr.I64Eqz)
                             && code[br_pc - 3] is Instr.LocalTee { idx: cl }
                             && cl != iv_l && cl != len_l && cl != base_l
-                            && code[br_pc - 4] == Instr.I64Add
-                            && code[br_pc - 5] == (Instr.I64Const { v: -1i64 })
-                            && code[br_pc - 6] == (Instr.LocalGet { idx: cl })
+                            && (code[br_pc - 4] is Instr.I64Add)
+                            && eq_i64c(code[br_pc - 5], -1i64)
+                            && eq_lget(code[br_pc - 6], cl)
                             && !local_written_in_slice(code, i + 1, le, cl, br_pc - 3)
                         {
                             exit_kind = 3; cnt_l = cl
@@ -832,6 +832,145 @@ priv fn souper_scev_bce_func(mut func: FuncBody, num_params: u32) -> bool {
     changed
 }
 
+// Overdrive v16.0 Weapon 2b: KnownBits Monotonic Aligned Bounds-Check Collapse (`fn_souper.blood`)
+// When `idx` has proven low 2 bits == 0 (`(x & ~3)` / `i64.extend_i32_u`), collapses consecutive
+// `(idx | k) >=_u len; br_if d_k` chains (`k = 0..3`, increasing) whose skipped targets end in
+// pure side-effect-free `unreachable` into a single strictest `(idx | max_k) >=_u len; br_if`!
+priv fn parse_or_bounds_brif(code: Vec<Instr>, pos: u64, n: u64, is_i64: bool) -> Option<(u32, u32, u32, u32, u64)> {
+    // Matches: `local.get idx [; const k; or]; local.get len; ge_u; br_if d`
+    //      OR: `local.get len; local.get idx [; const k; or]; le_u; br_if d`
+    // Returns Some((idx_l, len_l, k_or, depth, next_pos))
+    if pos + 3 >= n { return .None }
+    if code[pos] is Instr.LocalGet { idx: a } {
+        // Form 1a: `get idx; const k; or; get len; ge_u; br_if d`
+        if pos + 5 < n && code[pos + 3] is Instr.LocalGet { idx: b } && code[pos + 5] is Instr.BrIf { depth } {
+            let k_ok: u32 = if is_i64 {
+                if code[pos + 1] is Instr.I64Const { v } && v >= 1 && v <= 3 && (code[pos + 2] is Instr.I64Or) && (code[pos + 4] is Instr.I64GeU) { v.to_u32() } else { 0u32 }
+            } else {
+                if code[pos + 1] is Instr.I32Const { v } && v >= 1 && v <= 3 && (code[pos + 2] is Instr.I32Or) && (code[pos + 4] is Instr.I32GeU) { v.to_u32() } else { 0u32 }
+            }
+            if k_ok > 0u32 { return .Some((a, b, k_ok, depth, pos + 6)) }
+        }
+        // Form 1b: `get len; get idx; const k; or; le_u; br_if d`
+        if pos + 5 < n && code[pos + 1] is Instr.LocalGet { idx: b } && code[pos + 5] is Instr.BrIf { depth } {
+            let k_ok: u32 = if is_i64 {
+                if code[pos + 2] is Instr.I64Const { v } && v >= 1 && v <= 3 && (code[pos + 3] is Instr.I64Or) && (code[pos + 4] is Instr.I64LeU) { v.to_u32() } else { 0u32 }
+            } else {
+                if code[pos + 2] is Instr.I32Const { v } && v >= 1 && v <= 3 && (code[pos + 3] is Instr.I32Or) && (code[pos + 4] is Instr.I32LeU) { v.to_u32() } else { 0u32 }
+            }
+            if k_ok > 0u32 { return .Some((b, a, k_ok, depth, pos + 6)) }
+        }
+        // Form 2 (`k == 0`): `get idx; get len; ge_u; br_if d` OR `get len; get idx; le_u; br_if d`
+        if code[pos + 1] is Instr.LocalGet { idx: b } && code[pos + 3] is Instr.BrIf { depth } {
+            let is_ge = if is_i64 { code[pos + 2] is Instr.I64GeU } else { code[pos + 2] is Instr.I32GeU }
+            let is_le = if is_i64 { code[pos + 2] is Instr.I64LeU } else { code[pos + 2] is Instr.I32LeU }
+            if is_ge { return .Some((a, b, 0u32, depth, pos + 4)) }
+            if is_le { return .Some((b, a, 0u32, depth, pos + 4)) }
+        }
+    }
+    .None
+}
+
+priv fn br_target_is_pure_trap(code: Vec<Instr>, bmap: BlockMap, open_pcs: Vec<u32>, depth: u32) -> bool {
+    let du = depth.to_u64()
+    if du >= open_pcs.len() { return false }
+    let blk_pc = open_pcs[open_pcs.len() - 1 - du].to_u64()
+    if !(code[blk_pc] is Instr.Block { .. }) { return false }
+    let ep_u = bmap.match_end[blk_pc]
+    if ep_u == NO_INDEX { return false }
+    let ep = ep_u.to_u64()
+    ep + 1 < code.len() && (code[ep + 1] is Instr.Unreachable)
+}
+
+priv fn collapse_aligned_bce_func(mut func: FuncBody, num_params: u32) -> bool {
+    let code = func.code
+    let n = code.len()
+    if n < 12 { return false }
+    let tl = (num_params + func.locals.len().to_u32()).to_u64()
+    let bmap = compute_block_map(code)
+    let al4_gen = vec_u32(tl, 0)
+    let gen: u32 = 1
+    let open_pcs: Vec<u32> = []
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+
+    let i: u64 = 0
+    while i < n {
+        let op = code[i]
+        // Check for consecutive monotonic bounds-check chain starting at `i` (i64 or i32)
+        let first_m = parse_or_bounds_brif(code, i, n, true)
+        let chain_i64 = first_m is .Some(_)
+        let cur_m = if chain_i64 { first_m } else { parse_or_bounds_brif(code, i, n, false) }
+        if cur_m is .Some((idx_l, len_l, k0, d0, nxt0))
+            && idx_l.to_u64() < tl && al4_gen[idx_l.to_u64()] == gen
+            && br_target_is_pure_trap(code, bmap, open_pcs, d0)
+        {
+            let best_k = k0
+            let last_start = i
+            let last_end = nxt0
+            let scan_p = nxt0
+            let count: u32 = 1
+            while scan_p < n {
+                if parse_or_bounds_brif(code, scan_p, n, chain_i64) is .Some((ix, ln, kk, dd, nn)) {
+                    if ix == idx_l && ln == len_l && kk > best_k && kk <= 3u32 {
+                        let prev_ok = count == 1 || br_target_is_pure_trap(code, bmap, open_pcs, dd)
+                        if prev_ok {
+                            best_k = kk
+                            last_start = scan_p
+                            last_end = nn
+                            scan_p = nn
+                            count += 1
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+            if count >= 2 {
+                // Emit ONLY the strictest check (`last_start..last_end`) — all earlier pure-trap checks are implied!
+                for p in last_start..last_end { out.push(code[p]) }
+                changed = true
+                i = last_end
+                continue
+            }
+        }
+
+        match op {
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => {
+                open_pcs.push(i.to_u32())
+                if op is Instr.Loop { .. } { gen += 1 }
+            }
+            Instr.Else => { gen += 1 }
+            Instr.End => {
+                if !open_pcs.is_empty() { let _ = open_pcs.pop() catch { NotFound {} => 0u32 } }
+                gen += 1
+            }
+            Instr.Br { .. } | Instr.BrTable { .. } | Instr.Return | Instr.Unreachable => { gen += 1 }
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                let u = idx.to_u64()
+                if u < tl {
+                    let ext_src: u32 = if out.len() >= 2 && (out[out.len() - 1] is Instr.I64ExtendI32U) {
+                        match out[out.len() - 2] {
+                            Instr.LocalGet { idx: src } | Instr.LocalTee { idx: src } => src
+                            _ => NO_INDEX
+                        }
+                    } else { NO_INDEX }
+                    let is_al4 = (out.len() >= 2 && (out[out.len() - 1] is Instr.I32And)
+                        && out[out.len() - 2] is Instr.I32Const { v: msk } && (msk.to_u32() & 3u32) == 0u32)
+                        || (ext_src != NO_INDEX && ext_src.to_u64() < tl && al4_gen[ext_src.to_u64()] == gen)
+                    al4_gen[u] = if is_al4 { gen } else { 0 }
+                }
+            }
+            _ => ()
+        }
+        out.push(op)
+        i += 1
+    }
+
+    if changed { func.code = move out }
+    changed
+}
+
 pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
     if level == OptLevel.O0 || level == OptLevel.O1 {
         return false
@@ -848,6 +987,7 @@ pub fn pass_souper_dataflow(mut m: Module, level: OptLevel) -> bool {
         let fc = false
         if souper_demanded_bits_func(mut f) { fc = true }
         if souper_known_bits_func(mut f, param_counts[idx], at) { fc = true }
+        if speed_mode && collapse_aligned_bce_func(mut f, param_counts[idx]) { fc = true }
         if speed_mode && souper_scev_bce_func(mut f, param_counts[idx]) { fc = true }
         if fc { any_changed = true }
         idx += 1
@@ -901,7 +1041,7 @@ priv fn cfg_peel_br_table_pgo(mut func: FuncBody, num_params: u32, pgo: PgoProfi
             let already_peeled = i >= 3
                 && (code[i - 1] is Instr.LocalGet { .. })
                 && (code[i - 2] is Instr.BrIf { .. })
-                && code[i - 3] == Instr.I32Eq
+                && (code[i - 3] is Instr.I32Eq)
             if has_pgo && !already_peeled && tbl.len() >= 4 {
                 if pgo_lookup_brt(pgo, func.pgo_id, cur_ord) is .Some(site) {
                     let s1 = site.top1_slot.to_u64()
@@ -967,7 +1107,7 @@ priv fn cfg_canon_pgo_branches(mut func: FuncBody, pgo: PgoProfile) -> bool {
             if_ord += 1u32
             let elp_u = bmap.match_else[i]
             let ep_u = bmap.match_end[i]
-            let already_inv = !out.is_empty() && out[out.len() - 1] == Instr.I32Eqz
+            let already_inv = !out.is_empty() && (out[out.len() - 1] is Instr.I32Eqz)
             if !already_inv && elp_u != NO_INDEX && ep_u != NO_INDEX {
                 if pgo_lookup_branch(pgo, func.pgo_id, cur_ord) is .Some((taken, not_taken)) {
                     let tot = taken.to_u64() + not_taken.to_u64()

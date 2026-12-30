@@ -79,8 +79,8 @@ pub fn find_or_add_func_type(mut m: Module, move params: Vec<ValType>, move resu
 }
 
 // Deterministic iterative bottom-up merge sort of index array [0..n)
-// ordered by (keys[idx] DESC, idx ASC). Zero recursion, O(N log N).
-pub fn sort_indices_desc_u64(keys: Vec<u64>) -> Vec<u32> {
+// ordered by (keys[idx] DESC/ASC, idx ASC). Zero recursion, O(N log N).
+priv fn sort_indices_u64(keys: Vec<u64>, desc: bool) -> Vec<u32> {
     let n = keys.len()
     let a: Vec<u32> = Vec.with_capacity<u32>(n)
     let b: Vec<u32> = Vec.with_capacity<u32>(n)
@@ -88,9 +88,7 @@ pub fn sort_indices_desc_u64(keys: Vec<u64>) -> Vec<u32> {
         a.push(i.to_u32())
         b.push(0)
     }
-    if n <= 1 {
-        return a
-    }
+    if n <= 1 { return a }
 
     let width: u64 = 1
     while width < n {
@@ -106,91 +104,23 @@ pub fn sort_indices_desc_u64(keys: Vec<u64>) -> Vec<u32> {
                 let aj = a[j]
                 let ki = keys[ai.to_u64()]
                 let kj = keys[aj.to_u64()]
-                if ki > kj || (ki == kj && ai < aj) {
-                    b[k] = ai
-                    i += 1
-                } else {
-                    b[k] = aj
-                    j += 1
-                }
+                let take_a = if desc { ki > kj || (ki == kj && ai < aj) } else { ki < kj || (ki == kj && ai < aj) }
+                if take_a { b[k] = ai; i += 1 } else { b[k] = aj; j += 1 }
                 k += 1
             }
-            while i < mid {
-                b[k] = a[i]
-                i += 1
-                k += 1
-            }
-            while j < right {
-                b[k] = a[j]
-                j += 1
-                k += 1
-            }
+            while i < mid { b[k] = a[i]; i += 1; k += 1 }
+            while j < right { b[k] = a[j]; j += 1; k += 1 }
             left += width * 2
         }
-        for t in 0..n {
-            a[t] = b[t]
-        }
+        for t in 0..n { a[t] = b[t] }
         width *= 2
     }
     a
 }
 
-// Deterministic iterative bottom-up merge sort of index array [0..n)
-// ordered by (keys[idx] ASC, idx ASC). Zero recursion, O(N log N).
-pub fn sort_indices_asc_u64(keys: Vec<u64>) -> Vec<u32> {
-    let n = keys.len()
-    let a: Vec<u32> = Vec.with_capacity<u32>(n)
-    let b: Vec<u32> = Vec.with_capacity<u32>(n)
-    for i in 0..n {
-        a.push(i.to_u32())
-        b.push(0)
-    }
-    if n <= 1 {
-        return a
-    }
+pub fn sort_indices_desc_u64(keys: Vec<u64>) -> Vec<u32> { sort_indices_u64(keys, true) }
 
-    let width: u64 = 1
-    while width < n {
-        let left: u64 = 0
-        while left < n {
-            let mid = if left + width < n { left + width } else { n }
-            let right = if left + width * 2 < n { left + width * 2 } else { n }
-            let i = left
-            let j = mid
-            let k = left
-            while i < mid && j < right {
-                let ai = a[i]
-                let aj = a[j]
-                let ki = keys[ai.to_u64()]
-                let kj = keys[aj.to_u64()]
-                if ki < kj || (ki == kj && ai < aj) {
-                    b[k] = ai
-                    i += 1
-                } else {
-                    b[k] = aj
-                    j += 1
-                }
-                k += 1
-            }
-            while i < mid {
-                b[k] = a[i]
-                i += 1
-                k += 1
-            }
-            while j < right {
-                b[k] = a[j]
-                j += 1
-                k += 1
-            }
-            left += width * 2
-        }
-        for t in 0..n {
-            a[t] = b[t]
-        }
-        width *= 2
-    }
-    a
-}
+pub fn sort_indices_asc_u64(keys: Vec<u64>) -> Vec<u32> { sort_indices_u64(keys, false) }
 
 priv fn str_starts_with(s: str, prefix: str) -> bool {
     if s.len() < prefix.len() {
@@ -486,7 +416,7 @@ pub fn pass_module_dce(mut m: Module) -> bool {
             let must_keep = true
             if el.table_idx >= num_imp_tables {
                 let td = (el.table_idx - num_imp_tables).to_u64()
-                if td < n_tables && el.offset_expr.len() == 2 && el.offset_expr[1] == Instr.End {
+                if td < n_tables && el.offset_expr.len() == 2 && (el.offset_expr[1] is Instr.End) {
                     if el.offset_expr[0] is Instr.I32Const { v } {
                         let el_len = if !el.func_idxs.is_empty() { el.func_idxs.len() } else { el.init_exprs.len() }
                         if v >= 0 && v.to_u64() + el_len <= m.tables[td].limits.min.to_u64() {
@@ -510,7 +440,7 @@ pub fn pass_module_dce(mut m: Module) -> bool {
             let must_keep = true
             if d.mem_idx >= num_imp_mems {
                 let md = (d.mem_idx - num_imp_mems).to_u64()
-                if md < n_mems && d.offset_expr.len() == 2 && d.offset_expr[1] == Instr.End {
+                if md < n_mems && d.offset_expr.len() == 2 && (d.offset_expr[1] is Instr.End) {
                     if d.offset_expr[0] is Instr.I32Const { v } {
                         let mem_bytes = m.memories[md].min.to_u64() * 65536u64
                         if v >= 0 && v.to_u64() + d.bytes.len() <= mem_bytes {
@@ -749,137 +679,76 @@ pub fn pass_module_dce(mut m: Module) -> bool {
 
     let changed = false
 
-    // Compact functions
-    let dead_funcs: u64 = 0
-    for i in 0..n_funcs { if !func_live[i] { dead_funcs += 1 } }
+    // Compact functions, globals, tables, memories, elems, data using shared map builder
+    let (dead_funcs, func_map) = dce_build_index_map(num_imp_funcs, func_live)
     if dead_funcs > 0 {
         changed = true
-        let func_map: Vec<u32> = Vec.with_capacity<u32>(total_funcs)
-        for i in 0..num_imp_funcs { func_map.push(i) }
         let new_funcs: Vec<FuncBody> = Vec.with_capacity<FuncBody>(n_funcs - dead_funcs)
-        let next_idx = num_imp_funcs
-        for i in 0..n_funcs {
-            if func_live[i] {
-                func_map.push(next_idx)
-                next_idx += 1
-                new_funcs.push(clone_func_body(m.funcs[i]))
-            } else {
-                func_map.push(NO_INDEX)
-            }
-        }
+        for i in 0..n_funcs { if func_live[i] { new_funcs.push(clone_func_body(m.funcs[i])) } }
         m.funcs = move new_funcs
         remap_func_indices(mut m, func_map)
     }
 
-    // Compact globals
-    let dead_globals: u64 = 0
-    for i in 0..n_globals { if !global_live[i] { dead_globals += 1 } }
+    let (dead_globals, global_map) = dce_build_index_map(num_imp_globals, global_live)
     if dead_globals > 0 {
         changed = true
-        let global_map: Vec<u32> = Vec.with_capacity<u32>(num_imp_globals.to_u64() + n_globals)
-        for i in 0..num_imp_globals { global_map.push(i) }
         let new_globals: Vec<GlobalDef> = Vec.with_capacity<GlobalDef>(n_globals - dead_globals)
-        let next_idx = num_imp_globals
-        for i in 0..n_globals {
-            if global_live[i] {
-                global_map.push(next_idx)
-                next_idx += 1
-                new_globals.push(clone_global_def(m.globals[i]))
-            } else {
-                global_map.push(NO_INDEX)
-            }
-        }
+        for i in 0..n_globals { if global_live[i] { new_globals.push(clone_global_def(m.globals[i])) } }
         m.globals = move new_globals
         remap_global_indices(mut m, global_map)
     }
 
-    // Compact tables
-    let dead_tables: u64 = 0
-    for i in 0..n_tables { if !table_live[i] { dead_tables += 1 } }
+    let (dead_tables, table_map) = dce_build_index_map(num_imp_tables, table_live)
     if dead_tables > 0 {
         changed = true
-        let table_map: Vec<u32> = Vec.with_capacity<u32>(num_imp_tables.to_u64() + n_tables)
-        for i in 0..num_imp_tables { table_map.push(i) }
         let new_tables: Vec<TableType> = Vec.with_capacity<TableType>(n_tables - dead_tables)
-        let next_idx = num_imp_tables
-        for i in 0..n_tables {
-            if table_live[i] {
-                table_map.push(next_idx)
-                next_idx += 1
-                new_tables.push(m.tables[i])
-            } else {
-                table_map.push(NO_INDEX)
-            }
-        }
+        for i in 0..n_tables { if table_live[i] { new_tables.push(m.tables[i]) } }
         m.tables = move new_tables
         remap_table_indices(mut m, table_map)
     }
 
-    // Compact memories
-    let dead_mems: u64 = 0
-    for i in 0..n_mems { if !mem_live[i] { dead_mems += 1 } }
+    let (dead_mems, mem_map) = dce_build_index_map(num_imp_mems, mem_live)
     if dead_mems > 0 {
         changed = true
-        let mem_map: Vec<u32> = Vec.with_capacity<u32>(num_imp_mems.to_u64() + n_mems)
-        for i in 0..num_imp_mems { mem_map.push(i) }
         let new_mems: Vec<Limits> = Vec.with_capacity<Limits>(n_mems - dead_mems)
-        let next_idx = num_imp_mems
-        for i in 0..n_mems {
-            if mem_live[i] {
-                mem_map.push(next_idx)
-                next_idx += 1
-                new_mems.push(m.memories[i])
-            } else {
-                mem_map.push(NO_INDEX)
-            }
-        }
+        for i in 0..n_mems { if mem_live[i] { new_mems.push(m.memories[i]) } }
         m.memories = move new_mems
         remap_memory_indices(mut m, mem_map)
     }
 
-    // Compact elems
-    let dead_elems: u64 = 0
-    for i in 0..n_elems { if !elem_live[i] { dead_elems += 1 } }
+    let (dead_elems, elem_map) = dce_build_index_map(0, elem_live)
     if dead_elems > 0 {
         changed = true
-        let elem_map: Vec<u32> = Vec.with_capacity<u32>(n_elems)
         let new_elems: Vec<ElemSegment> = Vec.with_capacity<ElemSegment>(n_elems - dead_elems)
-        let next_idx: u32 = 0
-        for i in 0..n_elems {
-            if elem_live[i] {
-                elem_map.push(next_idx)
-                next_idx += 1
-                new_elems.push(clone_elem_segment(m.elems[i]))
-            } else {
-                elem_map.push(NO_INDEX)
-            }
-        }
+        for i in 0..n_elems { if elem_live[i] { new_elems.push(clone_elem_segment(m.elems[i])) } }
         m.elems = move new_elems
         remap_elem_indices(mut m, elem_map)
     }
 
-    // Compact data segments
-    let dead_data: u64 = 0
-    for i in 0..n_data { if !data_live[i] { dead_data += 1 } }
+    let (dead_data, data_map) = dce_build_index_map(0, data_live)
     if dead_data > 0 {
         changed = true
-        let data_map: Vec<u32> = Vec.with_capacity<u32>(n_data)
         let new_data: Vec<DataSegment> = Vec.with_capacity<DataSegment>(n_data - dead_data)
-        let next_idx: u32 = 0
-        for i in 0..n_data {
-            if data_live[i] {
-                data_map.push(next_idx)
-                next_idx += 1
-                new_data.push(clone_data_segment(m.data[i]))
-            } else {
-                data_map.push(NO_INDEX)
-            }
-        }
+        for i in 0..n_data { if data_live[i] { new_data.push(clone_data_segment(m.data[i])) } }
         m.data = move new_data
         remap_data_indices(mut m, data_map)
     }
 
     changed
+}
+
+priv fn dce_build_index_map(num_imp: u32, live: Vec<bool>) -> (u64, Vec<u32>) {
+    let n = live.len()
+    let dead: u64 = 0
+    for i in 0..n { if !live[i] { dead += 1 } }
+    if dead == 0 { return (0u64, []) }
+    let idx_map: Vec<u32> = Vec.with_capacity<u32>(num_imp.to_u64() + n)
+    for i in 0..num_imp { idx_map.push(i) }
+    let next_idx = num_imp
+    for i in 0..n {
+        if live[i] { idx_map.push(next_idx); next_idx += 1 } else { idx_map.push(NO_INDEX) }
+    }
+    (dead, move idx_map)
 }
 
 // ============================================================================
@@ -1062,7 +931,7 @@ pub fn pass_dedup_types(mut m: Module) -> bool {
 // ============================================================================
 
 priv fn simple_const_init(init: Vec<Instr>) -> Option<Instr> {
-    if init.len() == 2 && init[1] == Instr.End {
+    if init.len() == 2 && (init[1] is Instr.End) {
         let op = init[0]
         match op {
             Instr.I32Const { .. } => return .Some(op)
@@ -1325,7 +1194,7 @@ priv fn module_has_bulk_data_refs(m: Module) -> bool {
 }
 
 priv fn data_const_offset(expr: Vec<Instr>) -> Option<u64> {
-    if expr.len() == 2 && expr[1] == Instr.End {
+    if expr.len() == 2 && (expr[1] is Instr.End) {
         if expr[0] is Instr.I32Const { v } {
             return .Some(v.to_u32().to_u64())
         }

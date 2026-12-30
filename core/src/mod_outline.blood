@@ -319,6 +319,33 @@ priv fn extract_range_locals(m: Module, func_di: u32, start: u32, end: u32) -> (
     (move orig, move vts)
 }
 
+priv fn outline_find_slot(locs: Vec<u32>, idx: u32) -> u32 {
+    for li in 0..locs.len() {
+        if locs[li] == idx { return li.to_u32() }
+    }
+    0u32
+}
+
+priv fn outline_init_pc_used(m: Module) -> (Vec<u64>, Vec<bool>) {
+    let n_funcs = m.funcs.len()
+    let func_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let total_pcs: u64 = 0
+    for fi in 0..n_funcs {
+        func_offsets.push(total_pcs)
+        total_pcs += m.funcs[fi].code.len()
+    }
+    let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
+    for _ in 0..total_pcs { pc_used.push(false) }
+    (move func_offsets, move pc_used)
+}
+
+priv fn outline_range_free(pc_used: Vec<bool>, base: u64, start: u64, end: u64) -> bool {
+    for pc in start..end {
+        if pc_used[base + pc] { return false }
+    }
+    true
+}
+
 priv fn ranges_canonically_eq(m: Module, fi_a: u32, sa: u32, ea: u32, fi_b: u32, sb: u32, eb: u32) -> bool {
     let len_a = ea - sa
     if len_a != eb - sb { return false }
@@ -514,14 +541,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
     if grp_rep.is_empty() { return false }
 
     let g_order = sort_indices_desc_u64(group_scores)
-    let func_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
-    let total_pcs: u64 = 0
-    for fi in 0..n_funcs {
-        func_offsets.push(total_pcs)
-        total_pcs += m.funcs[fi].code.len()
-    }
-    let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
-    for _ in 0..total_pcs { pc_used.push(false) }
+    let (func_offsets, pc_used) = outline_init_pc_used(m)
 
     let s_key: Vec<u64> = []
     let s_meta: Vec<u64> = []
@@ -548,12 +568,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
             let base = func_offsets[c_fi_s[cu] >> 32]
             let cst = c_fi_s[cu] & 0xFFFF_FFFFu64
             let cen = c_meta[cu] >> 32
-            let free = for pc in cst..cen {
-                if pc_used[base + pc] { break false }
-            } else {
-                true
-            }
-            if free { avail.push(cid) }
+            if outline_range_free(pc_used, base, cst, cen) { avail.push(cid) }
         }
         let k = avail.len()
         if k < 4 { continue }
@@ -585,11 +600,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
         for k_pc in 0..h_len {
             let op = rep_code[r_st.to_u64() + k_pc]
             if op is Instr.LocalGet { idx } {
-                let slot: u32 = 0
-                for li in 0..rep_orig_locs.len() {
-                    if rep_orig_locs[li] == idx { slot = li.to_u32(); break }
-                }
-                push_lget(mut h_code, slot)
+                push_lget(mut h_code, outline_find_slot(rep_orig_locs, idx))
             } else {
                 h_code.push(op)
             }
@@ -783,7 +794,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                         }
                     }
                 }
-                if p + 2 < clen && code[p + 1] == Instr.Unreachable && code[p + 2] == Instr.End {
+                if p + 2 < clen && (code[p + 1] is Instr.Unreachable) && (code[p + 2] is Instr.End) {
                     if code[p] is Instr.Call { func_idx: tidx } {
                         if m.func_type(tidx) is .Some(ft) {
                             let sig_ok = ft.params.len() == nc.to_u64()
@@ -808,7 +819,7 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                     }
                 }
             }
-            if pc + 3 < clen && code[pc + 3] == Instr.Unreachable {
+            if pc + 3 < clen && (code[pc + 3] is Instr.Unreachable) {
                 if code[pc + 2] is Instr.Call { func_idx: tidx } {
                     if trap_const_vt(code[pc]) is .Some(v0) {
                         if dae_const_size(code[pc]) >= 3 {
@@ -1367,14 +1378,7 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
 
     // Step 4: Greedily validate & extract highest-ROI non-overlapping repeats!
     let c_ord = sort_indices_desc_u64(cand_score)
-    let func_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
-    let total_pcs: u64 = 0
-    for fi in 0..n_funcs {
-        func_offsets.push(total_pcs)
-        total_pcs += m.funcs[fi].code.len()
-    }
-    let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
-    for _ in 0..total_pcs { pc_used.push(false) }
+    let (func_offsets, pc_used) = outline_init_pc_used(m)
 
     let sa_key: Vec<u64> = []
     let sa_meta: Vec<u64> = []
@@ -1417,12 +1421,7 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
             if opc + blen > m.funcs[ofi].code.len() { continue }
             // Check pc_used
             let base = func_offsets[ofi]
-            let free = for k in 0..blen {
-                if pc_used[base + opc + k] { break false }
-            } else {
-                true
-            }
-            if !free { continue }
+            if !outline_range_free(pc_used, base, opc, opc + blen) { continue }
             // Check exact/wildcarded instruction match & matching local types
             let oc = m.funcs[ofi].code
             let eq_ok = for k in 0..blen {
@@ -1525,11 +1524,7 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
             } else {
                 let op = rc0[rp0 + off]
                 if op is Instr.LocalGet { idx } {
-                    let slot: u32 = 0
-                    for li in 0..rep_locs.len() {
-                        if rep_locs[li] == idx { slot = li.to_u32(); break }
-                    }
-                    push_lget(mut h_code, slot)
+                    push_lget(mut h_code, outline_find_slot(rep_locs, idx))
                 } else {
                     h_code.push(op)
                 }

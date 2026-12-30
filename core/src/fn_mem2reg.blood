@@ -87,11 +87,11 @@ priv fn detect_frame_prologue(code: Vec<Instr>, sp_global: u32, num_params: u32)
         if is_mem2reg_ctrl(code[i]) {
             break
         }
-        if code[i] == (Instr.GlobalGet { idx: sp_global }) && code[i + 1] is Instr.I32Const { v: raw_k } {
+        if eq_gget(code[i], sp_global) && code[i + 1] is Instr.I32Const { v: raw_k } {
             let op2 = code[i + 2]
-            let frame_sz: i32 = if op2 == Instr.I32Sub {
+            let frame_sz: i32 = if (op2 is Instr.I32Sub) {
                 raw_k
-            } else if op2 == Instr.I32Add && raw_k < 0 && raw_k != std.i32.MIN {
+            } else if (op2 is Instr.I32Add) && raw_k < 0 && raw_k != std.i32.MIN {
                 wrap_i32_neg(raw_k)
             } else {
                 0
@@ -100,7 +100,7 @@ priv fn detect_frame_prologue(code: Vec<Instr>, sp_global: u32, num_params: u32)
                 // Full frame: `...; local.tee $frame; global.set $sp`
                 if code[i + 3] is Instr.LocalTee { idx: fl }
                     && fl >= num_params
-                    && code[i + 4] == (Instr.GlobalSet { idx: sp_global })
+                    && eq_gset(code[i + 4], sp_global)
                 {
                     return FramePrologue {
                         found: true
@@ -193,7 +193,7 @@ priv fn unalias_frame_pointers(mut func: FuncBody, fl: u32, frame_size: u32, num
                 if u < tl {
                     w_cnt[u] += 1
                     if idx >= num_params && idx != fl && w_cnt[u] == 1 {
-                        if i >= 1 && code[i - 1] == (Instr.LocalGet { idx: fl }) {
+                        if i >= 1 && eq_lget(code[i - 1], fl) {
                             def_start[u] = (i - 1).to_u32()
                             def_end[u] = (i + 1).to_u32()
                             def_off[u] = 0
@@ -201,10 +201,10 @@ priv fn unalias_frame_pointers(mut func: FuncBody, fl: u32, frame_size: u32, num
                             alias_ok[u] = true
                             any_cand = true
                         } else if i >= 3
-                            && code[i - 3] == (Instr.LocalGet { idx: fl })
+                            && eq_lget(code[i - 3], fl)
                             && code[i - 2] is Instr.I32Const { v: c }
                             && c >= 0 && c.to_u32() <= frame_size
-                            && code[i - 1] == Instr.I32Add
+                            && (code[i - 1] is Instr.I32Add)
                         {
                             def_start[u] = (i - 3).to_u32()
                             def_end[u] = (i + 1).to_u32()
@@ -354,10 +354,10 @@ priv fn fold_frame_offsets(mut func: FuncBody, fl: u32, frame_size: u32, at: Ari
     let i: u64 = 0
     while i < n {
         if i + 3 < n
-            && code[i] == (Instr.LocalGet { idx: fl })
+            && eq_lget(code[i], fl)
             && code[i + 1] is Instr.I32Const { v: c }
             && c >= 0
-            && code[i + 2] == Instr.I32Add
+            && (code[i + 2] is Instr.I32Add)
         {
             // Direct load: `local.get $fl; i32.const c; i32.add; <load>`
             if add_load_offset(code[i + 3], c.to_u32(), frame_size) is .Some(new_load) {
@@ -444,17 +444,17 @@ priv fn is_epilogue_at(code: Vec<Instr>, pc: u64, fl: u32, frame_size: u32, sp_g
     if pc + 3 >= code.len() {
         return false
     }
-    if code[pc] != (Instr.LocalGet { idx: fl }) {
+    if !eq_lget(code[pc], fl) {
         return false
     }
-    if code[pc + 3] != (Instr.GlobalSet { idx: sp_global }) {
+    if !eq_gset(code[pc + 3], sp_global) {
         return false
     }
     if code[pc + 1] is Instr.I32Const { v: c } {
-        if code[pc + 2] == Instr.I32Add && c == frame_size.to_i32() {
+        if (code[pc + 2] is Instr.I32Add) && c == frame_size.to_i32() {
             return true
         }
-        if code[pc + 2] == Instr.I32Sub && c != std.i32.MIN && wrap_i32_neg(c) == frame_size.to_i32() {
+        if (code[pc + 2] is Instr.I32Sub) && c != std.i32.MIN && wrap_i32_neg(c) == frame_size.to_i32() {
             return true
         }
     }
@@ -759,13 +759,13 @@ priv fn shrink_wrap_early_return_sp(
     let lim = if prol.end_pc + 10 < n { prol.end_pc + 10 } else { n }
     for p in prol.end_pc..lim {
         let op = code[p]
-        if op == (Instr.If { bt: BlockType.Empty }) {
+        if eq_empty_blk(op, 2u32) {
             if p > prol.end_pc { if_pc = p }
             break
         }
         if is_mem2reg_ctrl(op) || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
-            || op == (Instr.LocalGet { idx: fl }) || op == (Instr.LocalSet { idx: fl }) || op == (Instr.LocalTee { idx: fl })
-            || op == (Instr.GlobalGet { idx: sp_global }) || op == (Instr.GlobalSet { idx: sp_global })
+            || eq_lget(op, fl) || eq_lset(op, fl) || eq_ltee(op, fl)
+            || eq_gget(op, sp_global) || eq_gset(op, sp_global)
             || instr_writes_memory(op)
         {
             break
@@ -775,7 +775,7 @@ priv fn shrink_wrap_early_return_sp(
         return false
     }
     let ep = bmap.match_end[if_pc].to_u64()
-    if ep <= if_pc + 5 || code[ep - 1] != Instr.Return {
+    if ep <= if_pc + 5 || !(code[ep - 1] is Instr.Return) {
         return false
     }
     let epi_in_if: u64 = 0
@@ -829,10 +829,149 @@ priv fn shrink_wrap_early_return_sp(
     true
 }
 
+// Overdrive v16.0 Weapon 1: Inlined Shadow-Stack Sub-Frame Hoisting (`bloodpsx #21`!)
+// Hoists balanced inner `$sp -= K; tee $sf; global.set $sp ... $sf + K; global.set $sp`
+// sub-frames (e.g. inside hot loops after inlining!) into the caller's single function-entry
+// frame (`M -> M + K`, `$sf = $cf + M`) — deleting `$sp` traffic from hot loops with 0 extra
+// spills and exposing `$sf` slots to `unalias_frame_pointers` + `mem2reg_func`!
+priv fn hoist_inlined_sp_subframes(
+    mut func: FuncBody,
+    sp_global: u32,
+    num_params: u32,
+    self_idx: u32,
+    prol: FramePrologue,
+) -> bool {
+    if !prol.writes_sp || prol.frame_size > 4096 { return false }
+    let cf = prol.frame_local
+    let fs = prol.frame_size
+    let n0 = func.code.len()
+    // Guard against direct self-recursion (avoid inflating recursive stack frames)
+    for i in 0..n0 {
+        match func.code[i] {
+            Instr.Call { func_idx } | Instr.ReturnCall { func_idx } => {
+                if func_idx == self_idx { return false }
+            }
+            _ => ()
+        }
+    }
+
+    let any_hoisted = false
+    let iter: u32 = 0
+    while iter < 4 {
+        let code = func.code
+        let n = code.len()
+        let found_s: u64 = 0
+        let found_e: u64 = 0
+        let found_sf: u32 = NO_INDEX
+        let found_k: u32 = 0
+
+        let i = prol.end_pc
+        while i + 9 < n {
+            if eq_gget(code[i], sp_global)
+                && code[i + 1] is Instr.I32Const { v: raw_k }
+                && code[i + 3] is Instr.LocalTee { idx: sf }
+                && sf >= num_params && sf != cf
+                && eq_gset(code[i + 4], sp_global)
+            {
+                let k_i32: i32 = if code[i + 2] is Instr.I32Sub {
+                    raw_k
+                } else if (code[i + 2] is Instr.I32Add) && raw_k < 0 && raw_k != std.i32.MIN {
+                    wrap_i32_neg(raw_k)
+                } else { 0 }
+                if k_i32 > 0 && k_i32 <= 2048 && fs + k_i32.to_u32() <= 4096 {
+                    let ku = k_i32.to_u32()
+                    let rd: i32 = 0
+                    let p = i + 5
+                    let ok = true
+                    let matched_e: u64 = 0
+                    while p < n && ok {
+                        if rd == 0 && is_epilogue_at(code, p, sf, ku, sp_global) {
+                            matched_e = p
+                            break
+                        }
+                        let op = code[p]
+                        match op {
+                            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => { rd += 1 }
+                            Instr.Else => { if rd == 0 { ok = false } }
+                            Instr.End => { if rd == 0 { ok = false } else { rd -= 1 } }
+                            Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => { ok = false }
+                            Instr.Br { depth } | Instr.BrIf { depth } => {
+                                if depth.to_i32() >= rd { ok = false }
+                            }
+                            Instr.BrTable { table_idx, default_depth } => {
+                                if default_depth.to_i32() >= rd { ok = false }
+                                let tbl = func.br_tables[table_idx.to_u64()]
+                                for j in 0..tbl.len() { if tbl[j].to_i32() >= rd { ok = false } }
+                            }
+                            Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                                if idx == sf || idx == cf { ok = false }
+                            }
+                            Instr.GlobalGet { idx } | Instr.GlobalSet { idx } => {
+                                if idx == sp_global { ok = false }
+                            }
+                            _ => ()
+                        }
+                        p += 1
+                    }
+                    if ok && matched_e > 0 {
+                        found_s = i
+                        found_e = matched_e
+                        found_sf = sf
+                        found_k = ku
+                        break
+                    }
+                }
+            }
+            i += 1
+        }
+
+        if found_e == 0 { break }
+        let old_fs = fs
+        let new_fs = fs + found_k
+        let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+        let p: u64 = 0
+        while p < n {
+            if p == prol.start_pc + 1 {
+                let is_sub = code[prol.start_pc + 2] is Instr.I32Sub
+                push_i32c(mut out, if is_sub { new_fs.to_i32() } else { wrap_i32_neg(new_fs.to_i32()) })
+                p += 1
+                continue
+            }
+            if p == found_s {
+                push_lget_i32c_tag(mut out, cf, old_fs.to_i32(), 0u32)
+                push_lset(mut out, found_sf)
+                p += 5
+                continue
+            }
+            if p == found_e {
+                p += 4
+                continue
+            }
+            if is_epilogue_at(code, p, cf, old_fs, sp_global) {
+                let is_add = code[p + 2] is Instr.I32Add
+                push_lget(mut out, cf)
+                push_i32c(mut out, if is_add { new_fs.to_i32() } else { wrap_i32_neg(new_fs.to_i32()) })
+                out.push(code[p + 2])
+                out.push(code[p + 3])
+                p += 4
+                continue
+            }
+            out.push(code[p])
+            p += 1
+        }
+        func.code = move out
+        fs = new_fs
+        any_hoisted = true
+        iter += 1
+    }
+    any_hoisted
+}
+
 priv fn mem2reg_func(
     mut func: FuncBody,
     sp_global: u32,
     num_params: u32,
+    self_idx: u32,
     at: ArityTables,
     num_imp_funcs: u32,
     callee_spans: Vec<Vec<u32>>,
@@ -843,12 +982,11 @@ priv fn mem2reg_func(
         return false
     }
     let fl = prol.frame_local
-    let fs = prol.frame_size
 
     // Verify `$frame` is written ONLY at the prologue (never reassigned!)
     let fl_writes: u32 = 0
     for i in 0..func.code.len() {
-        if func.code[i] == (Instr.LocalSet { idx: fl }) || func.code[i] == (Instr.LocalTee { idx: fl }) {
+        if eq_lset(func.code[i], fl) || eq_ltee(func.code[i], fl) {
             fl_writes += 1
         }
     }
@@ -857,6 +995,12 @@ priv fn mem2reg_func(
     }
 
     let any_changed = false
+    if speed_mode && hoist_inlined_sp_subframes(mut func, sp_global, num_params, self_idx, prol) {
+        any_changed = true
+    }
+    let prol_cur = detect_frame_prologue(func.code, sp_global, num_params)
+    if !prol_cur.found { return any_changed }
+    let fs = prol_cur.frame_size
 
     // Step A0: Un-alias derived shadow-stack pointers (`$alias = $frame + C`, e.g. inlined `sret`!)
     if unalias_frame_pointers(mut func, fl, fs, num_params, at) {
@@ -927,17 +1071,17 @@ priv fn mem2reg_func(
         }
         let op = code[i]
         // Any other GlobalGet $sp prevents frame elision
-        if op == (Instr.GlobalGet { idx: sp_global }) {
+        if eq_gget(op, sp_global) {
             can_elide_frame = false
         }
         // Any GlobalSet $sp not part of a recognized epilogue prevents frame elision
-        if op == (Instr.GlobalSet { idx: sp_global }) {
+        if eq_gset(op, sp_global) {
             let matched_epi = i >= 3 && is_epilogue_at(code, i - 3, fl, fs, sp_global)
             if !matched_epi {
                 can_elide_frame = false
             }
         }
-        if op == (Instr.LocalGet { idx: fl }) {
+        if eq_lget(op, fl) {
             // 1. Epilogue restore?
             if is_epilogue_at(code, i, fl, fs, sp_global) {
                 epilogue_pcs.push(i.to_u32())
@@ -983,7 +1127,7 @@ priv fn mem2reg_func(
                         }
                     }
                 }
-                if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx: fl }) {
+                if is_mem2reg_ctrl(ck) || eq_lget(ck, fl) {
                     break
                 }
                 if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
@@ -1013,7 +1157,7 @@ priv fn mem2reg_func(
             // 4. Callee-verified bounded escape: `local.get $fl [; i32.const C; i32.add]; <args>; call $callee`?
             let esc_off: u32 = 0
             let after_addr = i + 1
-            if i + 2 < n && code[i + 1] is Instr.I32Const { v: c } && c >= 0 && c.to_u32() <= fs && code[i + 2] == Instr.I32Add {
+            if i + 2 < n && code[i + 1] is Instr.I32Const { v: c } && c >= 0 && c.to_u32() <= fs && (code[i + 2] is Instr.I32Add) {
                 esc_off = c.to_u32()
                 after_addr = i + 3
             }
@@ -1042,7 +1186,7 @@ priv fn mem2reg_func(
                     }
                     break
                 }
-                if is_mem2reg_ctrl(ck) || ck == (Instr.LocalGet { idx: fl }) { break }
+                if is_mem2reg_ctrl(ck) || eq_lget(ck, fl) { break }
                 if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
                     let pi = pops.to_i32()
                     let pu = pushes.to_i32()
@@ -1247,7 +1391,8 @@ pub fn pass_mem2reg(mut m: Module, level: OptLevel) -> bool {
     let any_changed = false
     let idx: u64 = 0
     for f in mut m.funcs {
-        if mem2reg_func(mut f, sp_global, param_counts[idx], at, num_imp_funcs, callee_spans, speed_mode) {
+        let self_idx = num_imp_funcs + idx.to_u32()
+        if mem2reg_func(mut f, sp_global, param_counts[idx], self_idx, at, num_imp_funcs, callee_spans, speed_mode) {
             any_changed = true
         }
         idx += 1

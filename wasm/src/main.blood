@@ -93,6 +93,7 @@ pub fn destroy(handle: u64) -> i32 {
 ///   bit 10   (0x400): ENABLE_TAIL_CALL (--enable-tail-call / enableTailCall)
 ///   bit 11   (0x800): TRAPS_NEVER_HAPPEN (--traps-never-happen / trapsNeverHappen, opt-in)
 ///   bit 12  (0x1000): PGO_INSTRUMENT (--pgo-instrument / pgoInstrument)
+///   bit 13  (0x2000): ENABLE_RELAXED_SIMD (--enable-relaxed-simd / enableRelaxedSimd, opt-in)
 ///
 /// Returns >= 0 (byte length of optimized Wasm) on success, or < 0 on error:
 ///   -1: invalid handle
@@ -405,8 +406,8 @@ test "wasm abi optimize and inspect roundtrip" {
     assert erc < 0
     assert last_error_len(h) > 0
 
-    // v2.0/v4.0/v7.0 flags: OPTIMIZE_FOR_WIRE (0x200) | ENABLE_TAIL_CALL (0x400) | TRAPS_NEVER_HAPPEN (0x800)
-    let rc2 = optimize_wasm(h, minimal.view_of(), 5 | 0x200 | 0x400 | 0x800)
+    // v2.0/v4.0/v7.0/v16.0 flags: OPTIMIZE_FOR_WIRE (0x200) | ENABLE_TAIL_CALL (0x400) | TRAPS_NEVER_HAPPEN (0x800) | ENABLE_RELAXED_SIMD (0x2000)
+    let rc2 = optimize_wasm(h, minimal.view_of(), 5 | 0x200 | 0x400 | 0x800 | 0x2000)
     assert rc2 == 8
     assert last_output_len(h) == 8
     assert last_error_len(h) == 0

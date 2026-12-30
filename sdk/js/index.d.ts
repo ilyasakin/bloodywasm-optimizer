@@ -22,10 +22,16 @@ export interface OptimizeOptions {
   stripTargetFeatures?: boolean;
   /** Include WAT disassembly text in the returned result (`wat`). */
   emitWat?: boolean;
-  /** Enable SimHash + call-graph Brotli/wire-friendly function clustering (`--optimize-for-wire`). */
+  /** Enable 4-gram Jaccard TSP + adjacent local alignment wire clustering (`--optimize-for-wire`). */
   optimizeForWire?: boolean;
   /** Enable WebAssembly 2.0 tail-call optimization (`return_call` / `return_call_indirect`). */
   enableTailCall?: boolean;
+  /**
+   * Opt-in WebAssembly Relaxed SIMD lowering (`--enable-relaxed-simd`, flag `0x2000`):
+   * fuses `f32x4`/`f64x2` mul+add into `relaxed_madd` and lowers safe LUTs to `i8x16.relaxed_swizzle`.
+   * Disabled (`false`) by default.
+   */
+  enableRelaxedSimd?: boolean;
   /**
    * Opt-in aggressive speed mode (`--traps-never-happen` / `--assume-no-traps`):
    * assumes traps (`unreachable`, bounds/overflow checks) never execute at runtime

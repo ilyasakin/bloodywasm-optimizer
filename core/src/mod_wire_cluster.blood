@@ -59,12 +59,12 @@ priv fn wire_detect_cold_funcs(m: Module) -> Vec<bool> {
     for di in 0..n {
         let code = m.funcs[di].code
         let clen = code.len()
-        if clen < 2 || code[clen - 1] != Instr.End || code[clen - 2] != Instr.Unreachable {
+        if clen < 2 || !(code[clen - 1] is Instr.End) || !(code[clen - 2] is Instr.Unreachable) {
             cold.push(false)
             continue
         }
         let has_ret = for pc in 0..(clen - 1) {
-            if code[pc] == Instr.Return { break true }
+            if code[pc] is Instr.Return { break true }
         } else {
             false
         }

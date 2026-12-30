@@ -3319,3 +3319,120 @@ test "overdrive_v15_canonicalize_memarg_align" {
     // Idempotent on second call!
     assert !pass_canonicalize_memarg_align(mut m)
 }
+
+test "overdrive_v16_extreme_static_speed_weapons" {
+    // Weapon 1: Inlined shadow-stack sub-frame hoisting (`bloodpsx #21` pattern)
+    let m1 = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        // Caller entry frame M = 64 in local 1
+        Instr.GlobalGet { idx: 0 }, Instr.I32Const { v: 64 }, Instr.I32Sub, Instr.LocalTee { idx: 1 }, Instr.GlobalSet { idx: 0 },
+        // Inner loop containing balanced inlined sub-frame K = 48 in local 2
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.GlobalGet { idx: 0 }, Instr.I32Const { v: 48 }, Instr.I32Sub, Instr.LocalTee { idx: 2 }, Instr.GlobalSet { idx: 0 },
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 99 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 48 }, Instr.I32Add, Instr.GlobalSet { idx: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Sub, Instr.LocalTee { idx: 0 }, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 64 }, Instr.I32Add, Instr.GlobalSet { idx: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.End,
+    ])
+    m1.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 131072 }, Instr.End] })
+    m1.memories[0].min = 4
+    assert pass_mem2reg(mut m1, OptLevel.O3)
+    // Inner loop must have ZERO `GlobalSet 0` after hoisting sub-frame into caller entry frame!
+    let gset_cnt: u32 = 0
+    for op in m1.funcs[0].code {
+        if op == (Instr.GlobalSet { idx: 0 }) { gset_cnt += 1 }
+    }
+    assert gset_cnt <= 2
+
+    // Weapon 2a: Wasm LE unaligned 4-byte load collapse (`bloodpsx #36` pattern!)
+    let m2a = make_test_module([ValType.I32, ValType.I32], [ValType.I64], [ValType.I32, ValType.I32], [
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 2097148 }, Instr.I32And, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 2 }, Instr.I32Add, Instr.LocalTee { idx: 3 },
+        Instr.I32Const { v: 3 }, Instr.I32And, Instr.I32Eqz,
+        Instr.If { bt: BlockType.Value { vt: ValType.I64 } },
+        Instr.LocalGet { idx: 3 }, Instr.I64Load32U { align: 0, offset: 0 }, Instr.I64Const { v: 32 }, Instr.I64Shl,
+        Instr.Else,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 2 }, Instr.I32Add, Instr.I64Load8U { align: 0, offset: 0 }, Instr.I64Const { v: 32 }, Instr.I64Shl,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 1 }, Instr.I32Or, Instr.I32Add, Instr.I64Load8U { align: 0, offset: 0 }, Instr.I64Const { v: 40 }, Instr.I64Shl, Instr.I64Or,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 2 }, Instr.I32Or, Instr.I32Add, Instr.I64Load8U { align: 0, offset: 0 }, Instr.I64Const { v: 48 }, Instr.I64Shl, Instr.I64Or,
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 2 }, Instr.I32Const { v: 3 }, Instr.I32Or, Instr.I32Add, Instr.I64Load8U { align: 0, offset: 0 }, Instr.I64Const { v: 56 }, Instr.I64Shl, Instr.I64Or,
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_bce_and_load_store_fusion(mut m2a, OptLevel.O3)
+    let has_if2a = for op in m2a.funcs[0].code { if op is Instr.If { .. } { break true } } else { false }
+    assert !has_if2a
+
+    // Weapon 2b: KnownBits monotonic aligned BCE collapses 4 pure-trap checks -> 1 strictest check!
+    let m2b = make_test_module([ValType.I32, ValType.I64], [ValType.I32], [ValType.I32, ValType.I64], [
+        Instr.Block { bt: BlockType.Empty },
+        Instr.Block { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 2097148 }, Instr.I32And, Instr.LocalTee { idx: 2 },
+        Instr.I64ExtendI32U, Instr.LocalSet { idx: 3 },
+        Instr.LocalGet { idx: 1 }, Instr.LocalGet { idx: 3 }, Instr.I64LeU, Instr.BrIf { depth: 0 },
+        Instr.LocalGet { idx: 3 }, Instr.I64Const { v: 1 }, Instr.I64Or, Instr.LocalGet { idx: 1 }, Instr.I64GeU, Instr.BrIf { depth: 1 },
+        Instr.LocalGet { idx: 3 }, Instr.I64Const { v: 3 }, Instr.I64Or, Instr.LocalGet { idx: 1 }, Instr.I64GeU, Instr.BrIf { depth: 1 },
+        Instr.I32Const { v: 7 }, Instr.Return,
+        Instr.End,
+        Instr.Unreachable,
+        Instr.End,
+        Instr.Unreachable,
+        Instr.End,
+    ])
+    assert pass_souper_dataflow(mut m2b, OptLevel.O3)
+    let brif_cnt2b: u32 = 0
+    for op in m2b.funcs[0].code { if op is Instr.BrIf { .. } { brif_cnt2b += 1 } }
+    assert brif_cnt2b == 1
+
+    // Weapon 3a: Loop-invariant SIMD `i8x16.splat` hoisting
+    let m3 = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.SimdOp { sub: SIMD_I8X16_SPLAT },
+        Instr.Drop, Instr.Drop,
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Sub, Instr.LocalTee { idx: 1 }, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_gvn_rle_dse_licm(mut m3, OptLevel.O3)
+    // `i8x16.splat` must now appear BEFORE `Loop`!
+    let splat_pc: u64 = 999
+    let loop_pc: u64 = 999
+    for k in 0..m3.funcs[0].code.len() {
+        if m3.funcs[0].code[k] == (Instr.SimdOp { sub: SIMD_I8X16_SPLAT }) && splat_pc == 999 { splat_pc = k }
+        if m3.funcs[0].code[k] is Instr.Loop { .. } && loop_pc == 999 { loop_pc = k }
+    }
+    assert splat_pc < loop_pc
+
+    // Weapon 4: Constant-trip small loop (`trip = 3`) full unrolling + exact constant iv substitution!
+    let m4 = make_test_module([ValType.I32], [ValType.I32], [ValType.I32, ValType.I32], [
+        Instr.I32Const { v: 0 }, Instr.LocalSet { idx: 1 },
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 2 }, Instr.LocalGet { idx: 1 }, Instr.I32Add, Instr.LocalSet { idx: 2 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalTee { idx: 1 },
+        Instr.I32Const { v: 3 }, Instr.I32LtU, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 2 },
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m4, OptLevel.O3)
+    let has_loop4 = for op in m4.funcs[0].code { if op is Instr.Loop { .. } { break true } } else { false }
+    assert !has_loop4
+
+    // Weapon 6b: Opt-in Relaxed SIMD FMA + relaxed min + relaxed swizzle (`pass_relaxed_simd_fuse`)
+    let m6 = make_test_module([ValType.V128, ValType.V128, ValType.V128], [ValType.V128], [], [
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.SimdOp { sub: SIMD_F32X4_MUL },
+        Instr.LocalGet { idx: 2 }, Instr.SimdOp { sub: SIMD_F32X4_ADD },
+        Instr.LocalGet { idx: 0 }, Instr.SimdOp { sub: SIMD_F32X4_MIN },
+        Instr.SimdConst { sub: SIMD_V128_CONST, idx: 0 }, Instr.SimdOp { sub: SIMD_I8X16_SWIZZLE },
+        Instr.End,
+    ])
+    m6.funcs[0].v128_consts.push(V128Bits { lo: 0x0706_0504_0302_0100u64, hi: 0x0F0E_0D0C_0B0A_0908u64 })
+    assert pass_relaxed_simd_fuse(mut m6, OptLevel.O3)
+    let has_madd = for op in m6.funcs[0].code { if op == (Instr.SimdOp { sub: SIMD_F32X4_RELAXED_MADD }) { break true } } else { false }
+    let has_rmin = for op in m6.funcs[0].code { if op == (Instr.SimdOp { sub: SIMD_F32X4_RELAXED_MIN }) { break true } } else { false }
+    let has_rswiz = for op in m6.funcs[0].code { if op == (Instr.SimdOp { sub: SIMD_I8X16_RELAXED_SWIZZLE }) { break true } } else { false }
+    assert has_madd && has_rmin && has_rswiz
+}

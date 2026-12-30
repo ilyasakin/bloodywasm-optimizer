@@ -78,10 +78,10 @@ priv fn fold_range_checks_func(mut func: FuncBody) -> bool {
     let i: u64 = 0
 
     while i < n {
-        if i + 6 < n && (code[i + 6] == Instr.I32And || code[i + 6] == Instr.I32Or) {
-            let is_and = code[i + 6] == Instr.I32And
+        if i + 6 < n && ((code[i + 6] is Instr.I32And) || (code[i + 6] is Instr.I32Or)) {
+            let is_and = (code[i + 6] is Instr.I32And)
             if code[i] is Instr.LocalGet { idx: x1 }
-                && code[i + 3] == (Instr.LocalGet { idx: x1 })
+                && eq_lget(code[i + 3], x1)
             {
                 // i32 range check: `local.get x; i32.const c1; cmp1; local.get x; i32.const c2; cmp2; and/or`
                 if code[i + 1] is Instr.I32Const { v: c1 } && code[i + 4] is Instr.I32Const { v: c2 } {
@@ -641,7 +641,7 @@ priv fn rle_dse_gvn_func(
     if changed {
         let clean: Vec<Instr> = Vec.with_capacity<Instr>(out.len())
         for k in 0..out.len() {
-            if out[k] != Instr.Nop {
+            if !(out[k] is Instr.Nop) {
                 clean.push(out[k])
             }
         }
@@ -759,7 +759,7 @@ priv fn licm_func(mut func: FuncBody, num_params: u32, is_o3: bool) -> bool {
                     let eb = cands[c].expr_bytes
                     let saves_bytes = cnt >= 2 && (cnt * eb > eb + 4 + cnt * 2)
                     let ok = if is_o3 {
-                        saves_bytes || cands[c].op == Instr.I32Mul || cands[c].op == Instr.I64Mul
+                        saves_bytes || (cands[c].op is Instr.I32Mul) || (cands[c].op is Instr.I64Mul)
                     } else {
                         saves_bytes
                     }
@@ -974,7 +974,7 @@ priv fn promote_loop_fields_func(mut func: FuncBody, num_params: u32, eff_mask: 
             max_end[wu] = 0
             der_src[wu] = NO_INDEX
             if pi >= 3
-                && code[pi - 1] == Instr.I32Add
+                && (code[pi - 1] is Instr.I32Add)
                 && code[pi - 2] is Instr.I32Const { v: dv } && dv >= 0
                 && code[pi - 3] is Instr.LocalGet { idx: srcl }
                 && srcl != wr_l && srcl.to_u64() < tl
@@ -1282,7 +1282,7 @@ priv fn licm_mem2reg_func(
 
     let i: u64 = 0
     while i < n {
-        if code[i] == (Instr.Loop { bt: BlockType.Empty }) && bmap.match_end[i] != NO_INDEX {
+        if eq_empty_blk(code[i], 1u32) && bmap.match_end[i] != NO_INDEX {
             let le = bmap.match_end[i].to_u64()
             if le > i + 6 && le - i <= 180 {
                 // Verify innermost (no inner Loop) and inspect exits/calls/writes
@@ -1575,9 +1575,132 @@ priv fn licm_mem2reg_func(
 
     let clean: Vec<Instr> = Vec.with_capacity<Instr>(out.len())
     for k in 0..out.len() {
-        if out[k] != Instr.Nop { clean.push(out[k]) }
+        if !(out[k] is Instr.Nop) { clean.push(out[k]) }
     }
     func.code = move clean
+    true
+}
+
+// Overdrive v16.0 Weapon 3a: Loop-Invariant SIMD `*.splat` & `v128.const` Hoisting!
+// Hoists pure `<const_or_invar_local>; <*_splat>` (sub 15..20) and `v128.const` out of
+// innermost loops into fresh `ValType.V128` locals (strictly trap-safe, <= 2 hoists/loop).
+priv fn hoist_simd_splats_func(mut func: FuncBody, num_params: u32) -> bool {
+    let total_locals = num_params + func.locals.len().to_u32()
+    if total_locals >= 40 || func.code.len() < 10 { return false }
+    let code = func.code
+    let n = code.len()
+    let has_splat_or_vconst = for i in 0..n {
+        if (code[i] is Instr.SimdOp { sub } && sub >= 15u32 && sub <= 20u32)
+            || (code[i] is Instr.SimdConst { sub: SIMD_V128_CONST, .. })
+        { break true }
+    } else { false }
+    if !has_splat_or_vconst { return false }
+
+    let bmap = compute_block_map(code)
+    let tl = total_locals.to_u64()
+    let written = vec_bool(tl, false)
+    let hoist_ls: u64 = NO_INDEX.to_u64()
+    let hoist_le: u64 = 0
+    // Up to 2 hoists: (is_splat, arg_op, splat_or_const_op, new_local)
+    let h_is_splat: Vec<bool> = []
+    let h_arg: Vec<Instr> = []
+    let h_op: Vec<Instr> = []
+    let h_loc: Vec<u32> = []
+
+    let i: u64 = 0
+    while i < n {
+        if code[i] is Instr.Loop { .. } && bmap.match_end[i] != NO_INDEX {
+            let le = bmap.match_end[i].to_u64()
+            if le > i + 6 && le - i <= 220 {
+                for u in 0..tl { written[u] = false }
+                for p in (i + 1)..le {
+                    match code[p] {
+                        Instr.LocalSet { idx } | Instr.LocalTee { idx } => {
+                            if idx.to_u64() < tl { written[idx.to_u64()] = true }
+                        }
+                        _ => ()
+                    }
+                }
+                h_is_splat.clear(); h_arg.clear(); h_op.clear(); h_loc.clear()
+                let next_l = total_locals
+                let p = i + 1
+                while p < le && h_loc.len() < 2 && next_l < 42 {
+                    let op = code[p]
+                    if op is Instr.SimdOp { sub } && sub >= 15u32 && sub <= 20u32 && p > i + 1 {
+                        let arg = code[p - 1]
+                        if is_expr_leaf(arg) {
+                            let aloc = leaf_local_idx(arg)
+                            if aloc == NO_INDEX || (aloc.to_u64() < tl && !written[aloc.to_u64()]) {
+                                let dup = for c in 0..h_loc.len() {
+                                    if h_is_splat[c] && h_arg[c] == arg && h_op[c] == op { break true }
+                                } else { false }
+                                if !dup {
+                                    h_is_splat.push(true); h_arg.push(arg); h_op.push(op); h_loc.push(next_l)
+                                    next_l += 1
+                                }
+                            }
+                        }
+                    } else if op is Instr.SimdConst { sub: SIMD_V128_CONST, .. } {
+                        let dup = for c in 0..h_loc.len() {
+                            if !h_is_splat[c] && h_op[c] == op { break true }
+                        } else { false }
+                        if !dup {
+                            h_is_splat.push(false); h_arg.push(Instr.Nop); h_op.push(op); h_loc.push(next_l)
+                            next_l += 1
+                        }
+                    }
+                    p += 1
+                }
+                if !h_loc.is_empty() {
+                    hoist_ls = i
+                    hoist_le = le
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    if hoist_ls == NO_INDEX.to_u64() { return false }
+
+    for _ in 0..h_loc.len() { func.locals.push(ValType.V128) }
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n + 12)
+    let p: u64 = 0
+    while p < n {
+        if p == hoist_ls {
+            for c in 0..h_loc.len() {
+                if h_is_splat[c] { out.push(h_arg[c]) }
+                out.push(h_op[c])
+                push_lset(mut out, h_loc[c])
+            }
+            out.push(code[p])
+            p += 1
+            continue
+        }
+        if p > hoist_ls && p < hoist_le {
+            let op = code[p]
+            if p + 1 < hoist_le {
+                let hit_s = for c in 0..h_loc.len() {
+                    if h_is_splat[c] && h_arg[c] == op && h_op[c] == code[p + 1] { break h_loc[c] }
+                } else { NO_INDEX }
+                if hit_s != NO_INDEX {
+                    push_lget(mut out, hit_s)
+                    p += 2
+                    continue
+                }
+            }
+            let hit_c = for c in 0..h_loc.len() {
+                if !h_is_splat[c] && h_op[c] == op { break h_loc[c] }
+            } else { NO_INDEX }
+            if hit_c != NO_INDEX {
+                push_lget(mut out, hit_c)
+                p += 1
+                continue
+            }
+        }
+        out.push(code[p])
+        p += 1
+    }
+    func.code = move out
     true
 }
 
@@ -1607,6 +1730,7 @@ pub fn run_gvn_rle_dse_licm_ctx(
         if speed_mode && licm_mem2reg_func(mut f, np, sp_idx, eff_mask, tnh, at) { fc = true }
         if speed_mode && promote_loop_fields_func(mut f, np, eff_mask, at) { fc = true }
         if licm_func(mut f, np, is_o3) { fc = true }
+        if is_o3 && hoist_simd_splats_func(mut f, np) { fc = true }
         if fc {
             any_changed = true
         }

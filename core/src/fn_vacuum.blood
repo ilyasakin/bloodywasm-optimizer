@@ -186,7 +186,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
         }
 
         // Remove Nop
-        if op == Instr.Nop {
+        if (op is Instr.Nop) {
             changed = true
             i += 1
             continue
@@ -237,7 +237,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
         }
 
         // Pure drop peeling & local.tee; drop -> local.set
-        if op == Instr.Drop {
+        if (op is Instr.Drop) {
             if emit_drop_peeled(mut out) {
                 changed = true
             }
@@ -246,17 +246,17 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
         }
 
         // Check empty structured blocks upon hitting End
-        if op == Instr.End && !out.is_empty() {
+        if (op is Instr.End) && !out.is_empty() {
             let prev = out[out.len() - 1]
             // Empty void Block or Loop: `block (empty) end` / `loop (empty) end`
-            if prev == (Instr.Block { bt: BlockType.Empty }) || prev == (Instr.Loop { bt: BlockType.Empty }) {
+            if eq_empty_blk(prev, 0u32) || eq_empty_blk(prev, 1u32) {
                 let _ = pop_instr(mut out)
                 changed = true
                 i += 1
                 continue
             }
             // Empty void If (no else): `if (empty) end` -> drop condition
-            if prev == (Instr.If { bt: BlockType.Empty }) {
+            if eq_empty_blk(prev, 2u32) {
                 let _ = pop_instr(mut out)
                 let _ = emit_drop_peeled(mut out)
                 changed = true
@@ -264,9 +264,9 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                 continue
             }
             // Empty Else arm: `... else end`
-            if prev == Instr.Else {
+            if (prev is Instr.Else) {
                 // Check if then-arm was ALSO empty: `if (empty) else end` -> drop condition
-                if out.len() >= 2 && out[out.len() - 2] == (Instr.If { bt: BlockType.Empty }) {
+                if out.len() >= 2 && eq_empty_blk(out[out.len() - 2], 2u32) {
                     let _ = pop_instr(mut out)
                     let _ = pop_instr(mut out)
                     let _ = emit_drop_peeled(mut out)
@@ -285,7 +285,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
                 // (in fact `empty` type `[] -> []` in MVP, `[t*] -> [t*]` in multi-value).
                 // Checking `open_pc` via `bmap` guarantees we only strip empty `else` on `BlockType.Empty`!
                 let open_pc = bmap.match_open[i]
-                if open_pc != NO_INDEX && code[open_pc.to_u64()] == (Instr.If { bt: BlockType.Empty }) {
+                if open_pc != NO_INDEX && eq_empty_blk(code[open_pc.to_u64()], 2u32) {
                     let _ = pop_instr(mut out)
                     push_ctrl(mut out, 4u32)
                     changed = true
@@ -306,7 +306,7 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
     // Second quick linear scan: collapse `if (empty) else <non-empty> end` -> `i32.eqz; if (empty) <non-empty> end`
     let mlen = out.len()
     let has_empty_then = for j in 0..mlen {
-        if out[j] == (Instr.If { bt: BlockType.Empty }) && j + 1 < mlen && out[j + 1] == Instr.Else {
+        if eq_empty_blk(out[j], 2u32) && j + 1 < mlen && (out[j + 1] is Instr.Else) {
             break true
         }
     } else {
@@ -316,9 +316,9 @@ pub fn vacuum_pass_once(mut func: FuncBody) -> bool {
         let out2: Vec<Instr> = Vec.with_capacity<Instr>(mlen)
         let j: u64 = 0
         while j < mlen {
-            if out[j] == (Instr.If { bt: BlockType.Empty }) && j + 1 < mlen && out[j + 1] == Instr.Else {
+            if eq_empty_blk(out[j], 2u32) && j + 1 < mlen && (out[j + 1] is Instr.Else) {
                 // Negate condition on top of out2 cleanly
-                if !out2.is_empty() && out2[out2.len() - 1] == Instr.I32Eqz {
+                if !out2.is_empty() && (out2[out2.len() - 1] is Instr.I32Eqz) {
                     let _ = pop_instr(mut out2)
                 } else if !out2.is_empty() && invert_int_cmp(out2[out2.len() - 1]) is .Some(inv) {
                     out2[out2.len() - 1] = inv

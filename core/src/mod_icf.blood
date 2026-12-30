@@ -162,6 +162,10 @@ priv fn hash_func_body(m: Module, def_i: u64, num_imp: u32) -> u64 {
     h
 }
 
+priv fn norm_self_eq(ca: u32, cb: u32, idx_a: u32, idx_b: u32) -> bool {
+    (if ca == idx_a { SELF_FUNC_SENTINEL } else { ca }) == (if cb == idx_b { SELF_FUNC_SENTINEL } else { cb })
+}
+
 priv fn instr_structurally_eq(
     op_a: Instr,
     op_b: Instr,
@@ -172,113 +176,57 @@ priv fn instr_structurally_eq(
     types: Vec<FuncType>,
 ) -> bool {
     match op_a {
-        Instr.Call { func_idx: ca } => {
-            if op_b is Instr.Call { func_idx: cb } {
-                let na = if ca == idx_a { SELF_FUNC_SENTINEL } else { ca }
-                let nb = if cb == idx_b { SELF_FUNC_SENTINEL } else { cb }
-                return na == nb
-            }
-            return false
-        }
-        Instr.ReturnCall { func_idx: ca } => {
-            if op_b is Instr.ReturnCall { func_idx: cb } {
-                let na = if ca == idx_a { SELF_FUNC_SENTINEL } else { ca }
-                let nb = if cb == idx_b { SELF_FUNC_SENTINEL } else { cb }
-                return na == nb
-            }
-            return false
+        Instr.Call { func_idx: ca } => if op_b is Instr.Call { func_idx: cb } { norm_self_eq(ca, cb, idx_a, idx_b) } else { false }
+        Instr.ReturnCall { func_idx: ca } => if op_b is Instr.ReturnCall { func_idx: cb } { norm_self_eq(ca, cb, idx_a, idx_b) } else { false }
+        Instr.RefFunc { func_idx: ra } => if op_b is Instr.RefFunc { func_idx: rb } { norm_self_eq(ra, rb, idx_a, idx_b) } else { false }
+        Instr.CallIndirect { type_idx: ta, table_idx: tbl_a } => {
+            if op_b is Instr.CallIndirect { type_idx: tb, table_idx: tbl_b } {
+                tbl_a == tbl_b && blocktype_structurally_eq(BlockType.TypeIdx { idx: ta }, BlockType.TypeIdx { idx: tb }, types)
+            } else { false }
         }
         Instr.ReturnCallIndirect { type_idx: ta, table_idx: tbl_a } => {
             if op_b is Instr.ReturnCallIndirect { type_idx: tb, table_idx: tbl_b } {
-                return tbl_a == tbl_b && blocktype_structurally_eq(
-                    BlockType.TypeIdx { idx: ta },
-                    BlockType.TypeIdx { idx: tb },
-                    types,
-                )
-            }
-            return false
+                tbl_a == tbl_b && blocktype_structurally_eq(BlockType.TypeIdx { idx: ta }, BlockType.TypeIdx { idx: tb }, types)
+            } else { false }
         }
-        Instr.RefFunc { func_idx: ra } => {
-            if op_b is Instr.RefFunc { func_idx: rb } {
-                let na = if ra == idx_a { SELF_FUNC_SENTINEL } else { ra }
-                let nb = if rb == idx_b { SELF_FUNC_SENTINEL } else { rb }
-                return na == nb
-            }
-            return false
-        }
-        Instr.Block { bt: ba } => {
-            if op_b is Instr.Block { bt: bb } {
-                return blocktype_structurally_eq(ba, bb, types)
-            }
-            return false
-        }
-        Instr.Loop { bt: ba } => {
-            if op_b is Instr.Loop { bt: bb } {
-                return blocktype_structurally_eq(ba, bb, types)
-            }
-            return false
-        }
-        Instr.If { bt: ba } => {
-            if op_b is Instr.If { bt: bb } {
-                return blocktype_structurally_eq(ba, bb, types)
-            }
-            return false
-        }
-        Instr.CallIndirect { type_idx: ta, table_idx: tbl_a } => {
-            if op_b is Instr.CallIndirect { type_idx: tb, table_idx: tbl_b } {
-                return tbl_a == tbl_b && blocktype_structurally_eq(
-                    BlockType.TypeIdx { idx: ta },
-                    BlockType.TypeIdx { idx: tb },
-                    types,
-                )
-            }
-            return false
-        }
+        Instr.Block { bt: ba } => if op_b is Instr.Block { bt: bb } { blocktype_structurally_eq(ba, bb, types) } else { false }
+        Instr.Loop { bt: ba } => if op_b is Instr.Loop { bt: bb } { blocktype_structurally_eq(ba, bb, types) } else { false }
+        Instr.If { bt: ba } => if op_b is Instr.If { bt: bb } { blocktype_structurally_eq(ba, bb, types) } else { false }
         Instr.BrTable { table_idx: ta, default_depth: da } => {
             if op_b is Instr.BrTable { table_idx: tb, default_depth: db } {
                 if da != db { return false }
                 let la = fa.br_tables[ta.to_u64()]
                 let lb = fb.br_tables[tb.to_u64()]
                 if la.len() != lb.len() { return false }
-                for k in 0..la.len() {
-                    if la[k] != lb[k] { return false }
-                }
+                for k in 0..la.len() { if la[k] != lb[k] { return false } }
                 return true
             }
-            return false
+            false
         }
         Instr.SelectTyped { idx: ia } => {
             if op_b is Instr.SelectTyped { idx: ib } {
                 let la = fa.select_types[ia.to_u64()]
                 let lb = fb.select_types[ib.to_u64()]
                 if la.len() != lb.len() { return false }
-                for k in 0..la.len() {
-                    if la[k] != lb[k] { return false }
-                }
+                for k in 0..la.len() { if la[k] != lb[k] { return false } }
                 return true
             }
-            return false
+            false
         }
         Instr.SimdConst { sub: sa, idx: ia } => {
             if op_b is Instr.SimdConst { sub: sb, idx: ib } {
-                if sa != sb { return false }
-                return fa.v128_consts[ia.to_u64()] == fb.v128_consts[ib.to_u64()]
-            }
-            return false
+                sa == sb && fa.v128_consts[ia.to_u64()] == fb.v128_consts[ib.to_u64()]
+            } else { false }
         }
         Instr.SimdMem { sub: sa, aux_idx: ia } => {
             if op_b is Instr.SimdMem { sub: sb, aux_idx: ib } {
-                if sa != sb { return false }
-                return fa.simd_mem[ia.to_u64()] == fb.simd_mem[ib.to_u64()]
-            }
-            return false
+                sa == sb && fa.simd_mem[ia.to_u64()] == fb.simd_mem[ib.to_u64()]
+            } else { false }
         }
         Instr.SimdMemLane { sub: sa, aux_idx: ia } => {
             if op_b is Instr.SimdMemLane { sub: sb, aux_idx: ib } {
-                if sa != sb { return false }
-                return fa.simd_mem[ia.to_u64()] == fb.simd_mem[ib.to_u64()]
-            }
-            return false
+                sa == sb && fa.simd_mem[ia.to_u64()] == fb.simd_mem[ib.to_u64()]
+            } else { false }
         }
         _ => op_a == op_b
     }
@@ -677,13 +625,13 @@ priv fn merge_similar_funcs(mut m: Module) -> bool {
                     let old_tidx = m.funcs[mdi].type_idx
                     let t_code: Vec<Instr> = Vec.with_capacity<Instr>(n_params.to_u64() + unique_cols.len() + 2)
                     for p_i in 0..n_params {
-                        t_code.push(Instr.LocalGet { idx: p_i })
+                        push_lget(mut t_code, p_i)
                     }
                     for ui in 0..unique_cols.len() {
                         t_code.push(member_consts[mi][ui])
                     }
-                    t_code.push(Instr.Call { func_idx: actual_helper_idx })
-                    t_code.push(Instr.End)
+                    push_call(mut t_code, actual_helper_idx)
+                    push_ctrl(mut t_code, 4u32)
                     let old_pgo_id = m.funcs[mdi].pgo_id
                     m.funcs[mdi] = FuncBody {
                         type_idx: old_tidx

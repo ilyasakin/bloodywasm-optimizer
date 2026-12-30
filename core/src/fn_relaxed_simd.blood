@@ -1,0 +1,138 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v16.0 Weapon 6b: Opt-In Relaxed SIMD Fusion (--enable-relaxed-simd)
+// Pure Blood, Zero Unsafe, Zero Recursion, Strictly Opt-In (NEVER default).
+//   1. `f32x4.mul; <pure_leaf c>; f32x4.add` -> `<c>; f32x4.relaxed_madd`
+//   2. `f64x2.mul; <pure_leaf c>; f64x2.add` -> `<c>; f64x2.relaxed_madd`
+//   3. `f32x4.mul; f32x4.neg; <pure_leaf c>; f32x4.add` -> `<c>; f32x4.relaxed_nmadd`
+//      and `<pure_leaf c>; <pure_leaf a>; <pure_leaf b>; f32x4.mul; f32x4.sub`
+//      -> `<a>; <b>; <c>; f32x4.relaxed_nmadd` (same for `f64x2`)!
+//   4. `f32x4.min/max -> f32x4.relaxed_min/max`, `f64x2.min/max -> f64x2.relaxed_min/max`
+//   5. `v128.const (all 16 lane bytes < 16); i8x16.swizzle` -> `i8x16.relaxed_swizzle`
+// ============================================================================
+
+priv fn is_pure_v128_leaf(op: Instr) -> bool {
+    (op is Instr.LocalGet { .. }) || (op is Instr.SimdConst { sub: SIMD_V128_CONST, .. })
+}
+
+// Returns length (1 or 2) of a simple `(0 -> 1)` v128 operand ending at `out[ol - 1]`:
+//   - len 1: `LocalGet`, `v128.const`
+//   - len 2: `<LocalGet|I32Const>; v128.load` or `<LocalGet|const>; *.splat`
+priv fn v128_c_operand_len(out: Vec<Instr>, ol: u64) -> u64 {
+    if ol >= 1 && is_pure_v128_leaf(out[ol - 1]) { return 1 }
+    if ol >= 2 {
+        let p0 = out[ol - 2]
+        let p1 = out[ol - 1]
+        if ((p0 is Instr.LocalGet { .. }) || (p0 is Instr.I32Const { .. }))
+            && p1 is Instr.SimdMem { sub: 0, .. }
+        {
+            return 2
+        }
+        if is_expr_leaf(p0) && p1 is Instr.SimdOp { sub } && sub >= 15u32 && sub <= 20u32 {
+            return 2
+        }
+    }
+    0
+}
+
+priv fn v128_const_all_lt16(f: FuncBody, idx: u32) -> bool {
+    let u = idx.to_u64()
+    if u >= f.v128_consts.len() { return false }
+    let b = f.v128_consts[u]
+    ((b.lo & 0xF0F0_F0F0_F0F0_F0F0u64) == 0u64) && ((b.hi & 0xF0F0_F0F0_F0F0_F0F0u64) == 0u64)
+}
+
+priv fn relaxed_simd_fuse_func(mut f: FuncBody) -> bool {
+    let code = f.code
+    let n = code.len()
+    let has_simd = for i in 0..n {
+        if code[i] is Instr.SimdOp { .. } { break true }
+    } else { false }
+    if !has_simd { return false }
+
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    for i in 0..n {
+        let op = code[i]
+        if op is Instr.SimdOp { sub } {
+            let ol = out.len()
+            // 1. FMA: `<a>; <b>; mul; <c (1..2 ops)>; add` -> `<a>; <b>; <c>; relaxed_madd`
+            if sub == SIMD_F32X4_ADD || sub == SIMD_F64X2_ADD {
+                let clen = v128_c_operand_len(out, ol)
+                if clen > 0 && ol > clen {
+                    let want_mul = if sub == SIMD_F32X4_ADD { SIMD_F32X4_MUL } else { SIMD_F64X2_MUL }
+                    let want_neg = if sub == SIMD_F32X4_ADD { SIMD_F32X4_NEG } else { SIMD_F64X2_NEG }
+                    let madd_sub = if sub == SIMD_F32X4_ADD { SIMD_F32X4_RELAXED_MADD } else { SIMD_F64X2_RELAXED_MADD }
+                    let nmadd_sub = if sub == SIMD_F32X4_ADD { SIMD_F32X4_RELAXED_NMADD } else { SIMD_F64X2_RELAXED_NMADD }
+                    let mul_pos = ol - clen - 1
+                    if out[mul_pos] is Instr.SimdOp { sub: s2 } && s2 == want_mul {
+                        for k in 0..clen { out[mul_pos + k] = out[mul_pos + k + 1] }
+                        out[ol - 1] = Instr.SimdOp { sub: madd_sub }
+                        changed = true
+                        continue
+                    }
+                    if mul_pos >= 1 && out[mul_pos] is Instr.SimdOp { sub: sn } && sn == want_neg
+                        && out[mul_pos - 1] is Instr.SimdOp { sub: sm } && sm == want_mul
+                    {
+                        for k in 0..clen { out[mul_pos - 1 + k] = out[mul_pos + 1 + k] }
+                        let _ = out.pop() catch { NotFound {} => Instr.Nop }
+                        out[ol - 2] = Instr.SimdOp { sub: nmadd_sub }
+                        changed = true
+                        continue
+                    }
+                }
+            }
+            // 2. FNMA: `<leaf c>; <leaf a>; <leaf b>; mul; sub` -> `<a>; <b>; <c>; relaxed_nmadd`
+            if (sub == SIMD_F32X4_SUB || sub == SIMD_F64X2_SUB) && ol >= 4 {
+                let want_mul = if sub == SIMD_F32X4_SUB { SIMD_F32X4_MUL } else { SIMD_F64X2_MUL }
+                let nmadd_sub = if sub == SIMD_F32X4_SUB { SIMD_F32X4_RELAXED_NMADD } else { SIMD_F64X2_RELAXED_NMADD }
+                if out[ol - 1] is Instr.SimdOp { sub: sm } && sm == want_mul
+                    && is_pure_v128_leaf(out[ol - 2])
+                    && is_pure_v128_leaf(out[ol - 3])
+                    && is_pure_v128_leaf(out[ol - 4])
+                {
+                    let c_leaf = out[ol - 4]
+                    let a_leaf = out[ol - 3]
+                    let b_leaf = out[ol - 2]
+                    out[ol - 4] = a_leaf
+                    out[ol - 3] = b_leaf
+                    out[ol - 2] = c_leaf
+                    out[ol - 1] = Instr.SimdOp { sub: nmadd_sub }
+                    changed = true
+                    continue
+                }
+            }
+            // 3. Relaxed min/max (`f32x4`/`f64x2`)
+            if sub == SIMD_F32X4_MIN { push_simd(mut out, SIMD_F32X4_RELAXED_MIN); changed = true; continue }
+            if sub == SIMD_F32X4_MAX { push_simd(mut out, SIMD_F32X4_RELAXED_MAX); changed = true; continue }
+            if sub == SIMD_F64X2_MIN { push_simd(mut out, SIMD_F64X2_RELAXED_MIN); changed = true; continue }
+            if sub == SIMD_F64X2_MAX { push_simd(mut out, SIMD_F64X2_RELAXED_MAX); changed = true; continue }
+            // 4. `v128.const (all lanes < 16); i8x16.swizzle` -> `i8x16.relaxed_swizzle`
+            if sub == SIMD_I8X16_SWIZZLE && ol >= 1 {
+                if out[ol - 1] is Instr.SimdConst { sub: SIMD_V128_CONST, idx } && v128_const_all_lt16(f, idx) {
+                    push_simd(mut out, SIMD_I8X16_RELAXED_SWIZZLE)
+                    changed = true
+                    continue
+                }
+            }
+        }
+        out.push(op)
+    }
+
+    if changed { f.code = move out }
+    changed
+}
+
+pub fn pass_relaxed_simd_fuse(mut m: Module, level: OptLevel) -> bool {
+    if level == OptLevel.O0 || level == OptLevel.O1 {
+        return false
+    }
+    let any_changed = false
+    for f in mut m.funcs {
+        if relaxed_simd_fuse_func(mut f) {
+            any_changed = true
+        }
+    }
+    any_changed
+}

@@ -12,20 +12,26 @@ priv struct Cursor {
     end: u64
 }
 
+priv fn dec_err(code: u8) -> DecodeError {
+    DecodeError {
+        message: pipe_token_str("unexpected end|malformed UTF-8 encoding|integer representation too long|integer too large|malformed section id|malformed value type|malformed reference type|malformed limits flags|shared memory must have maximum|size minimum must not be greater than maximum|memory size must be at most 65536 pages|malformed mutability|malformed block type|unexpected else|illegal 0xFC sub-opcode|illegal opcode|unexpected end of expression or function|malformed element segment flag|malformed elemkind|function and code section have inconsistent lengths|unexpected end of function body|too many locals|function body size mismatch|data count and data section have inconsistent lengths|malformed data segment flag|unexpected end of wasm header|magic header not detected|unknown binary version|unexpected end of section|section out of order or duplicate|expected functype 0x60|malformed import kind|malformed export kind|section size mismatch", code.to_u32())
+    }
+}
+
 priv fn Cursor.remaining(c: Cursor) -> u64 {
     if c.pos >= c.end { 0 } else { c.end - c.pos }
 }
 
 priv fn Cursor.peek_u8(c: Cursor, data: Vec<u8>) -> u8 fails { DecodeError } {
     if c.pos >= c.end {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     data[c.pos]
 }
 
 priv fn Cursor.read_u8(mut c: Cursor, data: Vec<u8>) -> u8 fails { DecodeError } {
     if c.pos >= c.end {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     let b = data[c.pos]
     c.pos += 1
@@ -34,7 +40,7 @@ priv fn Cursor.read_u8(mut c: Cursor, data: Vec<u8>) -> u8 fails { DecodeError }
 
 priv fn Cursor.read_bytes(mut c: Cursor, data: Vec<u8>, len: u64) -> Vec<u8> fails { DecodeError } {
     if len > c.remaining() {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     let out = Vec.with_capacity<u8>(len)
     let stop = c.pos + len
@@ -51,13 +57,13 @@ priv fn Cursor.read_str(mut c: Cursor, data: Vec<u8>) -> str fails { DecodeError
     try {
         std.text.from_utf8(raw)?
     } catch {
-        std.Malformed { .. } => fail DecodeError { message: "malformed UTF-8 encoding" }
+        std.Malformed { .. } => fail dec_err(1)
     }
 }
 
 priv fn Cursor.read_u32_leb(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeError } {
     if c.pos >= c.end {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     let b0 = data[c.pos]
     c.pos += 1
@@ -70,10 +76,10 @@ priv fn Cursor.read_u32_leb(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeE
         let b = c.read_u8(data)?
         if i == 4 {
             if (b & 0x80) != 0 {
-                fail DecodeError { message: "integer representation too long" }
+                fail dec_err(2)
             }
             if (b & 0xF0) != 0 {
-                fail DecodeError { message: "integer too large" }
+                fail dec_err(3)
             }
             let low = (b & 0x0F).to_u32()
             break result | (low << 28)
@@ -98,7 +104,7 @@ priv fn Cursor.read_signed_leb(
     final_shift: u32,
 ) -> i64 fails { DecodeError } {
     if c.pos >= c.end {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     let b0 = data[c.pos]
     c.pos += 1
@@ -116,11 +122,11 @@ priv fn Cursor.read_signed_leb(
         last_byte = b
         if i == max_idx {
             if (b & 0x80) != 0 {
-                fail DecodeError { message: "integer representation too long" }
+                fail dec_err(2)
             }
             let sign_and_unused = b & check_mask
             if sign_and_unused != 0x00 && sign_and_unused != check_mask {
-                fail DecodeError { message: "integer too large" }
+                fail dec_err(3)
             }
             result = result | ((b & low_mask).to_u64() << last_shift)
             shift = final_shift
@@ -157,7 +163,7 @@ priv fn Cursor.read_i64_leb(mut c: Cursor, data: Vec<u8>) -> i64 fails { DecodeE
 
 priv fn Cursor.read_f32_bits(mut c: Cursor, data: Vec<u8>) -> u32 fails { DecodeError } {
     if c.remaining() < 4 {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     let p = c.pos
     let b0 = data[p].to_u32()
@@ -194,7 +200,7 @@ priv fn section_rank(sec_id: u8) -> u8 fails { DecodeError } {
         12 => 10
         10 => 11
         11 => 12
-        _ => fail DecodeError { message: "malformed section id" }
+        _ => fail dec_err(4)
     }
 }
 
@@ -207,7 +213,7 @@ priv fn decode_valtype(b: u8) -> ValType fails { DecodeError } {
         0x7B => ValType.V128
         0x70 => ValType.FuncRef
         0x6F => ValType.ExternRef
-        _ => fail DecodeError { message: "malformed value type" }
+        _ => fail dec_err(5)
     }
 }
 
@@ -215,20 +221,20 @@ priv fn decode_reftype(b: u8) -> ValType fails { DecodeError } {
     match b {
         0x70 => ValType.FuncRef
         0x6F => ValType.ExternRef
-        _ => fail DecodeError { message: "malformed reference type" }
+        _ => fail dec_err(6)
     }
 }
 
 priv fn decode_limits(mut c: Cursor, data: Vec<u8>, is_memory: bool) -> Limits fails { DecodeError } {
     let flags = c.read_u8(data)?
     if (flags & 0xF8) != 0 {
-        fail DecodeError { message: "malformed limits flags" }
+        fail dec_err(7)
     }
     let has_max = (flags & 0x01) != 0
     let shared = (flags & 0x02) != 0
     let memory64 = (flags & 0x04) != 0
     if shared && (!is_memory || !has_max) {
-        fail DecodeError { message: "shared memory must have maximum" }
+        fail dec_err(8)
     }
     let min = c.read_u32_leb(data)?
     let max: Option<u32> = if has_max {
@@ -238,14 +244,14 @@ priv fn decode_limits(mut c: Cursor, data: Vec<u8>, is_memory: bool) -> Limits f
     }
     if max is .Some(m) {
         if min > m {
-            fail DecodeError { message: "size minimum must not be greater than maximum" }
+            fail dec_err(9)
         }
         if is_memory && !memory64 && m > MAX_SPEC_PAGES {
-            fail DecodeError { message: "memory size must be at most 65536 pages" }
+            fail dec_err(10)
         }
     }
     if is_memory && !memory64 && min > MAX_SPEC_PAGES {
-        fail DecodeError { message: "memory size must be at most 65536 pages" }
+        fail dec_err(10)
     }
     Limits { min, max, shared, memory64 }
 }
@@ -260,7 +266,7 @@ priv fn decode_global_type(mut c: Cursor, data: Vec<u8>) -> GlobalType fails { D
     let vt = decode_valtype(c.read_u8(data)?)?
     let mut_flag = c.read_u8(data)?
     if mut_flag != 0x00 && mut_flag != 0x01 {
-        fail DecodeError { message: "malformed mutability" }
+        fail dec_err(11)
     }
     GlobalType { val_type: vt, mutable: mut_flag == 0x01 }
 }
@@ -277,7 +283,7 @@ priv fn decode_blocktype(mut c: Cursor, data: Vec<u8>) -> BlockType fails { Deco
     }
     let idx = c.read_s33_leb(data)?
     if idx < 0 || idx > 0xFFFF_FFFF {
-        fail DecodeError { message: "malformed block type" }
+        fail dec_err(12)
     }
     BlockType.TypeIdx { idx: idx.to_u32() }
 }
@@ -508,7 +514,7 @@ priv fn decode_instructions_into(
             0x04 => { depth += 1; Instr.If { bt: decode_blocktype(mut c, data)? } }
             0x05 => {
                 if depth == 0 {
-                    fail DecodeError { message: "unexpected else" }
+                    fail dec_err(13)
                 }
                 Instr.Else
             }
@@ -543,7 +549,7 @@ priv fn decode_instructions_into(
             0x0E => {
                 let n = c.read_u32_leb(data)?
                 if n.to_u64() > c.remaining() {
-                    fail DecodeError { message: "unexpected end" }
+                    fail dec_err(0)
                 }
                 let targets = Vec.with_capacity<u32>(n.to_u64())
                 for _ in 0..n {
@@ -577,7 +583,7 @@ priv fn decode_instructions_into(
             0xFC => {
                 let sub = c.read_u32_leb(data)?
                 if sub > 17 {
-                    fail DecodeError { message: "illegal 0xFC sub-opcode" }
+                    fail dec_err(14)
                 }
                 let a: u32 = if sub >= 8 { c.read_u32_leb(data)? } else { 0 }
                 let b: u32 = if sub == 8 || sub == 10 || sub == 12 || sub == 14 { c.read_u32_leb(data)? } else { 0 }
@@ -606,13 +612,13 @@ priv fn decode_instructions_into(
                 let sub = c.read_u32_leb(data)?
                 decode_simd_instr(mut c, data, sub, mut v128_consts, mut simd_mem)?
             }
-            _ => fail DecodeError { message: "illegal opcode" }
+            _ => fail dec_err(15)
         }
         ops.push(op)
     }
 
     if !saw_final_end || depth != 0 {
-        fail DecodeError { message: "unexpected end of expression or function" }
+        fail dec_err(16)
     }
 }
 
@@ -650,11 +656,11 @@ priv fn decode_const_expr_into(mut c: Cursor, data: Vec<u8>, mut ops: Vec<Instr>
             0x7C => Instr.I64Add
             0x7D => Instr.I64Sub
             0x7E => Instr.I64Mul
-            _ => fail DecodeError { message: "illegal opcode" }
+            _ => fail dec_err(15)
         }
         ops.push(op)
     }
-    fail DecodeError { message: "unexpected end of expression or function" }
+    fail dec_err(16)
 }
 
 priv fn decode_const_expr(mut c: Cursor, data: Vec<u8>) -> Vec<Instr> fails { DecodeError } {
@@ -666,7 +672,7 @@ priv fn decode_const_expr(mut c: Cursor, data: Vec<u8>) -> Vec<Instr> fails { De
 priv fn decode_valtype_vec(mut c: Cursor, bytes: Vec<u8>) -> Vec<ValType> fails { DecodeError } {
     let count = c.read_u32_leb(bytes)?
     if count.to_u64() > c.remaining() {
-        fail DecodeError { message: "unexpected end" }
+        fail dec_err(0)
     }
     let out = Vec.with_capacity<ValType>(count.to_u64())
     for _ in 0..count {
@@ -680,7 +686,7 @@ priv fn decode_elem_section(mut c: Cursor, bytes: Vec<u8>, mut elems: Vec<ElemSe
     for _ in 0..count {
         let flag = c.read_u32_leb(bytes)?
         if flag > 7 {
-            fail DecodeError { message: "malformed element segment flag" }
+            fail dec_err(17)
         }
         let mode = if (flag & 1) == 0 {
             ElemMode.Active
@@ -698,7 +704,7 @@ priv fn decode_elem_section(mut c: Cursor, bytes: Vec<u8>, mut elems: Vec<ElemSe
             decode_reftype(c.read_u8(bytes)?)?
         } else {
             if c.read_u8(bytes)? != 0x00 {
-                fail DecodeError { message: "malformed elemkind" }
+                fail dec_err(18)
             }
             ValType.FuncRef
         }
@@ -711,7 +717,7 @@ priv fn decode_elem_section(mut c: Cursor, bytes: Vec<u8>, mut elems: Vec<ElemSe
             }
         } else {
             if item_count.to_u64() > c.remaining() {
-                fail DecodeError { message: "unexpected end" }
+                fail dec_err(0)
             }
             for _ in 0..item_count {
                 func_idxs.push(c.read_u32_leb(bytes)?)
@@ -738,13 +744,13 @@ priv fn decode_code_section(
 ) fails { DecodeError } {
     let count = c.read_u32_leb(bytes)?
     if count.to_u64() != func_type_idxs.len() {
-        fail DecodeError { message: "function and code section have inconsistent lengths" }
+        fail dec_err(19)
     }
     for idx in 0..count {
         c.end = sec_end
         let body_size = c.read_u32_leb(bytes)?.to_u64()
         if body_size > sec_end - c.pos {
-            fail DecodeError { message: "unexpected end of function body" }
+            fail dec_err(20)
         }
         let body_end = c.pos + body_size
         c.end = body_end
@@ -757,7 +763,7 @@ priv fn decode_code_section(
             let vt = decode_valtype(c.read_u8(bytes)?)?
             total_locals += n.to_u64()
             if total_locals > 1000000 {
-                fail DecodeError { message: "too many locals" }
+                fail dec_err(21)
             }
             for _ in 0..n {
                 locals.push(vt)
@@ -776,7 +782,7 @@ priv fn decode_code_section(
             mut select_types,
         )?
         if c.pos != body_end {
-            fail DecodeError { message: "function body size mismatch" }
+            fail dec_err(22)
         }
         funcs.push(FuncBody {
             type_idx: func_type_idxs[idx.to_u64()]
@@ -801,13 +807,13 @@ priv fn decode_data_section(
     let count = c.read_u32_leb(bytes)?
     if data_count is .Some(dc) {
         if count != dc {
-            fail DecodeError { message: "data count and data section have inconsistent lengths" }
+            fail dec_err(23)
         }
     }
     for _ in 0..count {
         let flag = c.read_u32_leb(bytes)?
         if flag > 2 {
-            fail DecodeError { message: "malformed data segment flag" }
+            fail dec_err(24)
         }
         let mem_idx: u32 = if flag == 2 { c.read_u32_leb(bytes)? } else { 0 }
         let passive = flag == 1
@@ -826,13 +832,13 @@ priv fn decode_data_section(
 priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } {
     let total_end = bytes.len()
     if total_end < 8 {
-        fail DecodeError { message: "unexpected end of wasm header" }
+        fail dec_err(25)
     }
     if bytes[0] != 0x00 || bytes[1] != 0x61 || bytes[2] != 0x73 || bytes[3] != 0x6D {
-        fail DecodeError { message: "magic header not detected" }
+        fail dec_err(26)
     }
     if bytes[4] != 0x01 || bytes[5] != 0x00 || bytes[6] != 0x00 || bytes[7] != 0x00 {
-        fail DecodeError { message: "unknown binary version" }
+        fail dec_err(27)
     }
     let c = Cursor { pos: 8, end: total_end }
 
@@ -848,7 +854,7 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
         let sec_id = c.read_u8(bytes)?
         let sec_size = c.read_u32_leb(bytes)?.to_u64()
         if sec_size > total_end - c.pos {
-            fail DecodeError { message: "unexpected end of section" }
+            fail dec_err(28)
         }
         let sec_end = c.pos + sec_size
         c.end = sec_end
@@ -867,7 +873,7 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
 
         let rank = section_rank(sec_id)?
         if rank <= last_rank {
-            fail DecodeError { message: "section out of order or duplicate" }
+            fail dec_err(29)
         }
         last_rank = rank
         last_std_sec_id = sec_id
@@ -877,7 +883,7 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
             for _ in 0..count {
                 let tag = c.read_u8(bytes)?
                 if tag != 0x60 {
-                    fail DecodeError { message: "expected functype 0x60" }
+                    fail dec_err(30)
                 }
                 let params = decode_valtype_vec(mut c, bytes)?
                 let results = decode_valtype_vec(mut c, bytes)?
@@ -894,14 +900,14 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
                     0x01 => ImportDesc.Table { tt: decode_table_type(mut c, bytes)? }
                     0x02 => ImportDesc.Memory { limits: decode_limits(mut c, bytes, true)? }
                     0x03 => ImportDesc.Global { gt: decode_global_type(mut c, bytes)? }
-                    _ => fail DecodeError { message: "malformed import kind" }
+                    _ => fail dec_err(31)
                 }
                 m.imports.push(ImportEntry { module: mod_name, name: field_name, desc })
             }
         } else if sec_id == 3 {
             let count = c.read_u32_leb(bytes)?
             if count.to_u64() > c.remaining() {
-                fail DecodeError { message: "unexpected end" }
+                fail dec_err(0)
             }
             for _ in 0..count {
                 func_type_idxs.push(c.read_u32_leb(bytes)?)
@@ -933,7 +939,7 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
                     1 => ExportKind.Table
                     2 => ExportKind.Memory
                     3 => ExportKind.Global
-                    _ => fail DecodeError { message: "malformed export kind" }
+                    _ => fail dec_err(32)
                 }
                 let index = c.read_u32_leb(bytes)?
                 m.exports.push(ExportEntry { name, kind, index })
@@ -952,16 +958,16 @@ priv fn decode_module_into(bytes: Vec<u8>, mut m: Module) fails { DecodeError } 
         }
 
         if c.pos != sec_end {
-            fail DecodeError { message: "section size mismatch" }
+            fail dec_err(33)
         }
     }
 
     if !saw_code_section && !func_type_idxs.is_empty() {
-        fail DecodeError { message: "function and code section have inconsistent lengths" }
+        fail dec_err(19)
     }
     if data_count is .Some(dc) {
         if dc.to_u64() != m.data.len() {
-            fail DecodeError { message: "data count and data section have inconsistent lengths" }
+            fail dec_err(23)
         }
     }
     m.has_data_count = data_count.is_some()

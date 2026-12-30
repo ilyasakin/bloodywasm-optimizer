@@ -878,6 +878,121 @@ async function main() {
     }
   });
 
+  await test('supports opt-in enableRelaxedSimd (0x2000) FMA lowering & CLI parity', async () => {
+    // Build valid SIMD128 module:
+    //   (memory (export "memory") 1)
+    //   (func (export "fma") (param i32 i32 i32 i32)
+    //     local.get 0
+    //     local.get 1; v128.load
+    //     local.get 2; v128.load
+    //     f32x4.mul
+    //     local.get 3; v128.load
+    //     f32x4.add
+    //     v128.store)
+    const body = [
+      0x00, // 0 locals
+      0x20, 0x00, // local.get 0 (dst)
+      0x20, 0x01, 0xfd, 0x00, 0x02, 0x00, // local.get 1; v128.load align=2 offset=0
+      0x20, 0x02, 0xfd, 0x00, 0x02, 0x00, // local.get 2; v128.load align=2 offset=0
+      0xfd, 0xe6, 0x01, // f32x4.mul (230)
+      0x20, 0x03, 0xfd, 0x00, 0x02, 0x00, // local.get 3; v128.load align=2 offset=0
+      0xfd, 0xe4, 0x01, // f32x4.add (228)
+      0xfd, 0x0b, 0x02, 0x00, // v128.store align=2 offset=0
+      0x0b, // end
+    ];
+    const simdWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      // Type section: (func (param i32 i32 i32 i32))
+      0x01, 0x08, 0x01, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x00,
+      // Function section: func 0 -> type 0
+      0x03, 0x02, 0x01, 0x00,
+      // Memory section: 1 page
+      0x05, 0x03, 0x01, 0x00, 0x01,
+      // Export section: "memory" (mem 0), "fma" (func 0)
+      0x07, 0x10, 0x02,
+      0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+      0x03, 0x66, 0x6d, 0x61, 0x00, 0x00,
+      // Code section
+      0x0a, body.length + 2, 0x01, body.length, ...body,
+    ]);
+    assert.ok(WebAssembly.validate(simdWasm), 'Input SIMD128 fixture must validate');
+
+    const hasRelaxedMadd = (bytes) => {
+      for (let i = 0; i + 2 < bytes.length; i++) {
+        if (bytes[i] === 0xfd && bytes[i + 1] === 0x85 && bytes[i + 2] === 0x02) return true;
+      }
+      return false;
+    };
+
+    const runFma = async (wasmBytes) => {
+      const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+      const f32 = new Float32Array(instance.exports.memory.buffer);
+      f32.set([2, 3, 4, 5], 4); // a at byte 16
+      f32.set([10, 20, 30, 40], 8); // b at byte 32
+      f32.set([1, 2, 3, 4], 12); // c at byte 48
+      instance.exports.fma(0, 16, 32, 48);
+      return Array.from(f32.subarray(0, 4));
+    };
+
+    const standardRes = opt.optimize(simdWasm, { level: 'O3' });
+    assert.ok(WebAssembly.validate(standardRes.bytes), 'Standard -O3 SIMD output must validate');
+    assert.equal(
+      hasRelaxedMadd(standardRes.bytes),
+      false,
+      'Must NOT emit f32x4.relaxed_madd when enableRelaxedSimd is false'
+    );
+    assert.deepEqual(await runFma(standardRes.bytes), [21, 62, 123, 204]);
+
+    const relaxedRes = opt.optimize(simdWasm, { level: 'O3', enableRelaxedSimd: true });
+    assert.ok(WebAssembly.validate(relaxedRes.bytes), 'Relaxed SIMD -O3 output must validate');
+    assert.equal(
+      hasRelaxedMadd(relaxedRes.bytes),
+      true,
+      'Must fuse f32x4.mul + f32x4.add into f32x4.relaxed_madd when enableRelaxedSimd: true'
+    );
+    assert.deepEqual(await runFma(relaxedRes.bytes), [21, 62, 123, 204]);
+
+    // Verify npx CLI --enable-relaxed-simd SHA-256 parity with SDK (and native CLI if present)
+    const workDir = mkdtempSync(join(tmpdir(), 'bwo-rsimd-cli-'));
+    try {
+      const inPath = join(workDir, 'fma.wasm');
+      const npxOut = join(workDir, 'fma.npx.wasm');
+      writeFileSync(inPath, simdWasm);
+      execFileSync(process.execPath, [
+        binCliPath,
+        inPath,
+        '-O3',
+        '--enable-relaxed-simd',
+        '-o',
+        npxOut,
+      ]);
+      const npxBytes = new Uint8Array(readFileSync(npxOut));
+      assert.equal(
+        sha256(npxBytes),
+        sha256(relaxedRes.bytes),
+        'npx CLI --enable-relaxed-simd must be SHA-256 identical to SDK enableRelaxedSimd'
+      );
+      if (existsSync(distCliPath)) {
+        const nativeOut = join(workDir, 'fma.native.wasm');
+        execFileSync(distCliPath, [
+          inPath,
+          '-O3',
+          '--enable-relaxed-simd',
+          '-o',
+          nativeOut,
+        ]);
+        const nativeBytes = new Uint8Array(readFileSync(nativeOut));
+        assert.equal(
+          sha256(npxBytes),
+          sha256(nativeBytes),
+          'npx CLI --enable-relaxed-simd must be SHA-256 identical to native CLI'
+        );
+      }
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
   await test('supports reset() and dispose() lifecycle', async () => {
     const lifeOpt = await createOptimizer(optimizerWasmBytes);
     const beforeInst = lifeOpt._instance;

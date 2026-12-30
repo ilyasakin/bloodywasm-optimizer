@@ -58,9 +58,9 @@ pub fn compute_global_effects(m: Module) -> Vec<u32> {
                 _ => ()
             }
         }
-        if clen >= 2 && code[clen - 1] == Instr.End && code[clen - 2] == Instr.Unreachable {
+        if clen >= 2 && (code[clen - 1] is Instr.End) && (code[clen - 2] is Instr.Unreachable) {
             let has_ret = for pc in 0..(clen - 1) {
-                if code[pc] == Instr.Return { break true }
+                if code[pc] is Instr.Return { break true }
             } else {
                 false
             }
@@ -165,7 +165,7 @@ priv fn eliminate_dead_pure_calls(mut m: Module, effs: Vec<u32>) -> bool {
                             let nr = m.types[ft_idx].results.len()
                             let adv: u64 = if nr == 0 {
                                 1
-                            } else if nr == 1 && pc + 1 < clen && code[pc + 1] == Instr.Drop {
+                            } else if nr == 1 && pc + 1 < clen && (code[pc + 1] is Instr.Drop) {
                                 2
                             } else {
                                 0
@@ -175,7 +175,7 @@ priv fn eliminate_dead_pure_calls(mut m: Module, effs: Vec<u32>) -> bool {
                                     fn_ch = true
                                     for k in 0..pc { new_code.push(code[k]) }
                                 }
-                                for _ in 0..np { new_code.push(Instr.Drop) }
+                                for _ in 0..np { push_tag(mut new_code, 15u32) }
                                 pc += adv
                                 continue
                             }
@@ -250,7 +250,7 @@ priv fn propagate_gufa_const_params(mut m: Module, size_mode: bool) -> bool {
             for p in 0..p_cnt[cdi].to_u64() {
                 if lat_st[base + p] == 2 { continue }
                 if p < spans.len() {
-                    if span_single_const(code, spans[p]) is .Some(cop) {
+                    if span_single_const(code, unpack_arg_span(spans[p])) is .Some(cop) {
                         if lat_st[base + p] == 0 {
                             lat_st[base + p] = 1
                             lat_op[base + p] = cop

@@ -34,6 +34,43 @@ priv struct CalleeInfo {
     n_locals: u32
 }
 
+// Pack CalleeInfo into two u64 words so we eliminate `Vec<CalleeInfo>` monomorphization!
+priv fn pack_callee_info(c: CalleeInfo) -> (u64, u64) {
+    let f: u64 = (if c.calls_self { 1u64 } else { 0u64 })
+        | (if c.is_trap_only { 2u64 } else { 0u64 })
+        | (if c.has_calls { 4u64 } else { 0u64 })
+        | (if c.has_loop_or_indirect { 8u64 } else { 0u64 })
+        | (if c.has_br_table { 16u64 } else { 0u64 })
+        | (if c.has_mem_write { 32u64 } else { 0u64 })
+        | (if c.all_non_trap_calls_nested { 64u64 } else { 0u64 })
+        | (if c.needs_wrapper { 128u64 } else { 0u64 })
+        | (if c.direct_stack_params { 256u64 } else { 0u64 })
+    let ntc: u64 = if c.non_trap_calls > 255u32 { 255u64 } else { c.non_trap_calls.to_u64() }
+    let a = f | (ntc << 9) | ((c.n_params.to_u64() & 0xFFFFu64) << 17) | ((c.n_locals.to_u64() & 0xFFFFu64) << 33)
+    let cb = if c.code_bytes > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { c.code_bytes }
+    let ic = if c.instr_count > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu64 } else { c.instr_count }
+    (a, cb | (ic << 32))
+}
+
+priv fn unpack_callee_info(a: u64, b: u64) -> CalleeInfo {
+    CalleeInfo {
+        calls_self: (a & 1u64) != 0u64
+        is_trap_only: (a & 2u64) != 0u64
+        has_calls: (a & 4u64) != 0u64
+        has_loop_or_indirect: (a & 8u64) != 0u64
+        has_br_table: (a & 16u64) != 0u64
+        has_mem_write: (a & 32u64) != 0u64
+        all_non_trap_calls_nested: (a & 64u64) != 0u64
+        non_trap_calls: ((a >> 9) & 0xFFu64).to_u32()
+        needs_wrapper: (a & 128u64) != 0u64
+        direct_stack_params: (a & 256u64) != 0u64
+        code_bytes: b & 0xFFFF_FFFFu64
+        instr_count: b >> 32
+        n_params: ((a >> 17) & 0xFFFFu64).to_u32()
+        n_locals: ((a >> 33) & 0xFFFFu64).to_u32()
+    }
+}
+
 // Per-parameter substitution mode stored in flat `sub_mode: Vec<u8>` + `sub_op: Vec<Instr>`
 // (eliminates `Vec<ParamSub>` and nested `Vec<InlineSite>` drop glue!):
 //   0 = STACK, 1 = DEAD, 2 = SUBST
@@ -43,12 +80,12 @@ priv fn compute_trap_funcs(m: Module) -> Vec<bool> {
     for di in 0..n {
         let code = m.funcs[di].code
         let clen = code.len()
-        if clen < 2 || code[clen - 1] != Instr.End || code[clen - 2] != Instr.Unreachable {
+        if clen < 2 || !(code[clen - 1] is Instr.End) || !(code[clen - 2] is Instr.Unreachable) {
             is_trap.push(false)
             continue
         }
         let has_ret = for pc in 0..(clen - 1) {
-            if code[pc] == Instr.Return { break true }
+            if code[pc] is Instr.Return { break true }
         } else {
             false
         }
@@ -66,7 +103,7 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
     let is_trap_only = is_trap_func[def_i]
 
     let code_len = f.code.len()
-    if code_len == 0 || f.code[code_len - 1] != Instr.End {
+    if code_len == 0 || !(f.code[code_len - 1] is Instr.End) {
         return CalleeInfo {
             calls_self: true
             is_trap_only: true
@@ -134,7 +171,7 @@ priv fn analyze_callee(m: Module, def_i: u64, num_imp: u32, is_trap_func: Vec<bo
             Instr.Call { func_idx } => {
                 has_calls = true
                 if func_idx == self_idx { calls_self = true }
-                let followed_by_unr = i + 1 < eff_body_len && f.code[i + 1] == Instr.Unreachable
+                let followed_by_unr = i + 1 < eff_body_len && (f.code[i + 1] is Instr.Unreachable)
                 let target_is_trap = if func_idx >= num_imp {
                     let tdi = (func_idx - num_imp).to_u64()
                     tdi < is_trap_func.len() && is_trap_func[tdi]
@@ -521,7 +558,7 @@ priv fn plan_param_subs_flat(
     let stack_params_needed: u32 = 0
 
     for p in 0..n_params.to_u64() {
-        let sp = spans[p]
+        let sp = unpack_arg_span(spans[p])
         let can_edit = sp.start != NO_SPAN && sp.start >= min_safe_pc
         if can_edit {
             let clean = for k in sp.start..sp.end { if delete_mask[k] { break false } } else { true }
@@ -562,7 +599,7 @@ priv fn plan_param_subs_flat(
     for p in 0..n_params.to_u64() {
         let sm = sub_mode[base + p]
         if sm == 1u8 || sm == 2u8 {
-            let sp = spans[p]
+            let sp = unpack_arg_span(spans[p])
             for k in sp.start..sp.end { delete_mask[k] = true }
         }
     }
@@ -783,7 +820,8 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
         // even under PGO (prevents +30..51 KB bloat in Sound -O3 --pgo-use while still skipping 0-count callers!).
         let large_module = n_funcs > 700
         let small_module = n_funcs <= 32
-        let infos: Vec<CalleeInfo> = Vec.with_capacity<CalleeInfo>(n_funcs)
+        let info_a: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+        let info_b: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
         let elig_tier: Vec<u8> = Vec.with_capacity<u8>(n_funcs)
         let any_eligible = false
         for di in 0..n_funcs {
@@ -791,7 +829,9 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
             let f_idx = num_imp + di.to_u32()
             let tier = inline_eligibility_tier(info, f_idx, call_counts[di], called_in_loop[di], pinned[f_idx.to_u64()], helper_round, large_module, small_module, skip_multi_caller, level)
             if tier != 0 { any_eligible = true }
-            infos.push(info)
+            let (pa, pb) = pack_callee_info(info)
+            info_a.push(pa)
+            info_b.push(pb)
             elig_tier.push(tier)
         }
         if !any_eligible {
@@ -841,7 +881,7 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
                     if func_idx >= num_imp {
                         let cdi = (func_idx - num_imp).to_u64()
                         if cdi < n_funcs && cdi != caller_di && elig_tier[cdi] != 0 {
-                            if !caller_pgo_cold || (call_counts[cdi] == 1 && !pinned[func_idx.to_u64()] && infos[cdi].instr_count <= 48) {
+                            if !caller_pgo_cold || (call_counts[cdi] == 1 && !pinned[func_idx.to_u64()] && (info_b[cdi] >> 32) <= 48) {
                                 break true
                             }
                         }
@@ -895,7 +935,7 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
                             let cdi = (func_idx - num_imp).to_u64()
                             if cdi < n_funcs && cdi != caller_di {
                                 let tier = elig_tier[cdi]
-                                let info = infos[cdi]
+                                let info = unpack_callee_info(info_a[cdi], info_b[cdi])
                                 let site_ok = if tier == 1 {
                                     true
                                 } else if tier == 2 {
@@ -913,6 +953,12 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
                                 let site_local_cap: u64 = if tier == 4 { 92 } else { max_caller_locals }
                                 let is_single_c = call_counts[cdi] == 1 && !pinned[func_idx.to_u64()]
                                 if caller_pgo_cold && (!is_single_c || info.instr_count > 48) {
+                                    site_ok = false
+                                }
+                                // Never re-inline Weapon 5 extracted loop kernels back into mega-functions!
+                                if site_ok && is_speed_lvl && is_single_c && info.has_loop_or_indirect
+                                    && (clen >= 2500 || base_locals >= 48) && info.instr_count >= 40
+                                {
                                     site_ok = false
                                 }
                                 // JIT-aware TurboFan/Cranelift register-pressure & tier-up cost gate in -O2/-O3
@@ -1005,7 +1051,7 @@ pub fn pass_inlining_opts(mut m: Module, opts: OptOptions, pgo: PgoProfile) -> b
                 if site_i < site_pc.len() && site_pc[site_i] == pc {
                     let cdi = site_cdi_lp[site_i] & 0xFFFF_FFFFu64
                     let in_lp = (site_cdi_lp[site_i] >> 32) != 0u64
-                    let info = infos[cdi]
+                    let info = unpack_callee_info(info_a[cdi], info_b[cdi])
                     let callee = clone_func_body(m.funcs[cdi])
                     let fresh_cap: u64 = if level == OptLevel.Os || level == OptLevel.Oz {
                         if small_module { 127 } else { 120 }

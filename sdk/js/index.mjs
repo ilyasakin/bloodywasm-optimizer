@@ -37,6 +37,7 @@ const LEVEL_TO_CODE = Object.freeze({
 // Bit 10 (0x400): ENABLE_TAIL_CALL (--enable-tail-call)
 // Bit 11 (0x800): TRAPS_NEVER_HAPPEN (--traps-never-happen / --assume-no-traps; opt-in)
 // Bit 12 (0x1000): PGO_INSTRUMENT (--pgo-instrument; zero-import Auto-PGO)
+// Bit 13 (0x2000): ENABLE_RELAXED_SIMD (--enable-relaxed-simd; opt-in Relaxed SIMD FMA/swizzle)
 const FLAG_CONVERGE = 1 << 3;
 const FLAG_STRIP_DEBUG = 1 << 4;
 const FLAG_STRIP_PRODUCERS = 1 << 5;
@@ -47,6 +48,7 @@ const FLAG_OPTIMIZE_FOR_WIRE = 1 << 9;
 const FLAG_ENABLE_TAIL_CALL = 1 << 10;
 const FLAG_TRAPS_NEVER_HAPPEN = 1 << 11;
 const FLAG_PGO_INSTRUMENT = 1 << 12;
+const FLAG_ENABLE_RELAXED_SIMD = 1 << 13;
 
 const WASM_SECTION_NAMES = Object.freeze({
   0: 'Custom',
@@ -130,6 +132,7 @@ function normalizeOptimizeOptions(options = {}) {
   const enableTailCall = Boolean(options.enableTailCall);
   const trapsNeverHappen = Boolean(options.trapsNeverHappen);
   const pgoInstrument = Boolean(options.pgoInstrument);
+  const enableRelaxedSimd = Boolean(options.enableRelaxedSimd);
   const pgoProfile =
     options.pgoProfile !== undefined && options.pgoProfile !== null
       ? toUint8Array(options.pgoProfile)
@@ -149,6 +152,7 @@ function normalizeOptimizeOptions(options = {}) {
   if (enableTailCall) flags |= FLAG_ENABLE_TAIL_CALL;
   if (trapsNeverHappen) flags |= FLAG_TRAPS_NEVER_HAPPEN;
   if (pgoInstrument) flags |= FLAG_PGO_INSTRUMENT;
+  if (enableRelaxedSimd) flags |= FLAG_ENABLE_RELAXED_SIMD;
 
   return {
     level,
@@ -161,6 +165,7 @@ function normalizeOptimizeOptions(options = {}) {
     enableTailCall,
     trapsNeverHappen,
     pgoInstrument,
+    enableRelaxedSimd,
     pgoProfile,
     flags,
   };

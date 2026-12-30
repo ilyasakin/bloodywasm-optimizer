@@ -755,4 +755,11 @@ test "bwasm v1 wire codec is 100pct bit-exact across all wasm features and non-c
         true
     } catch { DecodeError { .. } => false }
     assert !bad_ok
+
+    // 5. Verify --enable-relaxed-simd flag bit 0x2000 (opt-in, NEVER default)
+    let def_opts = opt_options_from_flags(3)
+    assert !def_opts.enable_relaxed_simd
+    let rel_opts = opt_options_from_flags(3 | 0x2000)
+    assert rel_opts.enable_relaxed_simd
+    assert rel_opts.level == OptLevel.O3
 }

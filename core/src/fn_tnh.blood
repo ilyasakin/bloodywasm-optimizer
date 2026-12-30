@@ -229,7 +229,7 @@ priv fn tnh_peel_drops(mut func: FuncBody, at: ArityTables) -> bool {
 
     for i in 0..n {
         let op = code[i]
-        if op == Instr.Drop {
+        if (op is Instr.Drop) {
             // Iteratively peel `Drop` through 0-pop, 1-pop, and 2-pop droppable ops (e.g. `load; local.get; ge_u; drop`!)
             let drops_needed: u32 = 1
             let peeled = false

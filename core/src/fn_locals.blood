@@ -360,7 +360,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 continue
             }
 
-            if op == Instr.Drop {
+            if (op is Instr.Drop) {
                 if !out.is_empty() && out[out.len() - 1] is Instr.LocalTee { idx } {
                     out[out.len() - 1] = Instr.LocalSet { idx }
                     step2_changed = true
@@ -377,7 +377,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             }
             if wr_idx != NO_INDEX {
                 let is_tee = op is Instr.LocalTee { .. }
-                if !out.is_empty() && out[out.len() - 1] == (Instr.LocalGet { idx: wr_idx }) {
+                if !out.is_empty() && eq_lget(out[out.len() - 1], wr_idx) {
                     if !is_tee { let _ = pop_l(mut out) }
                     step2_changed = true
                     continue
@@ -851,7 +851,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
             if is_control_op(op) {
                 // Any unread local write in this BB immediately before `Return` or `Unreachable`
                 // (or right before the final function `End`) is 100% DEAD!
-                if op == Instr.Return || (op is Instr.ReturnCall { .. }) || (op is Instr.ReturnCallIndirect { .. }) || op == Instr.Unreachable || (op == Instr.End && i == n - 1) {
+                if (op is Instr.Return) || (op is Instr.ReturnCall { .. }) || (op is Instr.ReturnCallIndirect { .. }) || (op is Instr.Unreachable) || ((op is Instr.End) && i == n - 1) {
                     for w in 0..bb_writes.len() {
                         let u = bb_writes[w].to_u64()
                         if last_wr_gen[u] == gen {
@@ -950,11 +950,11 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 && read_cnt[x.to_u64()] == 1
                 && write_cnt[x.to_u64()] == 1
                 && i + 3 < n
-                && code[i + 2] == (Instr.LocalGet { idx: x })
+                && eq_lget(code[i + 2], x)
             {
                 let mid = code[i + 1]
                 let bin = code[i + 3]
-                let mid_ok = is_pure_leaf(mid) && mid != (Instr.LocalGet { idx: x })
+                let mid_ok = is_pure_leaf(mid) && !eq_lget(mid, x)
                 if mid_ok {
                     if is_commutative_int_binop(bin) {
                         out.push(mid)
@@ -989,7 +989,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                 let k = i + 1
                 while k < limit {
                     let ck = code[k]
-                    if ck == (Instr.LocalGet { idx: x }) {
+                    if eq_lget(ck, x) {
                         if h == 0 {
                             found_k = k
                         } else if h == 1 && k + 1 < n {
@@ -1009,7 +1009,7 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     if is_control_op(ck) {
                         break
                     }
-                    if ck == (Instr.LocalSet { idx: x }) || ck == (Instr.LocalTee { idx: x }) {
+                    if eq_lset(ck, x) || eq_ltee(ck, x) {
                         break
                     }
                     if fast_stack_delta(ck, at) is .Some((pops, pushes)) {
@@ -1109,12 +1109,12 @@ priv fn simplify_locals_func(mut func: FuncBody, num_params: u32, at: ArityTable
                     let k = i + 1
                     while k < limit {
                         let ck = code[k]
-                        if ck == (Instr.LocalGet { idx: x }) {
+                        if eq_lget(ck, x) {
                             found = k
                             break
                         }
                         if dead_at[k] || is_control_op(ck) { break }
-                        if ck == (Instr.LocalSet { idx: x }) || ck == (Instr.LocalTee { idx: x }) { break }
+                        if eq_lset(ck, x) || eq_ltee(ck, x) { break }
                         // For load sinking: gap MUST be strictly pure non-trapping OR read-only loads
                         // (zero stores, calls, local writes, div/rem/trunc — 100% identical trap & memory semantics!)
                         if is_load_sink {
@@ -1215,7 +1215,7 @@ priv fn push_pure_sets_into_if(mut func: FuncBody, num_params: u32, at: ArityTab
     let i: u64 = 0
     while i < n {
         let matched = false
-        if code[i] == (Instr.If { bt: BlockType.Empty }) && bmap.match_end[i] != NO_INDEX {
+        if eq_empty_blk(code[i], 2u32) && bmap.match_end[i] != NO_INDEX {
             let ep = bmap.match_end[i].to_u64()
             let elp_u = bmap.match_else[i]
             let cond_s = out.len()

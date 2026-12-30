@@ -40,7 +40,7 @@ priv fn is_memory_exported(m: Module, mem_idx: u32) -> bool {
 }
 
 priv fn const_i32_expr(expr: Vec<Instr>) -> Option<u64> {
-    if expr.len() == 2 && expr[1] == Instr.End {
+    if expr.len() == 2 && (expr[1] is Instr.End) {
         if expr[0] is Instr.I32Const { v } {
             return .Some(v.to_u32().to_u64())
         }
@@ -130,7 +130,7 @@ priv fn build_closed_table_slots(m: Module) -> (Vec<bool>, Vec<Vec<u32>>) {
                 }
                 for j in 0..el.init_exprs.len() {
                     let expr = el.init_exprs[j]
-                    if expr.len() == 2 && expr[1] == Instr.End {
+                    if expr.len() == 2 && (expr[1] is Instr.End) {
                         match expr[0] {
                             Instr.RefFunc { func_idx } => slots_all[ti][off + j] = func_idx
                             Instr.RefNull { .. } => slots_all[ti][off + j] = NO_INDEX
@@ -151,10 +151,10 @@ priv fn build_closed_table_slots(m: Module) -> (Vec<bool>, Vec<Vec<u32>>) {
 }
 
 priv fn is_already_guarded_icp_fallback(code: Vec<Instr>, pc: u64, n_params: u64) -> bool {
-    if pc + 1 >= code.len() || code[pc + 1] != Instr.End { return false }
+    if pc + 1 >= code.len() || !(code[pc + 1] is Instr.End) { return false }
     let back = n_params + 2
     if pc < back { return false }
-    code[pc - back] == Instr.Else
+    code[pc - back] is Instr.Else
 }
 
 priv fn lookup_pgo_icp(pgo: PgoProfile, func_idx: u32, site_ord: u32) -> Option<PgoIcpSite> {
@@ -229,7 +229,7 @@ priv fn devirt_tables_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bo
                                     if m.func_type_idx(target) is .Some(tt_idx) {
                                         if type_idx.to_u64() < m.types.len() && tt_idx.to_u64() < m.types.len() {
                                             if func_type_eq(m.types[type_idx.to_u64()], m.types[tt_idx.to_u64()]) {
-                                                new_code.push(Instr.Call { func_idx: target })
+                                                push_call(mut new_code, target)
                                                 pc += 2
                                                 changed = true
                                                 continue
@@ -561,7 +561,7 @@ priv fn analyze_const_return(m: Module, def_i: u64) -> (u32, Instr) {
     let tidx = f.type_idx.to_u64()
     if tidx >= m.types.len() { return (0u32, Instr.Nop) }
     let ft = m.types[tidx]
-    if ft.results.len() != 1 || f.code.len() < 2 || f.code[f.code.len() - 1] != Instr.End {
+    if ft.results.len() != 1 || f.code.len() < 2 || !(f.code[f.code.len() - 1] is Instr.End) {
         return (0u32, Instr.Nop)
     }
 
@@ -653,7 +653,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                     } else {
                         let spans = find_call_arg_spans_partial(code, pc, n_params, m)
                         let all_pure_ok = for p in 0..n_params.to_u64() {
-                            let sp = spans[p]
+                            let sp = unpack_arg_span(spans[p])
                             if sp.start == NO_SPAN || !sp.is_pure || sp.start < min_safe_pc { break false }
                             let clean = for k in sp.start..sp.end { if replace_flag[k] == 3 { break false } } else { true }
                             if !clean { break false }
@@ -662,7 +662,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                         }
                         if all_pure_ok {
                             for p in 0..n_params.to_u64() {
-                                let sp = spans[p]
+                                let sp = unpack_arg_span(spans[p])
                                 for k in sp.start..sp.end { replace_flag[k] = 3 }
                             }
                             replace_flag[pc] = 1
@@ -671,7 +671,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                             fn_changed = true
                         }
                     }
-                } else if pc + 1 < clen && code[pc + 1] == Instr.I32Eqz {
+                } else if pc + 1 < clen && (code[pc + 1] is Instr.I32Eqz) {
                     if ret_op is Instr.I32Const { v } {
                         let folded_v: i32 = if v == 0 { 1 } else { 0 }
                         replace_flag[pc + 1] = 3
@@ -728,18 +728,14 @@ priv fn param_drives_branch_or_scale(f: FuncBody, p: u32, branch_only: bool) -> 
                     has_read = true
                     let lim = if pc + 4 < clen { pc + 4 } else { clen }
                     for k in (pc + 1)..lim {
-                        match f.code[k] {
-                            Instr.If { .. } | Instr.BrIf { .. } | Instr.BrTable { .. } | Instr.Select => drives = true
-                            Instr.I32Eqz | Instr.I32Eq | Instr.I32Ne
-                            | Instr.I32LtS | Instr.I32LtU | Instr.I32GtS | Instr.I32GtU
-                            | Instr.I32LeS | Instr.I32LeU | Instr.I32GeS | Instr.I32GeU
-                            | Instr.I64Eqz | Instr.I64Eq | Instr.I64Ne => drives = true
-                            Instr.I32Mul | Instr.I32DivS | Instr.I32DivU
-                            | Instr.I32RemS | Instr.I32RemU | Instr.I32Shl
-                            | Instr.I32ShrS | Instr.I32ShrU => {
-                                if !branch_only { drives = true }
-                            }
-                            _ => ()
+                        let opk = f.code[k]
+                        let sb = simple_opcode_byte(opk)
+                        if (opk is Instr.If { .. }) || (opk is Instr.BrIf { .. }) || (opk is Instr.BrTable { .. })
+                            || sb == 0x1Bu8 || (sb >= 0x45u8 && sb <= 0x52u8)
+                        {
+                            drives = true
+                        } else if !branch_only && ((sb >= 0x6Cu8 && sb <= 0x70u8) || (sb >= 0x74u8 && sb <= 0x76u8)) {
+                            drives = true
                         }
                     }
                 }
@@ -805,7 +801,7 @@ priv fn specialize_hot_loop_const_calls_pgo(mut m: Module, pgo: PgoProfile) -> b
                     let w: u64 = (if ld > 0 { 16u64 } else { 1u64 }) * capped_fc
                     let spans = find_call_arg_spans_partial(code, pc, n_par, m)
                     for p in 0..n_par.to_u64() {
-                        let sp = spans[p]
+                        let sp = unpack_arg_span(spans[p])
                         if sp.start == NO_SPAN || sp.end != sp.start + 1 { continue }
                         let cop = code[sp.start]
                         if !(cop is Instr.I32Const { .. }) && !(cop is Instr.I64Const { .. }) { continue }
@@ -898,7 +894,7 @@ priv fn specialize_hot_loop_const_calls_pgo(mut m: Module, pgo: PgoProfile) -> b
                 let p_idx = sc_key[ci] & 0xFFFF_FFFFu64
                 let n_par = m.func_param_count(cdi)
                 let spans = find_call_arg_spans_partial(code, pc, n_par, m)
-                let sp = spans[p_idx]
+                let sp = unpack_arg_span(spans[p_idx])
                 if sp.start != NO_SPAN && sp.end == sp.start + 1 && sp.start >= min_safe && new_target[sp.start] == NO_INDEX {
                     if code[sp.start] == sc_op[ci] {
                         new_target[sp.start] = 0xFFFF_FFFEu32
