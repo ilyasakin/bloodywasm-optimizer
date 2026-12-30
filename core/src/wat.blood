@@ -69,8 +69,33 @@ priv fn push_blocktype_wat(mut b: std.bytes.Bytes, bt: BlockType) {
     }
 }
 
-priv fn simple_op_wat_name(op: Instr) -> str {
-    match op {
+priv fn push_pipe_token(mut b: std.bytes.Bytes, table: str, idx: u32) {
+    let cur: u32 = 0
+    for i in 0..table.len() {
+        let ch = table.byte(i)
+        if ch == 124u8 { // '|'
+            if cur == idx { return () }
+            cur += 1
+        } else if cur == idx {
+            b.push_byte(ch)
+        }
+    }
+}
+
+priv fn push_simple_op_wat(mut b: std.bytes.Bytes, op: Instr) -> bool {
+    let sb = simple_opcode_byte(op)
+    if sb >= 0x45 && sb <= 0xC4 {
+        let tbl = "i32.eqz|i32.eq|i32.ne|i32.lt_s|i32.lt_u|i32.gt_s|i32.gt_u|i32.le_s|i32.le_u|i32.ge_s|i32.ge_u|i64.eqz|i64.eq|i64.ne|i64.lt_s|i64.lt_u|i64.gt_s|i64.gt_u|i64.le_s|i64.le_u|i64.ge_s|i64.ge_u|f32.eq|f32.ne|f32.lt|f32.gt|f32.le|f32.ge|f64.eq|f64.ne|f64.lt|f64.gt|f64.le|f64.ge|i32.clz|i32.ctz|i32.popcnt|i32.add|i32.sub|i32.mul|i32.div_s|i32.div_u|i32.rem_s|i32.rem_u|i32.and|i32.or|i32.xor|i32.shl|i32.shr_s|i32.shr_u|i32.rotl|i32.rotr|i64.clz|i64.ctz|i64.popcnt|i64.add|i64.sub|i64.mul|i64.div_s|i64.div_u|i64.rem_s|i64.rem_u|i64.and|i64.or|i64.xor|i64.shl|i64.shr_s|i64.shr_u|i64.rotl|i64.rotr|f32.abs|f32.neg|f32.ceil|f32.floor|f32.trunc|f32.nearest|f32.sqrt|f32.add|f32.sub|f32.mul|f32.div|f32.min|f32.max|f32.copysign|f64.abs|f64.neg|f64.ceil|f64.floor|f64.trunc|f64.nearest|f64.sqrt|f64.add|f64.sub|f64.mul|f64.div|f64.min|f64.max|f64.copysign|i32.wrap_i64|i32.trunc_f32_s|i32.trunc_f32_u|i32.trunc_f64_s|i32.trunc_f64_u|i64.extend_i32_s|i64.extend_i32_u|i64.trunc_f32_s|i64.trunc_f32_u|i64.trunc_f64_s|i64.trunc_f64_u|f32.convert_i32_s|f32.convert_i32_u|f32.convert_i64_s|f32.convert_i64_u|f32.demote_f64|f64.convert_i32_s|f64.convert_i32_u|f64.convert_i64_s|f64.convert_i64_u|f64.promote_f32|i32.reinterpret_f32|i64.reinterpret_f64|f32.reinterpret_i32|f64.reinterpret_i64|i32.extend8_s|i32.extend16_s|i64.extend8_s|i64.extend16_s|i64.extend32_s"
+        push_pipe_token(mut b, tbl, (sb - 0x45).to_u32())
+        return true
+    }
+    let (fc, _, _, _) = fc_opcode_info(op)
+    if fc <= 7 {
+        let sat = "i32.trunc_sat_f32_s|i32.trunc_sat_f32_u|i32.trunc_sat_f64_s|i32.trunc_sat_f64_u|i64.trunc_sat_f32_s|i64.trunc_sat_f32_u|i64.trunc_sat_f64_s|i64.trunc_sat_f64_u"
+        push_pipe_token(mut b, sat, fc.to_u32())
+        return true
+    }
+    let name = match op {
         Instr.Unreachable => "unreachable"
         Instr.Nop => "nop"
         Instr.Else => "else"
@@ -83,173 +108,13 @@ priv fn simple_op_wat_name(op: Instr) -> str {
         Instr.MemoryCopy { .. } => "memory.copy"
         Instr.MemoryFill { .. } => "memory.fill"
         Instr.RefIsNull => "ref.is_null"
-        Instr.I32Eqz => "i32.eqz"
-        Instr.I32Eq => "i32.eq"
-        Instr.I32Ne => "i32.ne"
-        Instr.I32LtS => "i32.lt_s"
-        Instr.I32LtU => "i32.lt_u"
-        Instr.I32GtS => "i32.gt_s"
-        Instr.I32GtU => "i32.gt_u"
-        Instr.I32LeS => "i32.le_s"
-        Instr.I32LeU => "i32.le_u"
-        Instr.I32GeS => "i32.ge_s"
-        Instr.I32GeU => "i32.ge_u"
-        Instr.I64Eqz => "i64.eqz"
-        Instr.I64Eq => "i64.eq"
-        Instr.I64Ne => "i64.ne"
-        Instr.I64LtS => "i64.lt_s"
-        Instr.I64LtU => "i64.lt_u"
-        Instr.I64GtS => "i64.gt_s"
-        Instr.I64GtU => "i64.gt_u"
-        Instr.I64LeS => "i64.le_s"
-        Instr.I64LeU => "i64.le_u"
-        Instr.I64GeS => "i64.ge_s"
-        Instr.I64GeU => "i64.ge_u"
-        Instr.F32Eq => "f32.eq"
-        Instr.F32Ne => "f32.ne"
-        Instr.F32Lt => "f32.lt"
-        Instr.F32Gt => "f32.gt"
-        Instr.F32Le => "f32.le"
-        Instr.F32Ge => "f32.ge"
-        Instr.F64Eq => "f64.eq"
-        Instr.F64Ne => "f64.ne"
-        Instr.F64Lt => "f64.lt"
-        Instr.F64Gt => "f64.gt"
-        Instr.F64Le => "f64.le"
-        Instr.F64Ge => "f64.ge"
-        Instr.I32Clz => "i32.clz"
-        Instr.I32Ctz => "i32.ctz"
-        Instr.I32Popcnt => "i32.popcnt"
-        Instr.I32Add => "i32.add"
-        Instr.I32Sub => "i32.sub"
-        Instr.I32Mul => "i32.mul"
-        Instr.I32DivS => "i32.div_s"
-        Instr.I32DivU => "i32.div_u"
-        Instr.I32RemS => "i32.rem_s"
-        Instr.I32RemU => "i32.rem_u"
-        Instr.I32And => "i32.and"
-        Instr.I32Or => "i32.or"
-        Instr.I32Xor => "i32.xor"
-        Instr.I32Shl => "i32.shl"
-        Instr.I32ShrS => "i32.shr_s"
-        Instr.I32ShrU => "i32.shr_u"
-        Instr.I32Rotl => "i32.rotl"
-        Instr.I32Rotr => "i32.rotr"
-        Instr.I64Clz => "i64.clz"
-        Instr.I64Ctz => "i64.ctz"
-        Instr.I64Popcnt => "i64.popcnt"
-        Instr.I64Add => "i64.add"
-        Instr.I64Sub => "i64.sub"
-        Instr.I64Mul => "i64.mul"
-        Instr.I64DivS => "i64.div_s"
-        Instr.I64DivU => "i64.div_u"
-        Instr.I64RemS => "i64.rem_s"
-        Instr.I64RemU => "i64.rem_u"
-        Instr.I64And => "i64.and"
-        Instr.I64Or => "i64.or"
-        Instr.I64Xor => "i64.xor"
-        Instr.I64Shl => "i64.shl"
-        Instr.I64ShrS => "i64.shr_s"
-        Instr.I64ShrU => "i64.shr_u"
-        Instr.I64Rotl => "i64.rotl"
-        Instr.I64Rotr => "i64.rotr"
-        Instr.F32Abs => "f32.abs"
-        Instr.F32Neg => "f32.neg"
-        Instr.F32Ceil => "f32.ceil"
-        Instr.F32Floor => "f32.floor"
-        Instr.F32Trunc => "f32.trunc"
-        Instr.F32Nearest => "f32.nearest"
-        Instr.F32Sqrt => "f32.sqrt"
-        Instr.F32Add => "f32.add"
-        Instr.F32Sub => "f32.sub"
-        Instr.F32Mul => "f32.mul"
-        Instr.F32Div => "f32.div"
-        Instr.F32Min => "f32.min"
-        Instr.F32Max => "f32.max"
-        Instr.F32Copysign => "f32.copysign"
-        Instr.F64Abs => "f64.abs"
-        Instr.F64Neg => "f64.neg"
-        Instr.F64Ceil => "f64.ceil"
-        Instr.F64Floor => "f64.floor"
-        Instr.F64Trunc => "f64.trunc"
-        Instr.F64Nearest => "f64.nearest"
-        Instr.F64Sqrt => "f64.sqrt"
-        Instr.F64Add => "f64.add"
-        Instr.F64Sub => "f64.sub"
-        Instr.F64Mul => "f64.mul"
-        Instr.F64Div => "f64.div"
-        Instr.F64Min => "f64.min"
-        Instr.F64Max => "f64.max"
-        Instr.F64Copysign => "f64.copysign"
-        Instr.I32WrapI64 => "i32.wrap_i64"
-        Instr.I32TruncF32S => "i32.trunc_f32_s"
-        Instr.I32TruncF32U => "i32.trunc_f32_u"
-        Instr.I32TruncF64S => "i32.trunc_f64_s"
-        Instr.I32TruncF64U => "i32.trunc_f64_u"
-        Instr.I64ExtendI32S => "i64.extend_i32_s"
-        Instr.I64ExtendI32U => "i64.extend_i32_u"
-        Instr.I64TruncF32S => "i64.trunc_f32_s"
-        Instr.I64TruncF32U => "i64.trunc_f32_u"
-        Instr.I64TruncF64S => "i64.trunc_f64_s"
-        Instr.I64TruncF64U => "i64.trunc_f64_u"
-        Instr.F32ConvertI32S => "f32.convert_i32_s"
-        Instr.F32ConvertI32U => "f32.convert_i32_u"
-        Instr.F32ConvertI64S => "f32.convert_i64_s"
-        Instr.F32ConvertI64U => "f32.convert_i64_u"
-        Instr.F32DemoteF64 => "f32.demote_f64"
-        Instr.F64ConvertI32S => "f64.convert_i32_s"
-        Instr.F64ConvertI32U => "f64.convert_i32_u"
-        Instr.F64ConvertI64S => "f64.convert_i64_s"
-        Instr.F64ConvertI64U => "f64.convert_i64_u"
-        Instr.F64PromoteF32 => "f64.promote_f32"
-        Instr.I32ReinterpretF32 => "i32.reinterpret_f32"
-        Instr.I64ReinterpretF64 => "i64.reinterpret_f64"
-        Instr.F32ReinterpretI32 => "f32.reinterpret_i32"
-        Instr.F64ReinterpretI64 => "f64.reinterpret_i64"
-        Instr.I32Extend8S => "i32.extend8_s"
-        Instr.I32Extend16S => "i32.extend16_s"
-        Instr.I64Extend8S => "i64.extend8_s"
-        Instr.I64Extend16S => "i64.extend16_s"
-        Instr.I64Extend32S => "i64.extend32_s"
-        Instr.I32TruncSatF32S => "i32.trunc_sat_f32_s"
-        Instr.I32TruncSatF32U => "i32.trunc_sat_f32_u"
-        Instr.I32TruncSatF64S => "i32.trunc_sat_f64_s"
-        Instr.I32TruncSatF64U => "i32.trunc_sat_f64_u"
-        Instr.I64TruncSatF32S => "i64.trunc_sat_f32_s"
-        Instr.I64TruncSatF32U => "i64.trunc_sat_f32_u"
-        Instr.I64TruncSatF64S => "i64.trunc_sat_f64_s"
-        Instr.I64TruncSatF64U => "i64.trunc_sat_f64_u"
         _ => ""
     }
-}
-
-priv fn mem_op_wat_info(op: Instr) -> (str, u32, u32) {
-    match op {
-        Instr.I32Load { align, offset } => ("i32.load", align, offset)
-        Instr.I64Load { align, offset } => ("i64.load", align, offset)
-        Instr.F32Load { align, offset } => ("f32.load", align, offset)
-        Instr.F64Load { align, offset } => ("f64.load", align, offset)
-        Instr.I32Load8S { align, offset } => ("i32.load8_s", align, offset)
-        Instr.I32Load8U { align, offset } => ("i32.load8_u", align, offset)
-        Instr.I32Load16S { align, offset } => ("i32.load16_s", align, offset)
-        Instr.I32Load16U { align, offset } => ("i32.load16_u", align, offset)
-        Instr.I64Load8S { align, offset } => ("i64.load8_s", align, offset)
-        Instr.I64Load8U { align, offset } => ("i64.load8_u", align, offset)
-        Instr.I64Load16S { align, offset } => ("i64.load16_s", align, offset)
-        Instr.I64Load16U { align, offset } => ("i64.load16_u", align, offset)
-        Instr.I64Load32S { align, offset } => ("i64.load32_s", align, offset)
-        Instr.I64Load32U { align, offset } => ("i64.load32_u", align, offset)
-        Instr.I32Store { align, offset } => ("i32.store", align, offset)
-        Instr.I64Store { align, offset } => ("i64.store", align, offset)
-        Instr.F32Store { align, offset } => ("f32.store", align, offset)
-        Instr.F64Store { align, offset } => ("f64.store", align, offset)
-        Instr.I32Store8 { align, offset } => ("i32.store8", align, offset)
-        Instr.I32Store16 { align, offset } => ("i32.store16", align, offset)
-        Instr.I64Store8 { align, offset } => ("i64.store8", align, offset)
-        Instr.I64Store16 { align, offset } => ("i64.store16", align, offset)
-        Instr.I64Store32 { align, offset } => ("i64.store32", align, offset)
-        _ => ("", 0u32, 0u32)
+    if !name.is_empty() {
+        b.push_str(name)
+        return true
     }
+    false
 }
 
 priv fn u32_op_wat_info(op: Instr) -> (str, u32) {
@@ -284,9 +149,7 @@ priv fn push_instr_wat(
     simd_mem: Vec<SimdMemArg>,
     select_types: Vec<Vec<ValType>>,
 ) {
-    let sname = simple_op_wat_name(op)
-    if !sname.is_empty() {
-        b.push_str(sname)
+    if push_simple_op_wat(mut b, op) {
         return ()
     }
     let (uname, uval) = u32_op_wat_info(op)
@@ -295,9 +158,10 @@ priv fn push_instr_wat(
         b.push_u64(uval.to_u64())
         return ()
     }
-    let (mname, align, offset) = mem_op_wat_info(op)
-    if !mname.is_empty() {
-        b.push_str(mname)
+    let (mb, align, offset) = memarg_opcode_info(op)
+    if mb != 0xFF {
+        let mtbl = "i32.load|i64.load|f32.load|f64.load|i32.load8_s|i32.load8_u|i32.load16_s|i32.load16_u|i64.load8_s|i64.load8_u|i64.load16_s|i64.load16_u|i64.load32_s|i64.load32_u|i32.store|i64.store|f32.store|f64.store|i32.store8|i32.store16|i64.store8|i64.store16|i64.store32"
+        push_pipe_token(mut b, mtbl, (mb - 0x28).to_u32())
         push_memarg_wat(mut b, align, offset)
         return ()
     }

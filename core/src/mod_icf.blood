@@ -22,6 +22,17 @@ pub fn fnv_mix_u64(h: u64, v: u64) -> u64 {
     (h ^ v) * FNV_PRIME
 }
 
+// Compact shared emitters & scalar load/store extractor for all `mod_*.blood` passes
+pub fn push_call(mut out: Vec<Instr>, func_idx: u32) { out.push(Instr.Call { func_idx }) }
+pub fn push_gget(mut out: Vec<Instr>, idx: u32) { out.push(Instr.GlobalGet { idx }) }
+pub fn push_gset(mut out: Vec<Instr>, idx: u32) { out.push(Instr.GlobalSet { idx }) }
+pub fn push_unreach(mut out: Vec<Instr>) { out.push(Instr.Unreachable) }
+
+pub fn mod_mem_op_tag_align_off(op: Instr) -> (u32, u32, u32) {
+    let (mb, align, offset) = memarg_opcode_info(op)
+    if mb == 0xFFu8 { (0u32, 0u32, 0u32) } else { (mb.to_u32(), align, offset) }
+}
+
 @overflow(wrap)
 priv fn hash_blocktype(h0: u64, bt: BlockType, types: Vec<FuncType>) -> u64 {
     match bt {
@@ -59,14 +70,23 @@ priv fn blocktype_structurally_eq(a: BlockType, b: BlockType, types: Vec<FuncTyp
 
 @overflow(wrap)
 priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<FuncType>) -> u64 {
+    let sb = simple_opcode_byte(op)
+    if sb != 0xFFu8 { return fnv_mix_u64(h0, sb.to_u64()) }
+    let (mtag, malign, moff) = memarg_opcode_info(op)
+    if mtag != 0xFFu8 {
+        return fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, mtag.to_u64()), malign.to_u64()), moff.to_u64())
+    }
+    let (fc_sub, fc_n, fc_a, fc_b) = fc_opcode_info(op)
+    if fc_sub != 0xFFu8 {
+        let h = fnv_mix_u64(h0, 0xFC00u64 + fc_sub.to_u64())
+        if fc_n >= 1u8 { h = fnv_mix_u64(h, fc_a.to_u64()) }
+        if fc_n >= 2u8 { h = fnv_mix_u64(h, fc_b.to_u64()) }
+        return h
+    }
     match op {
-        Instr.Unreachable => fnv_mix_u64(h0, 0x00)
-        Instr.Nop => fnv_mix_u64(h0, 0x01)
         Instr.Block { bt } => hash_blocktype(fnv_mix_u64(h0, 0x02), bt, types)
         Instr.Loop { bt } => hash_blocktype(fnv_mix_u64(h0, 0x03), bt, types)
         Instr.If { bt } => hash_blocktype(fnv_mix_u64(h0, 0x04), bt, types)
-        Instr.Else => fnv_mix_u64(h0, 0x05)
-        Instr.End => fnv_mix_u64(h0, 0x0B)
         Instr.Br { depth } => fnv_mix_u64(fnv_mix_u64(h0, 0x0C), depth.to_u64())
         Instr.BrIf { depth } => fnv_mix_u64(fnv_mix_u64(h0, 0x0D), depth.to_u64())
         Instr.BrTable { table_idx, default_depth } => {
@@ -76,7 +96,6 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
             for i in 0..targets.len() { h = fnv_mix_u64(h, targets[i].to_u64()) }
             h
         }
-        Instr.Return => fnv_mix_u64(h0, 0x0F)
         Instr.Call { func_idx } => {
             let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
             fnv_mix_u64(fnv_mix_u64(h0, 0x10), norm.to_u64())
@@ -93,8 +112,6 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
             let h = hash_blocktype(fnv_mix_u64(h0, 0x13), BlockType.TypeIdx { idx: type_idx }, types)
             fnv_mix_u64(h, table_idx.to_u64())
         }
-        Instr.Drop => fnv_mix_u64(h0, 0x1A)
-        Instr.Select => fnv_mix_u64(h0, 0x1B)
         Instr.SelectTyped { idx } => {
             let h = fnv_mix_u64(h0, 0x1C)
             let vts = f.select_types[idx.to_u64()]
@@ -109,29 +126,6 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
         Instr.GlobalSet { idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x24), idx.to_u64())
         Instr.TableGet { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x25), table_idx.to_u64())
         Instr.TableSet { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x26), table_idx.to_u64())
-        Instr.I32Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x28), align.to_u64()), offset.to_u64())
-        Instr.I64Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x29), align.to_u64()), offset.to_u64())
-        Instr.F32Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2A), align.to_u64()), offset.to_u64())
-        Instr.F64Load { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2B), align.to_u64()), offset.to_u64())
-        Instr.I32Load8S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2C), align.to_u64()), offset.to_u64())
-        Instr.I32Load8U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2D), align.to_u64()), offset.to_u64())
-        Instr.I32Load16S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2E), align.to_u64()), offset.to_u64())
-        Instr.I32Load16U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x2F), align.to_u64()), offset.to_u64())
-        Instr.I64Load8S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x30), align.to_u64()), offset.to_u64())
-        Instr.I64Load8U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x31), align.to_u64()), offset.to_u64())
-        Instr.I64Load16S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x32), align.to_u64()), offset.to_u64())
-        Instr.I64Load16U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x33), align.to_u64()), offset.to_u64())
-        Instr.I64Load32S { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x34), align.to_u64()), offset.to_u64())
-        Instr.I64Load32U { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x35), align.to_u64()), offset.to_u64())
-        Instr.I32Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x36), align.to_u64()), offset.to_u64())
-        Instr.I64Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x37), align.to_u64()), offset.to_u64())
-        Instr.F32Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x38), align.to_u64()), offset.to_u64())
-        Instr.F64Store { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x39), align.to_u64()), offset.to_u64())
-        Instr.I32Store8 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3A), align.to_u64()), offset.to_u64())
-        Instr.I32Store16 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3B), align.to_u64()), offset.to_u64())
-        Instr.I64Store8 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3C), align.to_u64()), offset.to_u64())
-        Instr.I64Store16 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3D), align.to_u64()), offset.to_u64())
-        Instr.I64Store32 { align, offset } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0x3E), align.to_u64()), offset.to_u64())
         Instr.MemorySize { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x3F), mem_idx.to_u64())
         Instr.MemoryGrow { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0x40), mem_idx.to_u64())
         Instr.I32Const { v } => fnv_mix_u64(fnv_mix_u64(h0, 0x41), v.to_u32().to_u64())
@@ -139,21 +133,10 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
         Instr.F32Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x43), bits.to_u64())
         Instr.F64Const { bits } => fnv_mix_u64(fnv_mix_u64(h0, 0x44), bits)
         Instr.RefNull { rt } => fnv_mix_u64(fnv_mix_u64(h0, 0xD0), val_type_byte(rt).to_u64())
-        Instr.RefIsNull => fnv_mix_u64(h0, 0xD1)
         Instr.RefFunc { func_idx } => {
             let norm = if func_idx == self_idx { SELF_FUNC_SENTINEL } else { func_idx }
             fnv_mix_u64(fnv_mix_u64(h0, 0xD2), norm.to_u64())
         }
-        Instr.MemoryInit { data_idx, mem_idx } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC08), data_idx.to_u64()), mem_idx.to_u64())
-        Instr.DataDrop { data_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC09), data_idx.to_u64())
-        Instr.MemoryCopy { dst_mem, src_mem } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0A), dst_mem.to_u64()), src_mem.to_u64())
-        Instr.MemoryFill { mem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC0B), mem_idx.to_u64())
-        Instr.TableInit { elem_idx, table_idx } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0C), elem_idx.to_u64()), table_idx.to_u64())
-        Instr.ElemDrop { elem_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC0D), elem_idx.to_u64())
-        Instr.TableCopy { dst_table, src_table } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFC0E), dst_table.to_u64()), src_table.to_u64())
-        Instr.TableGrow { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC0F), table_idx.to_u64())
-        Instr.TableSize { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC10), table_idx.to_u64())
-        Instr.TableFill { table_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xFC11), table_idx.to_u64())
         Instr.SimdOp { sub } => fnv_mix_u64(fnv_mix_u64(h0, 0xFD01), sub.to_u64())
         Instr.SimdConst { sub, idx } => {
             let c = f.v128_consts[idx.to_u64()]
@@ -168,151 +151,16 @@ priv fn hash_instr(h0: u64, op: Instr, self_idx: u32, f: FuncBody, types: Vec<Fu
             let ma = f.simd_mem[aux_idx.to_u64()]
             fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, 0xFD05), sub.to_u64()), ma.align.to_u64()), ma.offset.to_u64()), ma.lane.to_u64())
         }
-        // Remaining 0-immediate numeric/comparison/conversion ops:
-        _ => fnv_mix_u64(h0, zero_imm_op_tag(op))
+        _ => fnv_mix_u64(h0, 0xDEAD)
     }
 }
 
-priv fn zero_imm_op_tag(op: Instr) -> u64 {
-    match op {
-        Instr.I32Eqz => 0x45
-        Instr.I32Eq => 0x46
-        Instr.I32Ne => 0x47
-        Instr.I32LtS => 0x48
-        Instr.I32LtU => 0x49
-        Instr.I32GtS => 0x4A
-        Instr.I32GtU => 0x4B
-        Instr.I32LeS => 0x4C
-        Instr.I32LeU => 0x4D
-        Instr.I32GeS => 0x4E
-        Instr.I32GeU => 0x4F
-        Instr.I64Eqz => 0x50
-        Instr.I64Eq => 0x51
-        Instr.I64Ne => 0x52
-        Instr.I64LtS => 0x53
-        Instr.I64LtU => 0x54
-        Instr.I64GtS => 0x55
-        Instr.I64GtU => 0x56
-        Instr.I64LeS => 0x57
-        Instr.I64LeU => 0x58
-        Instr.I64GeS => 0x59
-        Instr.I64GeU => 0x5A
-        Instr.F32Eq => 0x5B
-        Instr.F32Ne => 0x5C
-        Instr.F32Lt => 0x5D
-        Instr.F32Gt => 0x5E
-        Instr.F32Le => 0x5F
-        Instr.F32Ge => 0x60
-        Instr.F64Eq => 0x61
-        Instr.F64Ne => 0x62
-        Instr.F64Lt => 0x63
-        Instr.F64Gt => 0x64
-        Instr.F64Le => 0x65
-        Instr.F64Ge => 0x66
-        Instr.I32Clz => 0x67
-        Instr.I32Ctz => 0x68
-        Instr.I32Popcnt => 0x69
-        Instr.I32Add => 0x6A
-        Instr.I32Sub => 0x6B
-        Instr.I32Mul => 0x6C
-        Instr.I32DivS => 0x6D
-        Instr.I32DivU => 0x6E
-        Instr.I32RemS => 0x6F
-        Instr.I32RemU => 0x70
-        Instr.I32And => 0x71
-        Instr.I32Or => 0x72
-        Instr.I32Xor => 0x73
-        Instr.I32Shl => 0x74
-        Instr.I32ShrS => 0x75
-        Instr.I32ShrU => 0x76
-        Instr.I32Rotl => 0x77
-        Instr.I32Rotr => 0x78
-        Instr.I64Clz => 0x79
-        Instr.I64Ctz => 0x7A
-        Instr.I64Popcnt => 0x7B
-        Instr.I64Add => 0x7C
-        Instr.I64Sub => 0x7D
-        Instr.I64Mul => 0x7E
-        Instr.I64DivS => 0x7F
-        Instr.I64DivU => 0x80
-        Instr.I64RemS => 0x81
-        Instr.I64RemU => 0x82
-        Instr.I64And => 0x83
-        Instr.I64Or => 0x84
-        Instr.I64Xor => 0x85
-        Instr.I64Shl => 0x86
-        Instr.I64ShrS => 0x87
-        Instr.I64ShrU => 0x88
-        Instr.I64Rotl => 0x89
-        Instr.I64Rotr => 0x8A
-        Instr.F32Abs => 0x8B
-        Instr.F32Neg => 0x8C
-        Instr.F32Ceil => 0x8D
-        Instr.F32Floor => 0x8E
-        Instr.F32Trunc => 0x8F
-        Instr.F32Nearest => 0x90
-        Instr.F32Sqrt => 0x91
-        Instr.F32Add => 0x92
-        Instr.F32Sub => 0x93
-        Instr.F32Mul => 0x94
-        Instr.F32Div => 0x95
-        Instr.F32Min => 0x96
-        Instr.F32Max => 0x97
-        Instr.F32Copysign => 0x98
-        Instr.F64Abs => 0x99
-        Instr.F64Neg => 0x9A
-        Instr.F64Ceil => 0x9B
-        Instr.F64Floor => 0x9C
-        Instr.F64Trunc => 0x9D
-        Instr.F64Nearest => 0x9E
-        Instr.F64Sqrt => 0x9F
-        Instr.F64Add => 0xA0
-        Instr.F64Sub => 0xA1
-        Instr.F64Mul => 0xA2
-        Instr.F64Div => 0xA3
-        Instr.F64Min => 0xA4
-        Instr.F64Max => 0xA5
-        Instr.F64Copysign => 0xA6
-        Instr.I32WrapI64 => 0xA7
-        Instr.I32TruncF32S => 0xA8
-        Instr.I32TruncF32U => 0xA9
-        Instr.I32TruncF64S => 0xAA
-        Instr.I32TruncF64U => 0xAB
-        Instr.I64ExtendI32S => 0xAC
-        Instr.I64ExtendI32U => 0xAD
-        Instr.I64TruncF32S => 0xAE
-        Instr.I64TruncF32U => 0xAF
-        Instr.I64TruncF64S => 0xB0
-        Instr.I64TruncF64U => 0xB1
-        Instr.F32ConvertI32S => 0xB2
-        Instr.F32ConvertI32U => 0xB3
-        Instr.F32ConvertI64S => 0xB4
-        Instr.F32ConvertI64U => 0xB5
-        Instr.F32DemoteF64 => 0xB6
-        Instr.F64ConvertI32S => 0xB7
-        Instr.F64ConvertI32U => 0xB8
-        Instr.F64ConvertI64S => 0xB9
-        Instr.F64ConvertI64U => 0xBA
-        Instr.F64PromoteF32 => 0xBB
-        Instr.I32ReinterpretF32 => 0xBC
-        Instr.I64ReinterpretF64 => 0xBD
-        Instr.F32ReinterpretI32 => 0xBE
-        Instr.F64ReinterpretI64 => 0xBF
-        Instr.I32Extend8S => 0xC0
-        Instr.I32Extend16S => 0xC1
-        Instr.I64Extend8S => 0xC2
-        Instr.I64Extend16S => 0xC3
-        Instr.I64Extend32S => 0xC4
-        Instr.I32TruncSatF32S => 0xFC00
-        Instr.I32TruncSatF32U => 0xFC01
-        Instr.I32TruncSatF64S => 0xFC02
-        Instr.I32TruncSatF64U => 0xFC03
-        Instr.I64TruncSatF32S => 0xFC04
-        Instr.I64TruncSatF32U => 0xFC05
-        Instr.I64TruncSatF64S => 0xFC06
-        Instr.I64TruncSatF64U => 0xFC07
-        _ => 0xDEAD
-    }
+pub fn zero_imm_op_tag(op: Instr) -> u64 {
+    let sb = simple_opcode_byte(op)
+    if sb != 0xFFu8 { return sb.to_u64() }
+    let (fc_sub, _, _, _) = fc_opcode_info(op)
+    if fc_sub <= 7u8 { return 0xFC00u64 + fc_sub.to_u64() }
+    0xDEADu64
 }
 
 @overflow(wrap)

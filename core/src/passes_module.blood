@@ -326,32 +326,10 @@ pub fn pass_strip_custom(mut m: Module, opts: OptOptions) -> bool {
 // ============================================================================
 
 priv fn instr_uses_mem0(op: Instr) -> bool {
+    let (mb, _, _) = memarg_opcode_info(op)
+    if mb != 0xFFu8 { return true }
     match op {
-        Instr.I32Load { .. } => true
-        Instr.I64Load { .. } => true
-        Instr.F32Load { .. } => true
-        Instr.F64Load { .. } => true
-        Instr.I32Load8S { .. } => true
-        Instr.I32Load8U { .. } => true
-        Instr.I32Load16S { .. } => true
-        Instr.I32Load16U { .. } => true
-        Instr.I64Load8S { .. } => true
-        Instr.I64Load8U { .. } => true
-        Instr.I64Load16S { .. } => true
-        Instr.I64Load16U { .. } => true
-        Instr.I64Load32S { .. } => true
-        Instr.I64Load32U { .. } => true
-        Instr.I32Store { .. } => true
-        Instr.I64Store { .. } => true
-        Instr.F32Store { .. } => true
-        Instr.F64Store { .. } => true
-        Instr.I32Store8 { .. } => true
-        Instr.I32Store16 { .. } => true
-        Instr.I64Store8 { .. } => true
-        Instr.I64Store16 { .. } => true
-        Instr.I64Store32 { .. } => true
-        Instr.SimdMem { .. } => true
-        Instr.SimdMemLane { .. } => true
+        Instr.SimdMem { .. } | Instr.SimdMemLane { .. } => true
         _ => false
     }
 }

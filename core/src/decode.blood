@@ -529,8 +529,25 @@ priv fn decode_instructions_into(
                 depth -= 1
                 continue
             }
-            0x0C => Instr.Br { depth: c.read_u32_leb(data)? }
-            0x0D => Instr.BrIf { depth: c.read_u32_leb(data)? }
+            0x0C | 0x0D | 0x10 | 0x12 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x3F | 0x40 | 0xD2 => {
+                let imm = c.read_u32_leb(data)?
+                match byte {
+                    0x0C => Instr.Br { depth: imm }
+                    0x0D => Instr.BrIf { depth: imm }
+                    0x10 => Instr.Call { func_idx: imm }
+                    0x12 => Instr.ReturnCall { func_idx: imm }
+                    0x20 => Instr.LocalGet { idx: imm }
+                    0x21 => Instr.LocalSet { idx: imm }
+                    0x22 => Instr.LocalTee { idx: imm }
+                    0x23 => Instr.GlobalGet { idx: imm }
+                    0x24 => Instr.GlobalSet { idx: imm }
+                    0x25 => Instr.TableGet { table_idx: imm }
+                    0x26 => Instr.TableSet { table_idx: imm }
+                    0x3F => Instr.MemorySize { mem_idx: imm }
+                    0x40 => Instr.MemoryGrow { mem_idx: imm }
+                    _ => Instr.RefFunc { func_idx: imm }
+                }
+            }
             0x0E => {
                 let n = c.read_u32_leb(data)?
                 if n.to_u64() > c.remaining() {
@@ -546,17 +563,10 @@ priv fn decode_instructions_into(
                 Instr.BrTable { table_idx, default_depth }
             }
             0x0F => Instr.Return
-            0x10 => Instr.Call { func_idx: c.read_u32_leb(data)? }
-            0x11 => {
+            0x11 | 0x13 => {
                 let type_idx = c.read_u32_leb(data)?
                 let table_idx = c.read_u32_leb(data)?
-                Instr.CallIndirect { type_idx, table_idx }
-            }
-            0x12 => Instr.ReturnCall { func_idx: c.read_u32_leb(data)? }
-            0x13 => {
-                let type_idx = c.read_u32_leb(data)?
-                let table_idx = c.read_u32_leb(data)?
-                Instr.ReturnCallIndirect { type_idx, table_idx }
+                if byte == 0x13 { Instr.ReturnCallIndirect { type_idx, table_idx } } else { Instr.CallIndirect { type_idx, table_idx } }
             }
             0x1A => Instr.Drop
             0x1B => Instr.Select
@@ -566,24 +576,19 @@ priv fn decode_instructions_into(
                 select_types.push(move vts)
                 Instr.SelectTyped { idx }
             }
-            0x20 => Instr.LocalGet { idx: c.read_u32_leb(data)? }
-            0x21 => Instr.LocalSet { idx: c.read_u32_leb(data)? }
-            0x22 => Instr.LocalTee { idx: c.read_u32_leb(data)? }
-            0x23 => Instr.GlobalGet { idx: c.read_u32_leb(data)? }
-            0x24 => Instr.GlobalSet { idx: c.read_u32_leb(data)? }
-            0x25 => Instr.TableGet { table_idx: c.read_u32_leb(data)? }
-            0x26 => Instr.TableSet { table_idx: c.read_u32_leb(data)? }
-            0x3F => Instr.MemorySize { mem_idx: c.read_u32_leb(data)? }
-            0x40 => Instr.MemoryGrow { mem_idx: c.read_u32_leb(data)? }
             0x41 => Instr.I32Const { v: c.read_i32_leb(data)? }
             0x42 => Instr.I64Const { v: c.read_i64_leb(data)? }
             0x43 => Instr.F32Const { bits: c.read_f32_bits(data)? }
             0x44 => Instr.F64Const { bits: c.read_f64_bits(data)? }
             0xD0 => Instr.RefNull { rt: decode_reftype(c.read_u8(data)?)? }
             0xD1 => Instr.RefIsNull
-            0xD2 => Instr.RefFunc { func_idx: c.read_u32_leb(data)? }
             0xFC => {
                 let sub = c.read_u32_leb(data)?
+                if sub > 17 {
+                    fail DecodeError { message: "illegal 0xFC sub-opcode" }
+                }
+                let a: u32 = if sub >= 8 { c.read_u32_leb(data)? } else { 0 }
+                let b: u32 = if sub == 8 || sub == 10 || sub == 12 || sub == 14 { c.read_u32_leb(data)? } else { 0 }
                 match sub {
                     0 => Instr.I32TruncSatF32S
                     1 => Instr.I32TruncSatF32U
@@ -593,33 +598,16 @@ priv fn decode_instructions_into(
                     5 => Instr.I64TruncSatF32U
                     6 => Instr.I64TruncSatF64S
                     7 => Instr.I64TruncSatF64U
-                    8 => {
-                        let data_idx = c.read_u32_leb(data)?
-                        let mem_idx = c.read_u32_leb(data)?
-                        Instr.MemoryInit { data_idx, mem_idx }
-                    }
-                    9 => Instr.DataDrop { data_idx: c.read_u32_leb(data)? }
-                    10 => {
-                        let dst_mem = c.read_u32_leb(data)?
-                        let src_mem = c.read_u32_leb(data)?
-                        Instr.MemoryCopy { dst_mem, src_mem }
-                    }
-                    11 => Instr.MemoryFill { mem_idx: c.read_u32_leb(data)? }
-                    12 => {
-                        let elem_idx = c.read_u32_leb(data)?
-                        let table_idx = c.read_u32_leb(data)?
-                        Instr.TableInit { elem_idx, table_idx }
-                    }
-                    13 => Instr.ElemDrop { elem_idx: c.read_u32_leb(data)? }
-                    14 => {
-                        let dst_table = c.read_u32_leb(data)?
-                        let src_table = c.read_u32_leb(data)?
-                        Instr.TableCopy { dst_table, src_table }
-                    }
-                    15 => Instr.TableGrow { table_idx: c.read_u32_leb(data)? }
-                    16 => Instr.TableSize { table_idx: c.read_u32_leb(data)? }
-                    17 => Instr.TableFill { table_idx: c.read_u32_leb(data)? }
-                    _ => fail DecodeError { message: "illegal 0xFC sub-opcode" }
+                    8 => Instr.MemoryInit { data_idx: a, mem_idx: b }
+                    9 => Instr.DataDrop { data_idx: a }
+                    10 => Instr.MemoryCopy { dst_mem: a, src_mem: b }
+                    11 => Instr.MemoryFill { mem_idx: a }
+                    12 => Instr.TableInit { elem_idx: a, table_idx: b }
+                    13 => Instr.ElemDrop { elem_idx: a }
+                    14 => Instr.TableCopy { dst_table: a, src_table: b }
+                    15 => Instr.TableGrow { table_idx: a }
+                    16 => Instr.TableSize { table_idx: a }
+                    _ => Instr.TableFill { table_idx: a }
                 }
             }
             0xFD => {

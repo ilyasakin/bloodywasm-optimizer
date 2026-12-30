@@ -31,16 +31,8 @@ priv const OUTLINE_MAX_LEN: u64 = 48
 priv const OUTLINE_MAX_PARAMS: u64 = 4
 priv const OUTLINE_MAX_CANDS: u64 = 140000
 
-@derive(Copy)
-priv struct OutlineCand {
-    hash: u64
-    func_di: u32
-    start: u32
-    end: u32
-    n_params: u8
-    has_ret: bool
-    ret_vt: ValType
-    raw_bytes: u32
+priv fn outline_vt_code(vt: ValType) -> u64 {
+    match vt { ValType.I32 => 0, ValType.I64 => 1, ValType.F32 => 2, _ => 3 }
 }
 
 priv fn outline_vt_from_code(c: u32) -> ValType {
@@ -54,180 +46,52 @@ priv fn outline_vt_from_code(c: u32) -> ValType {
 
 // Compact lookup-table signature for straight-line ops (0 = non-simple):
 //   0x10 | (in<<2) | out = 1-to-1, 0x20 | (in<<2) | out = 2-to-1, 0x30 | val = store.
+// Reuses `encode.blood` opcode tables (zero duplicated 190-arm Instr switch!).
 priv fn outline_simple_sig(op: Instr) -> u32 {
-    match op {
-        // Loads
-        Instr.I32Load { .. } => 0x10
-        Instr.I32Load8S { .. } => 0x10
-        Instr.I32Load8U { .. } => 0x10
-        Instr.I32Load16S { .. } => 0x10
-        Instr.I32Load16U { .. } => 0x10
-        Instr.I64Load { .. } => 0x11
-        Instr.I64Load8S { .. } => 0x11
-        Instr.I64Load8U { .. } => 0x11
-        Instr.I64Load16S { .. } => 0x11
-        Instr.I64Load16U { .. } => 0x11
-        Instr.I64Load32S { .. } => 0x11
-        Instr.I64Load32U { .. } => 0x11
-        Instr.F32Load { .. } => 0x12
-        Instr.F64Load { .. } => 0x13
-        // Stores
-        Instr.I32Store { .. } => 0x30
-        Instr.I32Store8 { .. } => 0x30
-        Instr.I32Store16 { .. } => 0x30
-        Instr.I64Store { .. } => 0x31
-        Instr.I64Store8 { .. } => 0x31
-        Instr.I64Store16 { .. } => 0x31
-        Instr.I64Store32 { .. } => 0x31
-        Instr.F32Store { .. } => 0x32
-        Instr.F64Store { .. } => 0x33
-        // Unary i32 -> i32
-        Instr.I32Eqz => 0x10
-        Instr.I32Clz => 0x10
-        Instr.I32Ctz => 0x10
-        Instr.I32Popcnt => 0x10
-        Instr.I32Extend8S => 0x10
-        Instr.I32Extend16S => 0x10
-        // Unary i64 -> i32 / i64
-        Instr.I64Eqz => 0x14
-        Instr.I32WrapI64 => 0x14
-        Instr.I64Clz => 0x15
-        Instr.I64Ctz => 0x15
-        Instr.I64Popcnt => 0x15
-        Instr.I64Extend8S => 0x15
-        Instr.I64Extend16S => 0x15
-        Instr.I64Extend32S => 0x15
-        // Binary i32 -> i32
-        Instr.I32Eq => 0x20
-        Instr.I32Ne => 0x20
-        Instr.I32LtS => 0x20
-        Instr.I32LtU => 0x20
-        Instr.I32GtS => 0x20
-        Instr.I32GtU => 0x20
-        Instr.I32LeS => 0x20
-        Instr.I32LeU => 0x20
-        Instr.I32GeS => 0x20
-        Instr.I32GeU => 0x20
-        Instr.I32Add => 0x20
-        Instr.I32Sub => 0x20
-        Instr.I32Mul => 0x20
-        Instr.I32DivS => 0x20
-        Instr.I32DivU => 0x20
-        Instr.I32RemS => 0x20
-        Instr.I32RemU => 0x20
-        Instr.I32And => 0x20
-        Instr.I32Or => 0x20
-        Instr.I32Xor => 0x20
-        Instr.I32Shl => 0x20
-        Instr.I32ShrS => 0x20
-        Instr.I32ShrU => 0x20
-        Instr.I32Rotl => 0x20
-        Instr.I32Rotr => 0x20
-        // Binary i64 -> i32
-        Instr.I64Eq => 0x24
-        Instr.I64Ne => 0x24
-        Instr.I64LtS => 0x24
-        Instr.I64LtU => 0x24
-        Instr.I64GtS => 0x24
-        Instr.I64GtU => 0x24
-        Instr.I64LeS => 0x24
-        Instr.I64LeU => 0x24
-        Instr.I64GeS => 0x24
-        Instr.I64GeU => 0x24
-        // Binary i64 -> i64
-        Instr.I64Add => 0x25
-        Instr.I64Sub => 0x25
-        Instr.I64Mul => 0x25
-        Instr.I64DivS => 0x25
-        Instr.I64DivU => 0x25
-        Instr.I64RemS => 0x25
-        Instr.I64RemU => 0x25
-        Instr.I64And => 0x25
-        Instr.I64Or => 0x25
-        Instr.I64Xor => 0x25
-        Instr.I64Shl => 0x25
-        Instr.I64ShrS => 0x25
-        Instr.I64ShrU => 0x25
-        Instr.I64Rotl => 0x25
-        Instr.I64Rotr => 0x25
-        // Float comparisons
-        Instr.F32Eq => 0x28
-        Instr.F32Ne => 0x28
-        Instr.F32Lt => 0x28
-        Instr.F32Gt => 0x28
-        Instr.F32Le => 0x28
-        Instr.F32Ge => 0x28
-        Instr.F64Eq => 0x2C
-        Instr.F64Ne => 0x2C
-        Instr.F64Lt => 0x2C
-        Instr.F64Gt => 0x2C
-        Instr.F64Le => 0x2C
-        Instr.F64Ge => 0x2C
-        // Unary/Binary f32
-        Instr.F32Abs => 0x1A
-        Instr.F32Neg => 0x1A
-        Instr.F32Ceil => 0x1A
-        Instr.F32Floor => 0x1A
-        Instr.F32Trunc => 0x1A
-        Instr.F32Nearest => 0x1A
-        Instr.F32Sqrt => 0x1A
-        Instr.F32Add => 0x2A
-        Instr.F32Sub => 0x2A
-        Instr.F32Mul => 0x2A
-        Instr.F32Div => 0x2A
-        Instr.F32Min => 0x2A
-        Instr.F32Max => 0x2A
-        Instr.F32Copysign => 0x2A
-        // Unary/Binary f64
-        Instr.F64Abs => 0x1F
-        Instr.F64Neg => 0x1F
-        Instr.F64Ceil => 0x1F
-        Instr.F64Floor => 0x1F
-        Instr.F64Trunc => 0x1F
-        Instr.F64Nearest => 0x1F
-        Instr.F64Sqrt => 0x1F
-        Instr.F64Add => 0x2F
-        Instr.F64Sub => 0x2F
-        Instr.F64Mul => 0x2F
-        Instr.F64Div => 0x2F
-        Instr.F64Min => 0x2F
-        Instr.F64Max => 0x2F
-        Instr.F64Copysign => 0x2F
-        // Conversions
-        Instr.I32TruncF32S => 0x18
-        Instr.I32TruncF32U => 0x18
-        Instr.I32TruncSatF32S => 0x18
-        Instr.I32TruncSatF32U => 0x18
-        Instr.I32ReinterpretF32 => 0x18
-        Instr.I32TruncF64S => 0x1C
-        Instr.I32TruncF64U => 0x1C
-        Instr.I32TruncSatF64S => 0x1C
-        Instr.I32TruncSatF64U => 0x1C
-        Instr.I64ExtendI32S => 0x11
-        Instr.I64ExtendI32U => 0x11
-        Instr.I64TruncF32S => 0x19
-        Instr.I64TruncF32U => 0x19
-        Instr.I64TruncSatF32S => 0x19
-        Instr.I64TruncSatF32U => 0x19
-        Instr.I64TruncF64S => 0x1D
-        Instr.I64TruncF64U => 0x1D
-        Instr.I64TruncSatF64S => 0x1D
-        Instr.I64TruncSatF64U => 0x1D
-        Instr.I64ReinterpretF64 => 0x1D
-        Instr.F32ConvertI32S => 0x12
-        Instr.F32ConvertI32U => 0x12
-        Instr.F32ReinterpretI32 => 0x12
-        Instr.F32ConvertI64S => 0x16
-        Instr.F32ConvertI64U => 0x16
-        Instr.F32DemoteF64 => 0x1E
-        Instr.F64ConvertI32S => 0x13
-        Instr.F64ConvertI32U => 0x13
-        Instr.F64ConvertI64S => 0x17
-        Instr.F64ConvertI64U => 0x17
-        Instr.F64ReinterpretI64 => 0x17
-        Instr.F64PromoteF32 => 0x1B
-        _ => 0
+    let (mb, _, _) = memarg_opcode_info(op)
+    if mb != 0xFFu8 {
+        if mb == 0x28u8 || (mb >= 0x2Cu8 && mb <= 0x2Fu8) { return 0x10 }
+        if mb == 0x29u8 || (mb >= 0x30u8 && mb <= 0x35u8) { return 0x11 }
+        if mb == 0x2Au8 { return 0x12 }
+        if mb == 0x2Bu8 { return 0x13 }
+        if mb == 0x36u8 || mb == 0x3Au8 || mb == 0x3Bu8 { return 0x30 }
+        if mb == 0x37u8 || (mb >= 0x3Cu8 && mb <= 0x3Eu8) { return 0x31 }
+        if mb == 0x38u8 { return 0x32 }
+        return 0x33
     }
+    let sb = simple_opcode_byte(op)
+    if sb != 0xFFu8 {
+        if sb == 0x45u8 || (sb >= 0x67u8 && sb <= 0x69u8) || sb == 0xC0u8 || sb == 0xC1u8 { return 0x10 }
+        if sb == 0x50u8 || sb == 0xA7u8 { return 0x14 }
+        if (sb >= 0x79u8 && sb <= 0x7Bu8) || (sb >= 0xC2u8 && sb <= 0xC4u8) { return 0x15 }
+        if (sb >= 0x46u8 && sb <= 0x4Fu8) || (sb >= 0x6Au8 && sb <= 0x78u8) { return 0x20 }
+        if sb >= 0x51u8 && sb <= 0x5Au8 { return 0x24 }
+        if sb >= 0x7Cu8 && sb <= 0x8Au8 { return 0x25 }
+        if sb >= 0x5Bu8 && sb <= 0x60u8 { return 0x28 }
+        if sb >= 0x61u8 && sb <= 0x66u8 { return 0x2C }
+        if sb >= 0x8Bu8 && sb <= 0x91u8 { return 0x1A }
+        if sb >= 0x92u8 && sb <= 0x98u8 { return 0x2A }
+        if sb >= 0x99u8 && sb <= 0x9Fu8 { return 0x1F }
+        if sb >= 0xA0u8 && sb <= 0xA6u8 { return 0x2F }
+        if sb == 0xA8u8 || sb == 0xA9u8 || sb == 0xBCu8 { return 0x18 }
+        if sb == 0xAAu8 || sb == 0xABu8 { return 0x1C }
+        if sb == 0xACu8 || sb == 0xADu8 { return 0x11 }
+        if sb == 0xAEu8 || sb == 0xAFu8 { return 0x19 }
+        if sb == 0xB0u8 || sb == 0xB1u8 || sb == 0xBDu8 { return 0x1D }
+        if sb == 0xB2u8 || sb == 0xB3u8 || sb == 0xBEu8 { return 0x12 }
+        if sb == 0xB4u8 || sb == 0xB5u8 { return 0x16 }
+        if sb == 0xB6u8 { return 0x1E }
+        if sb == 0xB7u8 || sb == 0xB8u8 { return 0x13 }
+        if sb == 0xB9u8 || sb == 0xBAu8 || sb == 0xBFu8 { return 0x17 }
+        if sb == 0xBBu8 { return 0x1B }
+        return 0
+    }
+    let (fcs, _, _, _) = fc_opcode_info(op)
+    if fcs <= 1u8 { return 0x18 }
+    if fcs <= 3u8 { return 0x1C }
+    if fcs <= 5u8 { return 0x19 }
+    if fcs <= 7u8 { return 0x1D }
+    0
 }
 
 priv fn outline_step_types(
@@ -372,39 +236,9 @@ priv fn is_outline_start_op(op: Instr) -> bool {
     }
 }
 
-// Shared memarg extractor (tag == 0 if not a load/store): eliminates 69 fnv calls + 46 leb calls!
-priv fn outline_mem_info(op: Instr) -> (u32, u32, u32) {
-    match op {
-        Instr.I32Load { align, offset } => (0x28, align, offset)
-        Instr.I64Load { align, offset } => (0x29, align, offset)
-        Instr.F32Load { align, offset } => (0x2A, align, offset)
-        Instr.F64Load { align, offset } => (0x2B, align, offset)
-        Instr.I32Load8S { align, offset } => (0x2C, align, offset)
-        Instr.I32Load8U { align, offset } => (0x2D, align, offset)
-        Instr.I32Load16S { align, offset } => (0x2E, align, offset)
-        Instr.I32Load16U { align, offset } => (0x2F, align, offset)
-        Instr.I64Load8S { align, offset } => (0x30, align, offset)
-        Instr.I64Load8U { align, offset } => (0x31, align, offset)
-        Instr.I64Load16S { align, offset } => (0x32, align, offset)
-        Instr.I64Load16U { align, offset } => (0x33, align, offset)
-        Instr.I64Load32S { align, offset } => (0x34, align, offset)
-        Instr.I64Load32U { align, offset } => (0x35, align, offset)
-        Instr.I32Store { align, offset } => (0x36, align, offset)
-        Instr.I64Store { align, offset } => (0x37, align, offset)
-        Instr.F32Store { align, offset } => (0x38, align, offset)
-        Instr.F64Store { align, offset } => (0x39, align, offset)
-        Instr.I32Store8 { align, offset } => (0x3A, align, offset)
-        Instr.I32Store16 { align, offset } => (0x3B, align, offset)
-        Instr.I64Store8 { align, offset } => (0x3C, align, offset)
-        Instr.I64Store16 { align, offset } => (0x3D, align, offset)
-        Instr.I64Store32 { align, offset } => (0x3E, align, offset)
-        _ => (0, 0, 0)
-    }
-}
-
 @overflow(wrap)
 priv fn hash_outline_op(h0: u64, op: Instr, lmap_orig: Vec<u32>) -> u64 {
-    let (mtag, malign, moff) = outline_mem_info(op)
+    let (mtag, malign, moff) = mod_mem_op_tag_align_off(op)
     if mtag != 0 {
         return fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(h0, mtag.to_u64()), malign.to_u64()), moff.to_u64())
     }
@@ -432,155 +266,13 @@ priv fn hash_outline_op(h0: u64, op: Instr, lmap_orig: Vec<u32>) -> u64 {
         Instr.RefFunc { func_idx } => fnv_mix_u64(fnv_mix_u64(h0, 0xD2), func_idx.to_u64())
         Instr.Drop => fnv_mix_u64(h0, 0x1A)
         Instr.Select => fnv_mix_u64(h0, 0x1B)
-        _ => fnv_mix_u64(h0, outline_scalar_tag(op))
-    }
-}
-
-priv fn outline_scalar_tag(op: Instr) -> u64 {
-    match op {
-        Instr.I32Eqz => 0x45
-        Instr.I32Eq => 0x46
-        Instr.I32Ne => 0x47
-        Instr.I32LtS => 0x48
-        Instr.I32LtU => 0x49
-        Instr.I32GtS => 0x4A
-        Instr.I32GtU => 0x4B
-        Instr.I32LeS => 0x4C
-        Instr.I32LeU => 0x4D
-        Instr.I32GeS => 0x4E
-        Instr.I32GeU => 0x4F
-        Instr.I64Eqz => 0x50
-        Instr.I64Eq => 0x51
-        Instr.I64Ne => 0x52
-        Instr.I64LtS => 0x53
-        Instr.I64LtU => 0x54
-        Instr.I64GtS => 0x55
-        Instr.I64GtU => 0x56
-        Instr.I64LeS => 0x57
-        Instr.I64LeU => 0x58
-        Instr.I64GeS => 0x59
-        Instr.I64GeU => 0x5A
-        Instr.F32Eq => 0x5B
-        Instr.F32Ne => 0x5C
-        Instr.F32Lt => 0x5D
-        Instr.F32Gt => 0x5E
-        Instr.F32Le => 0x5F
-        Instr.F32Ge => 0x60
-        Instr.F64Eq => 0x61
-        Instr.F64Ne => 0x62
-        Instr.F64Lt => 0x63
-        Instr.F64Gt => 0x64
-        Instr.F64Le => 0x65
-        Instr.F64Ge => 0x66
-        Instr.I32Clz => 0x67
-        Instr.I32Ctz => 0x68
-        Instr.I32Popcnt => 0x69
-        Instr.I32Add => 0x6A
-        Instr.I32Sub => 0x6B
-        Instr.I32Mul => 0x6C
-        Instr.I32DivS => 0x6D
-        Instr.I32DivU => 0x6E
-        Instr.I32RemS => 0x6F
-        Instr.I32RemU => 0x70
-        Instr.I32And => 0x71
-        Instr.I32Or => 0x72
-        Instr.I32Xor => 0x73
-        Instr.I32Shl => 0x74
-        Instr.I32ShrS => 0x75
-        Instr.I32ShrU => 0x76
-        Instr.I32Rotl => 0x77
-        Instr.I32Rotr => 0x78
-        Instr.I64Clz => 0x79
-        Instr.I64Ctz => 0x7A
-        Instr.I64Popcnt => 0x7B
-        Instr.I64Add => 0x7C
-        Instr.I64Sub => 0x7D
-        Instr.I64Mul => 0x7E
-        Instr.I64DivS => 0x7F
-        Instr.I64DivU => 0x80
-        Instr.I64RemS => 0x81
-        Instr.I64RemU => 0x82
-        Instr.I64And => 0x83
-        Instr.I64Or => 0x84
-        Instr.I64Xor => 0x85
-        Instr.I64Shl => 0x86
-        Instr.I64ShrS => 0x87
-        Instr.I64ShrU => 0x88
-        Instr.I64Rotl => 0x89
-        Instr.I64Rotr => 0x8A
-        Instr.F32Abs => 0x8B
-        Instr.F32Neg => 0x8C
-        Instr.F32Ceil => 0x8D
-        Instr.F32Floor => 0x8E
-        Instr.F32Trunc => 0x8F
-        Instr.F32Nearest => 0x90
-        Instr.F32Sqrt => 0x91
-        Instr.F32Add => 0x92
-        Instr.F32Sub => 0x93
-        Instr.F32Mul => 0x94
-        Instr.F32Div => 0x95
-        Instr.F32Min => 0x96
-        Instr.F32Max => 0x97
-        Instr.F32Copysign => 0x98
-        Instr.F64Abs => 0x99
-        Instr.F64Neg => 0x9A
-        Instr.F64Ceil => 0x9B
-        Instr.F64Floor => 0x9C
-        Instr.F64Trunc => 0x9D
-        Instr.F64Nearest => 0x9E
-        Instr.F64Sqrt => 0x9F
-        Instr.F64Add => 0xA0
-        Instr.F64Sub => 0xA1
-        Instr.F64Mul => 0xA2
-        Instr.F64Div => 0xA3
-        Instr.F64Min => 0xA4
-        Instr.F64Max => 0xA5
-        Instr.F64Copysign => 0xA6
-        Instr.I32WrapI64 => 0xA7
-        Instr.I32TruncF32S => 0xA8
-        Instr.I32TruncF32U => 0xA9
-        Instr.I32TruncF64S => 0xAA
-        Instr.I32TruncF64U => 0xAB
-        Instr.I64ExtendI32S => 0xAC
-        Instr.I64ExtendI32U => 0xAD
-        Instr.I64TruncF32S => 0xAE
-        Instr.I64TruncF32U => 0xAF
-        Instr.I64TruncF64S => 0xB0
-        Instr.I64TruncF64U => 0xB1
-        Instr.F32ConvertI32S => 0xB2
-        Instr.F32ConvertI32U => 0xB3
-        Instr.F32ConvertI64S => 0xB4
-        Instr.F32ConvertI64U => 0xB5
-        Instr.F32DemoteF64 => 0xB6
-        Instr.F64ConvertI32S => 0xB7
-        Instr.F64ConvertI32U => 0xB8
-        Instr.F64ConvertI64S => 0xB9
-        Instr.F64ConvertI64U => 0xBA
-        Instr.F64PromoteF32 => 0xBB
-        Instr.I32ReinterpretF32 => 0xBC
-        Instr.I64ReinterpretF64 => 0xBD
-        Instr.F32ReinterpretI32 => 0xBE
-        Instr.F64ReinterpretI64 => 0xBF
-        Instr.I32Extend8S => 0xC0
-        Instr.I32Extend16S => 0xC1
-        Instr.I64Extend8S => 0xC2
-        Instr.I64Extend16S => 0xC3
-        Instr.I64Extend32S => 0xC4
-        Instr.I32TruncSatF32S => 0xFC00
-        Instr.I32TruncSatF32U => 0xFC01
-        Instr.I32TruncSatF64S => 0xFC02
-        Instr.I32TruncSatF64U => 0xFC03
-        Instr.I64TruncSatF32S => 0xFC04
-        Instr.I64TruncSatF32U => 0xFC05
-        Instr.I64TruncSatF64S => 0xFC06
-        Instr.I64TruncSatF64U => 0xFC07
-        _ => 0xBEEF
+        _ => fnv_mix_u64(h0, zero_imm_op_tag(op))
     }
 }
 
 // Zero-allocation O(1) encoded byte size for outlining candidates
 priv fn outline_op_encoded_size(op: Instr) -> u32 {
-    let (mtag, malign, moff) = outline_mem_info(op)
+    let (mtag, malign, moff) = mod_mem_op_tag_align_off(op)
     if mtag != 0 {
         return 1 + leb_u32_size(malign) + leb_u32_size(moff)
     }
@@ -671,16 +363,6 @@ priv fn ranges_canonically_eq(m: Module, fi_a: u32, sa: u32, ea: u32, fi_b: u32,
     true
 }
 
-priv fn extract_cand_locals(m: Module, c: OutlineCand) -> (Vec<u32>, Vec<ValType>) {
-    extract_range_locals(m, c.func_di, c.start, c.end)
-}
-
-priv fn cands_canonically_eq(m: Module, a: OutlineCand, b: OutlineCand) -> bool {
-    if a.n_params != b.n_params || a.has_ret != b.has_ret { return false }
-    if a.has_ret && a.ret_vt != b.ret_vt { return false }
-    ranges_canonically_eq(m, a.func_di, a.start, a.end, b.func_di, b.start, b.end)
-}
-
 priv fn run_outline_round(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs == 0 {
@@ -688,8 +370,12 @@ priv fn run_outline_round(mut m: Module) -> bool {
     }
     let num_imp = m.num_imported_funcs()
 
-    // Step 1: Collect straight-line, stack-balanced, local-parameterized candidates
-    let cands: Vec<OutlineCand> = []
+    // Step 1: Collect straight-line, stack-balanced, local-parameterized candidates (flat Vec<u64>!)
+    // c_fi_s = (fi << 32) | start
+    // c_meta = (end << 32) | ((raw_b & 0xFFFFF) << 12) | ((np & 0xF) << 8) | ((has_ret) << 4) | vt_code
+    let c_hash: Vec<u64> = []
+    let c_fi_s: Vec<u64> = []
+    let c_meta: Vec<u64> = []
     let stk: Vec<ValType> = []
     let lmap_orig: Vec<u32> = []
     let lmap_vt: Vec<ValType> = []
@@ -701,7 +387,7 @@ priv fn run_outline_round(mut m: Module) -> bool {
         let body_len = clen - 1
 
         let s: u64 = 0
-        while s + OUTLINE_MIN_LEN_LOW_ARITY <= body_len && cands.len() < OUTLINE_MAX_CANDS {
+        while s + OUTLINE_MIN_LEN_LOW_ARITY <= body_len && c_hash.len() < OUTLINE_MAX_CANDS {
             if !is_outline_start_op(code[s]) {
                 s += 1
                 continue
@@ -728,7 +414,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 let np = lmap_vt.len()
                 let min_len = if np <= 1 { OUTLINE_MIN_LEN_LOW_ARITY } else { OUTLINE_MIN_LEN_HIGH_ARITY }
                 if wlen >= min_len && (stk.len() == 0 || stk.len() == 1) {
-                    // Mix exact param count, param ValTypes, and return ValType into final hash
                     let fh = fnv_mix_u64(h, wlen)
                     fh = fnv_mix_u64(fh, np)
                     for pi in 0..np {
@@ -737,19 +422,12 @@ priv fn run_outline_round(mut m: Module) -> bool {
                     let has_ret = stk.len() == 1
                     let ret_vt = if has_ret { stk[0] } else { ValType.I32 }
                     fh = fnv_mix_u64(fh, if has_ret { 100u64 + val_type_byte(ret_vt).to_u64() } else { 0u64 })
-                    // Minimum raw_bytes to ever be profitable: n_params*2 + 3 + 4 = n_params*2 + 7
                     if raw_b.to_u64() > np * 2 + 6 {
-                        cands.push(OutlineCand {
-                            hash: fh
-                            func_di: fi.to_u32()
-                            start: s.to_u32()
-                            end: end_pc.to_u32()
-                            n_params: np.to_u8()
-                            has_ret
-                            ret_vt
-                            raw_bytes: raw_b
-                        })
-                        if cands.len() >= OUTLINE_MAX_CANDS { break }
+                        c_hash.push(fh)
+                        c_fi_s.push((fi << 32) | s)
+                        let rbit: u64 = if has_ret { 1u64 } else { 0u64 }
+                        c_meta.push((end_pc << 32) | ((raw_b.to_u64() & 0xFFFFFu64) << 12) | ((np & 0xFu64) << 8) | (rbit << 4) | outline_vt_code(ret_vt))
+                        if c_hash.len() >= OUTLINE_MAX_CANDS { break }
                     }
                 }
             }
@@ -757,34 +435,28 @@ priv fn run_outline_round(mut m: Module) -> bool {
         }
     }
 
-    let n_cands = cands.len()
+    let n_cands = c_hash.len()
     if n_cands < 2 {
         return false
     }
 
-    // Step 2: Sort candidates by hash deterministically and build profitable groups
-    let hashes: Vec<u64> = Vec.with_capacity<u64>(n_cands)
-    for i in 0..n_cands { hashes.push(cands[i].hash) }
-    let order = sort_indices_asc_u64(hashes)
-
+    let order = sort_indices_asc_u64(c_hash)
     let est_helper_idx = num_imp + n_funcs.to_u32() + 32
     let call_sz = 1u64 + leb_u32_size(est_helper_idx).to_u64()
 
-    // Flat group storage (eliminates Vec<OutlineGroup> nested-Vec drop glue in std/rt!)
     let all_occs: Vec<u32> = []
-    let grp_span: Vec<u64> = [] // (start << 32) | len
+    let grp_span: Vec<u64> = []
     let grp_rep: Vec<u32> = []
     let group_scores: Vec<u64> = []
     let b_start: u64 = 0
 
     while b_start < n_cands {
-        let h = cands[order[b_start].to_u64()].hash
+        let h = c_hash[order[b_start].to_u64()]
         let b_end = b_start + 1
-        while b_end < n_cands && cands[order[b_end].to_u64()].hash == h {
+        while b_end < n_cands && c_hash[order[b_end].to_u64()] == h {
             b_end += 1
         }
         if b_end - b_start >= 2 {
-            // Partition bucket into exact canonical matches (usually 1 subgroup)
             let visited: Vec<bool> = Vec.with_capacity<bool>(b_end - b_start)
             for _ in 0..(b_end - b_start) { visited.push(false) }
 
@@ -792,39 +464,46 @@ priv fn run_outline_round(mut m: Module) -> bool {
                 if visited[p] { continue }
                 visited[p] = true
                 let rep_idx = order[b_start + p]
-                let rep = cands[rep_idx.to_u64()]
+                let ru = rep_idx.to_u64()
+                let r_fi = (c_fi_s[ru] >> 32).to_u32()
+                let r_st = (c_fi_s[ru] & 0xFFFF_FFFFu64).to_u32()
+                let r_m = c_meta[ru]
+                let r_en = (r_m >> 32).to_u32()
+                let r_sig = r_m & 0xFFFu64
                 let occs: Vec<u32> = [rep_idx]
 
                 for q in (p + 1)..(b_end - b_start) {
                     if visited[q] { continue }
                     let ci = order[b_start + q]
-                    if cands_canonically_eq(m, rep, cands[ci.to_u64()]) {
+                    let cu = ci.to_u64()
+                    let c_m = c_meta[cu]
+                    if (c_m & 0xFFFu64) == r_sig && ranges_canonically_eq(m, r_fi, r_st, r_en, (c_fi_s[cu] >> 32).to_u32(), (c_fi_s[cu] & 0xFFFF_FFFFu64).to_u32(), (c_m >> 32).to_u32()) {
                         visited[q] = true
                         occs.push(ci)
                     }
                 }
                 if occs.len() < 2 { continue }
 
-                // Deduplicate overlapping occurrences within the same function
                 let non_ov: Vec<u32> = []
                 let prev_fi: u32 = NO_INDEX
                 let prev_end: u32 = 0
                 for oi in 0..occs.len() {
-                    let c = cands[occs[oi].to_u64()]
-                    if c.func_di == prev_fi && c.start < prev_end {
-                        continue
-                    }
+                    let cu = occs[oi].to_u64()
+                    let cfi = (c_fi_s[cu] >> 32).to_u32()
+                    let cst = (c_fi_s[cu] & 0xFFFF_FFFFu64).to_u32()
+                    if cfi == prev_fi && cst < prev_end { continue }
                     non_ov.push(occs[oi])
-                    prev_fi = c.func_di
-                    prev_end = c.end
+                    prev_fi = cfi
+                    prev_end = (c_meta[cu] >> 32).to_u32()
                 }
 
                 let k = non_ov.len()
                 if k < 4 { continue }
-                let raw_b = rep.raw_bytes.to_u64()
-                let site_b = rep.n_params.to_u64() * 2 + call_sz
+                let raw_b = (r_m >> 12) & 0xFFFFFu64
+                let r_np = (r_m >> 8) & 0xFu64
+                let site_b = r_np * 2 + call_sz
                 let helper_b = raw_b + 7
-                let min_sav: u64 = if rep.n_params <= 1 {
+                let min_sav: u64 = if r_np <= 1 {
                     if k >= 5 { 36 } else { 48 }
                 } else {
                     116
@@ -842,13 +521,9 @@ priv fn run_outline_round(mut m: Module) -> bool {
         b_start = b_end
     }
 
-    if grp_rep.is_empty() {
-        return false
-    }
+    if grp_rep.is_empty() { return false }
 
-    // Step 3: Greedily select highest-savings non-overlapping groups
     let g_order = sort_indices_desc_u64(group_scores)
-
     let func_offsets: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     let total_pcs: u64 = 0
     for fi in 0..n_funcs {
@@ -858,7 +533,6 @@ priv fn run_outline_round(mut m: Module) -> bool {
     let pc_used: Vec<bool> = Vec.with_capacity<bool>(total_pcs)
     for _ in 0..total_pcs { pc_used.push(false) }
 
-    // Compact 3-Vec global site buffers
     let s_key: Vec<u64> = []
     let s_meta: Vec<u64> = []
     let s_consts: Vec<Instr> = []
@@ -869,81 +543,80 @@ priv fn run_outline_round(mut m: Module) -> bool {
     for gi_pos in 0..g_order.len() {
         if extracted >= max_helpers { break }
         let gi = g_order[gi_pos].to_u64()
-        let rep = cands[grp_rep[gi].to_u64()]
+        let ru = grp_rep[gi].to_u64()
+        let r_fi = (c_fi_s[ru] >> 32).to_u32()
+        let r_st = (c_fi_s[ru] & 0xFFFF_FFFFu64).to_u32()
+        let r_m = c_meta[ru]
+        let r_en = (r_m >> 32).to_u32()
         let g_st = grp_span[gi] >> 32
         let g_len = grp_span[gi] & 0xFFFF_FFFFu64
 
-        // Filter occurrences not overlapping already-committed sites
         let avail: Vec<u32> = []
         for oi in 0..g_len {
             let cid = all_occs[g_st + oi]
-            let c = cands[cid.to_u64()]
-            let base = func_offsets[c.func_di.to_u64()]
-            let free = for pc in c.start.to_u64()..c.end.to_u64() {
+            let cu = cid.to_u64()
+            let base = func_offsets[c_fi_s[cu] >> 32]
+            let cst = c_fi_s[cu] & 0xFFFF_FFFFu64
+            let cen = c_meta[cu] >> 32
+            let free = for pc in cst..cen {
                 if pc_used[base + pc] { break false }
             } else {
                 true
             }
-            if free {
-                avail.push(cid)
-            }
+            if free { avail.push(cid) }
         }
         let k = avail.len()
         if k < 4 { continue }
 
         let helper_idx = num_imp + m.funcs.len().to_u32()
         let actual_call_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
-        let raw_b = rep.raw_bytes.to_u64()
-        let site_b = rep.n_params.to_u64() * 2 + actual_call_sz
+        let raw_b = (r_m >> 12) & 0xFFFFFu64
+        let r_np = (r_m >> 8) & 0xFu64
+        let site_b = r_np * 2 + actual_call_sz
         let helper_b = raw_b + 7
         let min_sav2: u64 = if extracted >= 48 {
-            if rep.n_params <= 1 { 80 } else { 160 }
-        } else if rep.n_params <= 1 {
+            if r_np <= 1 { 80 } else { 160 }
+        } else if r_np <= 1 {
             if k >= 5 { 34 } else { 44 }
         } else {
             110
         }
-        if k * raw_b <= k * site_b + helper_b + min_sav2 {
-            continue
-        }
+        if k * raw_b <= k * site_b + helper_b + min_sav2 { continue }
 
-        // Commit helper function!
-        let (rep_orig_locs, param_vts) = extract_cand_locals(m, rep)
-        let res_vts: Vec<ValType> = if rep.has_ret { [rep.ret_vt] } else { [] }
+        let (rep_orig_locs, param_vts) = extract_range_locals(m, r_fi, r_st, r_en)
+        let res_vts: Vec<ValType> = if ((r_m >> 4) & 1u64) != 0 { [outline_vt_from_code((r_m & 3u64).to_u32())] } else { [] }
 
-        let rep_code = m.funcs[rep.func_di.to_u64()].code
-        let h_len = (rep.end - rep.start).to_u64()
+        let rep_code = m.funcs[r_fi.to_u64()].code
+        let h_len = (r_en - r_st).to_u64()
         let h_code: Vec<Instr> = Vec.with_capacity<Instr>(h_len + 1)
         for k_pc in 0..h_len {
-            let op = rep_code[rep.start.to_u64() + k_pc]
+            let op = rep_code[r_st.to_u64() + k_pc]
             if op is Instr.LocalGet { idx } {
                 let slot: u32 = 0
                 for li in 0..rep_orig_locs.len() {
                     if rep_orig_locs[li] == idx { slot = li.to_u32(); break }
                 }
-                h_code.push(Instr.LocalGet { idx: slot })
+                push_lget(mut h_code, slot)
             } else {
                 h_code.push(op)
             }
         }
-        h_code.push(Instr.End)
+        push_ctrl(mut h_code, 4u32)
         push_outlined_helper(mut m, move param_vts, move res_vts, move h_code)
 
         for ai in 0..avail.len() {
-            let c = cands[avail[ai].to_u64()]
-            let base = func_offsets[c.func_di.to_u64()]
-            for pc in c.start.to_u64()..c.end.to_u64() {
-                pc_used[base + pc] = true
-            }
-            push_flat_site(mut s_key, mut s_meta, mut s_consts, c.func_di.to_u64(), c.start, c.end, helper_idx, 1, Instr.Nop, Instr.Nop)
+            let cu = avail[ai].to_u64()
+            let cfi = c_fi_s[cu] >> 32
+            let cst = (c_fi_s[cu] & 0xFFFF_FFFFu64).to_u32()
+            let cen = (c_meta[cu] >> 32).to_u32()
+            let base = func_offsets[cfi]
+            for pc in cst.to_u64()..cen.to_u64() { pc_used[base + pc] = true }
+            push_flat_site(mut s_key, mut s_meta, mut s_consts, cfi, cst, cen, helper_idx, 1, Instr.Nop, Instr.Nop)
         }
         extracted += 1
     }
 
-    if extracted == 0 {
-        return false
-    }
-
+    if extracted == 0 { return false }
     rewrite_flat_sites(mut m, s_key, s_meta, s_consts)
     true
 }
@@ -973,7 +646,7 @@ priv fn emit_site_first_locals(old_code: Vec<Instr>, start: u64, end: u64, mut n
             let exists = for li in 0..seen.len() { if seen[li] == idx { break true } } else { false }
             if !exists {
                 seen.push(idx)
-                new_code.push(Instr.LocalGet { idx })
+                push_lget(mut new_code, idx)
             }
         }
     }
@@ -1031,8 +704,8 @@ priv fn rewrite_flat_sites(
                     if (fl & 1) != 0 { emit_site_first_locals(old_code, st, en, mut new_code) }
                     if (fl & 2) != 0 { new_code.push(s_consts[k * 2]) }
                     if (fl & 4) != 0 { new_code.push(s_consts[k * 2 + 1]) }
-                    new_code.push(Instr.Call { func_idx: hidx })
-                    if (fl & 8) != 0 { new_code.push(Instr.Unreachable) }
+                    push_call(mut new_code, hidx)
+                    if (fl & 8) != 0 { push_unreach(mut new_code) }
                     pc = en
                     si += 1
                     continue
@@ -1079,46 +752,30 @@ priv fn hash_trap_const(h0: u64, op: Instr) -> u64 {
     }
 }
 
-priv struct TrapSite {
-    func_di: u32
-    start: u32
-    end: u32         // exclusive
-    is_if: bool      // true = If(Empty) .. Unreachable End; false = const0 const1 Call Unreachable
-    trap_idx: u32
-    n_consts: u8
-    c0: Instr
-    c1: Instr
-    vt0: ValType
-    vt1: ValType
-    spec_hash: u64   // hash of (is_if, trap_idx, n_consts, c0, vt1) for file-hash specialized helper
-    gen_hash: u64    // hash of (is_if, trap_idx, n_consts, vt0, vt1) for generic trap helper
-}
-
-priv fn trap_site_spec_eq(a: TrapSite, b: TrapSite) -> bool {
-    a.is_if == b.is_if && a.trap_idx == b.trap_idx && a.n_consts == b.n_consts
-        && a.c0 == b.c0 && a.vt0 == b.vt0 && a.vt1 == b.vt1
-}
-
-priv fn trap_site_gen_eq(a: TrapSite, b: TrapSite) -> bool {
-    a.is_if == b.is_if && a.trap_idx == b.trap_idx && a.n_consts == b.n_consts
-        && a.vt0 == b.vt0 && a.vt1 == b.vt1
-}
-
 priv fn run_trap_guard_outline(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs == 0 { return false }
     let num_imp = m.num_imported_funcs()
 
-    let sites: Vec<TrapSite> = []
+    // Flat trap site storage (eliminates Vec<TrapSite> monomorphization!)
+    // ts_fi_s = (fi << 32) | start; ts_e_t = (end << 32) | trap_idx
+    // ts_meta = (is_if << 12) | (n_consts << 8) | (vt0 << 4) | vt1
+    let ts_fi_s: Vec<u64> = []
+    let ts_e_t: Vec<u64> = []
+    let ts_meta: Vec<u32> = []
+    let ts_c0: Vec<Instr> = []
+    let ts_c1: Vec<Instr> = []
+    let ts_sh: Vec<u64> = []
+    let ts_gh: Vec<u64> = []
+
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
         let pc: u64 = 0
         while pc + 3 < clen {
-            // Pattern 1: If(Empty) { <0..2 consts>; Call $trap; Unreachable } End
             if code[pc] == (Instr.If { bt: BlockType.Empty }) {
                 let p = pc + 1
-                let nc: u8 = 0
+                let nc: u32 = 0
                 let c0 = Instr.Nop
                 let c1 = Instr.Nop
                 let vt0 = ValType.I32
@@ -1135,7 +792,6 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                 }
                 if p + 2 < clen && code[p + 1] == Instr.Unreachable && code[p + 2] == Instr.End {
                     if code[p] is Instr.Call { func_idx: tidx } {
-                        // Verify exact callee param signature so helper is 100% type-valid even in dead code!
                         if m.func_type(tidx) is .Some(ft) {
                             let sig_ok = ft.params.len() == nc.to_u64()
                                 && (nc < 1 || ft.params[0] == vt0)
@@ -1147,20 +803,11 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                                 if nc >= 1 { gh = fnv_mix_u64(gh, val_type_byte(vt0).to_u64()) }
                                 if nc >= 2 { gh = fnv_mix_u64(gh, val_type_byte(vt1).to_u64()) }
                                 let sh = if nc >= 1 { hash_trap_const(gh, c0) } else { gh }
-                                sites.push(TrapSite {
-                                    func_di: fi.to_u32()
-                                    start: pc.to_u32()
-                                    end: (p + 3).to_u32()
-                                    is_if: true
-                                    trap_idx: tidx
-                                    n_consts: nc
-                                    c0
-                                    c1
-                                    vt0
-                                    vt1
-                                    spec_hash: sh
-                                    gen_hash: gh
-                                })
+                                ts_fi_s.push((fi << 32) | pc)
+                                ts_e_t.push(((p + 3) << 32) | tidx.to_u64())
+                                ts_meta.push((1u32 << 12) | (nc << 8) | (outline_vt_code(vt0).to_u32() << 4) | outline_vt_code(vt1).to_u32())
+                                ts_c0.push(c0); ts_c1.push(c1)
+                                ts_sh.push(sh); ts_gh.push(gh)
                                 pc = p + 3
                                 continue
                             }
@@ -1168,7 +815,6 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                     }
                 }
             }
-            // Pattern 2: Non-If trap tail `<c0 (>=3B)>; <c1>; Call $trap; Unreachable`
             if pc + 3 < clen && code[pc + 3] == Instr.Unreachable {
                 if code[pc + 2] is Instr.Call { func_idx: tidx } {
                     if trap_const_vt(code[pc]) is .Some(v0) {
@@ -1181,20 +827,11 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                                         gh = fnv_mix_u64(gh, val_type_byte(v0).to_u64())
                                         gh = fnv_mix_u64(gh, val_type_byte(v1).to_u64())
                                         let sh = hash_trap_const(gh, code[pc])
-                                        sites.push(TrapSite {
-                                            func_di: fi.to_u32()
-                                            start: pc.to_u32()
-                                            end: (pc + 4).to_u32()
-                                            is_if: false
-                                            trap_idx: tidx
-                                            n_consts: 2
-                                            c0: code[pc]
-                                            c1: code[pc + 1]
-                                            vt0: v0
-                                            vt1: v1
-                                            spec_hash: sh
-                                            gen_hash: gh
-                                        })
+                                        ts_fi_s.push((fi << 32) | pc)
+                                        ts_e_t.push(((pc + 4) << 32) | tidx.to_u64())
+                                        ts_meta.push((2u32 << 8) | (outline_vt_code(v0).to_u32() << 4) | outline_vt_code(v1).to_u32())
+                                        ts_c0.push(code[pc]); ts_c1.push(code[pc + 1])
+                                        ts_sh.push(sh); ts_gh.push(gh)
                                         pc += 4
                                         continue
                                     }
@@ -1208,25 +845,23 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
         }
     }
 
-    if sites.len() < 8 { return false }
+    let n_ts = ts_fi_s.len()
+    if n_ts < 8 { return false }
 
-    let site_used: Vec<bool> = Vec.with_capacity<bool>(sites.len())
-    for _ in 0..sites.len() { site_used.push(false) }
+    let site_used: Vec<bool> = Vec.with_capacity<bool>(n_ts)
+    for _ in 0..n_ts { site_used.push(false) }
     let t_key: Vec<u64> = []
     let t_meta: Vec<u64> = []
     let t_consts: Vec<Instr> = []
-
     let helpers_added: u32 = 0
 
-    // Pass A: High-ROI file-hash specialized helpers (k >= 8, bake c0 >= 3B into helper -> saves 4..9 B/site!)
-    let sh_keys: Vec<u64> = Vec.with_capacity<u64>(sites.len())
-    for i in 0..sites.len() { sh_keys.push(sites[i].spec_hash) }
-    let sh_ord = sort_indices_asc_u64(sh_keys)
+    // Pass A: High-ROI file-hash specialized helpers
+    let sh_ord = sort_indices_asc_u64(ts_sh)
     let bs: u64 = 0
     while bs < sh_ord.len() && helpers_added < 16 {
-        let h = sites[sh_ord[bs].to_u64()].spec_hash
+        let h = ts_sh[sh_ord[bs].to_u64()]
         let be = bs + 1
-        while be < sh_ord.len() && sites[sh_ord[be].to_u64()].spec_hash == h { be += 1 }
+        while be < sh_ord.len() && ts_sh[sh_ord[be].to_u64()] == h { be += 1 }
         if be - bs >= 8 {
             let local_vis: Vec<bool> = Vec.with_capacity<bool>(be - bs)
             for _ in 0..(be - bs) { local_vis.push(false) }
@@ -1234,55 +869,58 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                 if local_vis[p] || helpers_added >= 16 { continue }
                 local_vis[p] = true
                 let ri = sh_ord[bs + p].to_u64()
-                let rep = sites[ri]
-                if rep.n_consts == 0 || dae_const_size(rep.c0) < 3 { continue }
+                let rm = ts_meta[ri]
+                let r_nc = (rm >> 8) & 0xFu32
+                if r_nc == 0 || dae_const_size(ts_c0[ri]) < 3 { continue }
+                let r_tidx = (ts_e_t[ri] & 0xFFFF_FFFFu64).to_u32()
                 let grp: Vec<u64> = [ri]
                 for q in (p + 1)..(be - bs) {
                     if local_vis[q] { continue }
                     let ci = sh_ord[bs + q].to_u64()
-                    if trap_site_spec_eq(rep, sites[ci]) {
+                    if ts_meta[ci] == rm && (ts_e_t[ci] & 0xFFFF_FFFFu64).to_u32() == r_tidx && ts_c0[ci] == ts_c0[ri] {
                         local_vis[q] = true
                         grp.push(ci)
                     }
                 }
                 let k = grp.len()
-                let c0_sz = dae_const_size(rep.c0)
+                let c0_sz = dae_const_size(ts_c0[ri])
                 let helper_idx = num_imp + m.funcs.len().to_u32()
                 let hcall_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
-                let tcall_sz = 1u64 + leb_u32_size(rep.trap_idx).to_u64()
-                let old_per = if rep.is_if { 4u64 + c0_sz + tcall_sz } else { 1u64 + c0_sz + tcall_sz }
-                let new_per = if rep.is_if { hcall_sz } else { 1u64 + hcall_sz }
-                let h_cost = if rep.is_if { 16u64 + c0_sz } else { 10u64 + c0_sz }
+                let tcall_sz = 1u64 + leb_u32_size(r_tidx).to_u64()
+                let r_is_if = (rm & (1u32 << 12)) != 0
+                let old_per = if r_is_if { 4u64 + c0_sz + tcall_sz } else { 1u64 + c0_sz + tcall_sz }
+                let new_per = if r_is_if { hcall_sz } else { 1u64 + hcall_sz }
+                let h_cost = if r_is_if { 16u64 + c0_sz } else { 10u64 + c0_sz }
                 if k >= 8 && old_per > new_per && k * (old_per - new_per) > h_cost + 48 {
-                    // Build specialized helper!
                     let h_params: Vec<ValType> = []
                     let h_code: Vec<Instr> = []
-                    if rep.is_if {
+                    let vt1 = outline_vt_from_code(rm & 3u32)
+                    if r_is_if {
                         h_params.push(ValType.I32)
-                        if rep.n_consts == 2 { h_params.push(rep.vt1) }
-                        h_code.push(Instr.LocalGet { idx: 0 })
-                        h_code.push(Instr.If { bt: BlockType.Empty })
-                        h_code.push(rep.c0)
-                        if rep.n_consts == 2 { h_code.push(Instr.LocalGet { idx: 1 }) }
-                        h_code.push(Instr.Call { func_idx: rep.trap_idx })
-                        h_code.push(Instr.Unreachable)
-                        h_code.push(Instr.End)
-                        h_code.push(Instr.End)
+                        if r_nc == 2 { h_params.push(vt1) }
+                        push_lget(mut h_code, 0)
+                        push_ctrl(mut h_code, 2u32)
+                        h_code.push(ts_c0[ri])
+                        if r_nc == 2 { push_lget(mut h_code, 1) }
+                        push_call(mut h_code, r_tidx)
+                        push_unreach(mut h_code)
+                        push_ctrl(mut h_code, 4u32)
+                        push_ctrl(mut h_code, 4u32)
                     } else {
-                        h_params.push(rep.vt1)
-                        h_code.push(rep.c0)
-                        h_code.push(Instr.LocalGet { idx: 0 })
-                        h_code.push(Instr.Call { func_idx: rep.trap_idx })
-                        h_code.push(Instr.Unreachable)
-                        h_code.push(Instr.End)
+                        h_params.push(vt1)
+                        h_code.push(ts_c0[ri])
+                        push_lget(mut h_code, 0)
+                        push_call(mut h_code, r_tidx)
+                        push_unreach(mut h_code)
+                        push_ctrl(mut h_code, 4u32)
                     }
                     push_outlined_helper(mut m, move h_params, [], move h_code)
                     for gi in 0..k {
                         let si = grp[gi]
                         site_used[si] = true
-                        let s = sites[si]
-                        let fl: u32 = (if s.n_consts >= 2 { 4u32 } else { 0u32 }) | (if !s.is_if { 8u32 } else { 0u32 })
-                        push_flat_site(mut t_key, mut t_meta, mut t_consts, s.func_di.to_u64(), s.start, s.end, helper_idx, fl, s.c0, s.c1)
+                        let sm = ts_meta[si]
+                        let fl: u32 = (if ((sm >> 8) & 0xFu32) >= 2 { 4u32 } else { 0u32 }) | (if (sm & (1u32 << 12)) == 0 { 8u32 } else { 0u32 })
+                        push_flat_site(mut t_key, mut t_meta, mut t_consts, ts_fi_s[si] >> 32, (ts_fi_s[si] & 0xFFFF_FFFFu64).to_u32(), (ts_e_t[si] >> 32).to_u32(), helper_idx, fl, ts_c0[si], ts_c1[si])
                     }
                     helpers_added += 1
                 }
@@ -1291,14 +929,13 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
         bs = be
     }
 
-    // Pass B: Generic `If(Empty) { <0..2 consts>; Call $trap; Unreachable } End` helpers
-    // ONE helper per `(trap_idx, const_types)` serves hundreds/thousands of remaining sites!
+    // Pass B: Generic If(Empty) trap helpers
     let rem_indices: Vec<u64> = []
     let gh_keys: Vec<u64> = []
-    for i in 0..sites.len() {
-        if !site_used[i] && sites[i].is_if {
+    for i in 0..n_ts {
+        if !site_used[i] && (ts_meta[i] & (1u32 << 12)) != 0 {
             rem_indices.push(i)
-            gh_keys.push(sites[i].gen_hash)
+            gh_keys.push(ts_gh[i])
         }
     }
     if rem_indices.len() >= 8 {
@@ -1315,12 +952,13 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                     if local_vis[p] || helpers_added >= 32 { continue }
                     local_vis[p] = true
                     let ri = rem_indices[gh_ord[gs + p].to_u64()]
-                    let rep = sites[ri]
+                    let rm = ts_meta[ri]
+                    let r_tidx = (ts_e_t[ri] & 0xFFFF_FFFFu64).to_u32()
                     let grp: Vec<u64> = [ri]
                     for q in (p + 1)..(ge - gs) {
                         if local_vis[q] { continue }
                         let ci = rem_indices[gh_ord[gs + q].to_u64()]
-                        if trap_site_gen_eq(rep, sites[ci]) {
+                        if ts_meta[ci] == rm && (ts_e_t[ci] & 0xFFFF_FFFFu64).to_u32() == r_tidx {
                             local_vis[q] = true
                             grp.push(ci)
                         }
@@ -1328,27 +966,29 @@ priv fn run_trap_guard_outline(mut m: Module) -> bool {
                     let k = grp.len()
                     let helper_idx = num_imp + m.funcs.len().to_u32()
                     let hcall_sz = 1u64 + leb_u32_size(helper_idx).to_u64()
-                    let tcall_sz = 1u64 + leb_u32_size(rep.trap_idx).to_u64()
+                    let tcall_sz = 1u64 + leb_u32_size(r_tidx).to_u64()
                     let old_per = 4u64 + tcall_sz
-                    let new_per = hcall_sz
-                    if k >= 8 && old_per > new_per && k * (old_per - new_per) > 36 {
+                    if k >= 8 && old_per > hcall_sz && k * (old_per - hcall_sz) > 36 {
+                        let r_nc = (rm >> 8) & 0xFu32
                         let h_params: Vec<ValType> = [ValType.I32]
-                        if rep.n_consts >= 1 { h_params.push(rep.vt0) }
-                        if rep.n_consts >= 2 { h_params.push(rep.vt1) }
-                        let h_code: Vec<Instr> = [Instr.LocalGet { idx: 0 }, Instr.If { bt: BlockType.Empty }]
-                        if rep.n_consts >= 1 { h_code.push(Instr.LocalGet { idx: 1 }) }
-                        if rep.n_consts >= 2 { h_code.push(Instr.LocalGet { idx: 2 }) }
-                        h_code.push(Instr.Call { func_idx: rep.trap_idx })
-                        h_code.push(Instr.Unreachable)
-                        h_code.push(Instr.End)
-                        h_code.push(Instr.End)
+                        if r_nc >= 1 { h_params.push(outline_vt_from_code((rm >> 4) & 3u32)) }
+                        if r_nc >= 2 { h_params.push(outline_vt_from_code(rm & 3u32)) }
+                        let h_code: Vec<Instr> = []
+                        push_lget(mut h_code, 0)
+                        push_ctrl(mut h_code, 2u32)
+                        if r_nc >= 1 { push_lget(mut h_code, 1) }
+                        if r_nc >= 2 { push_lget(mut h_code, 2) }
+                        push_call(mut h_code, r_tidx)
+                        push_unreach(mut h_code)
+                        push_ctrl(mut h_code, 4u32)
+                        push_ctrl(mut h_code, 4u32)
                         push_outlined_helper(mut m, move h_params, [], move h_code)
                         for gi in 0..k {
                             let si = grp[gi]
                             site_used[si] = true
-                            let s = sites[si]
-                            let fl: u32 = (if s.n_consts >= 1 { 2u32 } else { 0u32 }) | (if s.n_consts >= 2 { 4u32 } else { 0u32 })
-                            push_flat_site(mut t_key, mut t_meta, mut t_consts, s.func_di.to_u64(), s.start, s.end, helper_idx, fl, s.c0, s.c1)
+                            let snc = (ts_meta[si] >> 8) & 0xFu32
+                            let fl: u32 = (if snc >= 1 { 2u32 } else { 0u32 }) | (if snc >= 2 { 4u32 } else { 0u32 })
+                            push_flat_site(mut t_key, mut t_meta, mut t_consts, ts_fi_s[si] >> 32, (ts_fi_s[si] & 0xFFFF_FFFFu64).to_u32(), (ts_e_t[si] >> 32).to_u32(), helper_idx, fl, ts_c0[si], ts_c1[si])
                         }
                         helpers_added += 1
                     }
@@ -1892,9 +1532,9 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
         let rp0 = occ_pc[0].to_u64()
         for off in 0..blen {
             if n_cparams >= 1 && off == diff_off0 {
-                h_code.push(Instr.LocalGet { idx: rep_locs.len().to_u32() })
+                push_lget(mut h_code, rep_locs.len().to_u32())
             } else if n_cparams >= 2 && off == diff_off1 {
-                h_code.push(Instr.LocalGet { idx: rep_locs.len().to_u32() + 1 })
+                push_lget(mut h_code, rep_locs.len().to_u32() + 1)
             } else {
                 let op = rc0[rp0 + off]
                 if op is Instr.LocalGet { idx } {
@@ -1902,13 +1542,13 @@ priv fn run_sa_lcp_mode(mut m: Module) -> bool {
                     for li in 0..rep_locs.len() {
                         if rep_locs[li] == idx { slot = li.to_u32(); break }
                     }
-                    h_code.push(Instr.LocalGet { idx: slot })
+                    push_lget(mut h_code, slot)
                 } else {
                     h_code.push(op)
                 }
             }
         }
-        h_code.push(Instr.End)
+        push_ctrl(mut h_code, 4u32)
         push_outlined_helper(mut m, move param_vts, move res_vts, move h_code)
 
         for gi in 0..k {

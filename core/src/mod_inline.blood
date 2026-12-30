@@ -34,26 +34,9 @@ priv struct CalleeInfo {
     n_locals: u32
 }
 
-// Per-parameter substitution mode at a specific inline call site:
-//   0 = STACK (pop off stack into fresh caller local via LocalSet)
-//   1 = DEAD  (pure arg deleted at call site, param never read/written in callee)
-//   2 = SUBST (single LocalGet or Const deleted at call site, substituted for every LocalGet(p))
-@derive(Copy)
-priv struct ParamSub {
-    mode: u8
-    op: Instr
-}
-
-priv struct InlineSite {
-    call_pc: u64
-    callee_di: u64
-    in_loop: bool
-    subs: Vec<ParamSub>
-}
-
-// Detect cold noreturn/panic trap functions (no Return, body ends directly in Unreachable).
-// Cold panic handlers should NEVER be inlined into hot loops, AND calls to them inside
-// normal helpers should NOT disqualify those helpers from being treated as effective leaves!
+// Per-parameter substitution mode stored in flat `sub_mode: Vec<u8>` + `sub_op: Vec<Instr>`
+// (eliminates `Vec<ParamSub>` and nested `Vec<InlineSite>` drop glue!):
+//   0 = STACK, 1 = DEAD, 2 = SUBST
 priv fn compute_trap_funcs(m: Module) -> Vec<bool> {
     let n = m.funcs.len()
     let is_trap: Vec<bool> = Vec.with_capacity<bool>(n)
@@ -493,9 +476,9 @@ priv fn local_modified_in_range(code: Vec<Instr>, from: u64, to: u64, cloc: u32)
     false
 }
 
-// Plan per-parameter zero-overhead substitutions at `call_pc` in `caller_code`.
-// Only commits deletions into `delete_mask` when `est_locals + added_locals <= max_caller_locals`.
-priv fn plan_param_subs(
+// Plan per-parameter zero-overhead substitutions at `call_pc`, appending directly into flat
+// `sub_mode` / `sub_op` buffers on accept. Returns `Some((sub_base, stack_params_needed))`.
+priv fn plan_param_subs_flat(
     caller_code: Vec<Instr>,
     call_pc: u64,
     min_safe_pc: u64,
@@ -505,19 +488,20 @@ priv fn plan_param_subs(
     est_locals: u64,
     max_caller_locals: u64,
     mut delete_mask: Vec<bool>,
-) -> Option<(Vec<ParamSub>, u32)> {
+    mut sub_mode: Vec<u8>,
+    mut sub_op: Vec<Instr>,
+) -> Option<(u64, u32)> {
     let n_params = info.n_params
-    let subs: Vec<ParamSub> = Vec.with_capacity<ParamSub>(n_params.to_u64())
-    for _ in 0..n_params {
-        subs.push(ParamSub { mode: 0, op: Instr.Nop })
-    }
+    let base = sub_mode.len()
     if n_params == 0 || info.direct_stack_params {
         if est_locals + info.n_locals.to_u64() <= max_caller_locals {
-            return .Some((move subs, 0))
+            for _ in 0..n_params { sub_mode.push(0u8); sub_op.push(Instr.Nop) }
+            return .Some((base, 0))
         }
         return .None
     }
 
+    for _ in 0..n_params { sub_mode.push(0u8); sub_op.push(Instr.Nop) }
     let (p_reads, p_writes) = callee_param_rw(callee, n_params)
     let spans = find_call_arg_spans_partial(caller_code, call_pc, n_params, m)
     let stack_params_needed: u32 = 0
@@ -526,28 +510,24 @@ priv fn plan_param_subs(
         let sp = spans[p]
         let can_edit = sp.start != NO_SPAN && sp.start >= min_safe_pc
         if can_edit {
-            let clean = for k in sp.start..sp.end {
-                if delete_mask[k] { break false }
-            } else {
-                true
-            }
+            let clean = for k in sp.start..sp.end { if delete_mask[k] { break false } } else { true }
             if clean && !p_writes[p] {
                 if p_reads[p] == 0 && sp.is_pure {
-                    subs[p] = ParamSub { mode: 1, op: Instr.Nop }
+                    sub_mode[base + p] = 1u8
                     continue
                 }
                 if sp.end == sp.start + 1 {
                     let arg_op = caller_code[sp.start]
                     if arg_op is Instr.LocalGet { idx: cloc } {
                         if !local_modified_in_range(caller_code, sp.end, call_pc, cloc) {
-                            subs[p] = ParamSub { mode: 2, op: arg_op }
+                            sub_mode[base + p] = 2u8; sub_op[base + p] = arg_op
                             continue
                         }
                     } else if span_single_const(caller_code, sp) is .Some(cop) {
                         let c_sz = dae_const_size(cop)
                         let r = p_reads[p].to_u64()
                         if r * c_sz <= c_sz + 2 + r * 2 {
-                            subs[p] = ParamSub { mode: 2, op: cop }
+                            sub_mode[base + p] = 2u8; sub_op[base + p] = cop
                             continue
                         }
                     }
@@ -558,20 +538,21 @@ priv fn plan_param_subs(
     }
 
     if est_locals + stack_params_needed.to_u64() + info.n_locals.to_u64() > max_caller_locals {
+        while sub_mode.len() > base {
+            let _ = sub_mode.pop() catch { NotFound {} => 0u8 }
+            let _ = sub_op.pop() catch { NotFound {} => Instr.Nop }
+        }
         return .None
     }
 
-    // Commit deletions ONLY after accepting the inline site!
     for p in 0..n_params.to_u64() {
-        if subs[p].mode == 1 || subs[p].mode == 2 {
+        let sm = sub_mode[base + p]
+        if sm == 1u8 || sm == 2u8 {
             let sp = spans[p]
-            for k in sp.start..sp.end {
-                delete_mask[k] = true
-            }
+            for k in sp.start..sp.end { delete_mask[k] = true }
         }
     }
-
-    .Some((move subs, stack_params_needed))
+    .Some((base, stack_params_needed))
 }
 
 // Scratch local pool reused across sequential non-overlapping inline sites in the same caller!
@@ -610,7 +591,9 @@ priv fn inline_call_into_buf(
     info: CalleeInfo,
     in_loop: bool,
     fresh_cap: u64,
-    subs: Vec<ParamSub>,
+    sub_base: u64,
+    sub_mode: Vec<u8>,
+    sub_op: Vec<Instr>,
     mut sp: ScratchPool,
     mut caller_locals: Vec<ValType>,
     caller_n_params: u32,
@@ -634,34 +617,25 @@ priv fn inline_call_into_buf(
     let used_in_site: Vec<bool> = Vec.with_capacity<bool>(sp.pool.len() + 8)
     for _ in 0..sp.pool.len() { used_in_site.push(false) }
 
-    // Allocate/reuse caller scratch locals ONLY for non-substituted (mode == 0) params!
     let start_pc: u64 = 0
     if info.direct_stack_params {
         start_pc = n_params.to_u64()
     } else if n_params > 0 {
         for p in 0..n_params {
-            if subs[p.to_u64()].mode == 0 {
+            if sub_mode[sub_base + p.to_u64()] == 0u8 {
                 let (idx, _) = scratch_alloc(mut sp, mut used_in_site, callee_params[p.to_u64()], caller_n_params, mut caller_locals)
                 loc_map[p.to_u64()] = idx
             }
         }
-        // Pop remaining stacked arguments in reverse order
         let p = n_params
         while p > 0 {
             p -= 1
-            if subs[p.to_u64()].mode == 0 {
-                out_code.push(Instr.LocalSet { idx: loc_map[p.to_u64()] })
+            if sub_mode[sub_base + p.to_u64()] == 0u8 {
+                push_lset(mut out_code, loc_map[p.to_u64()])
             }
         }
     }
 
-    // Allocate/reuse caller scratch locals for referenced callee non-param locals.
-    // Soundness:
-    //   - Inside a loop (`in_loop`): reuse from ScratchPool and zero-init if `!def_init[li]`.
-    //   - Outside any loop (`!in_loop`): Wasm guarantees fresh non-param locals start at 0,
-    //     and RLE local headers cost 0 extra bytes for same-type locals! So when `!def_init[li]`
-    //     and local count stays in 1-byte LEB128 (`< 120`), allocate a fresh local directly
-    //     instead of reusing a dirty scratch local + emitting a 4-byte `0; local.set`!
     if n_locals > 0 {
         let used = callee_locals_referenced(callee, n_params)
         let def_init = callee_locals_definitely_init(callee, n_params)
@@ -670,10 +644,7 @@ priv fn inline_call_into_buf(
                 let vt = callee.locals[li]
                 if !in_loop && !def_init[li] && caller_n_params.to_u64() + caller_locals.len() < fresh_cap {
                     let fresh_idx = caller_n_params + caller_locals.len().to_u32()
-                    caller_locals.push(vt)
-                    sp.pool.push(fresh_idx)
-                    sp.types.push(vt)
-                    used_in_site.push(true)
+                    caller_locals.push(vt); sp.pool.push(fresh_idx); sp.types.push(vt); used_in_site.push(true)
                     loc_map[n_params.to_u64() + li] = fresh_idx
                 } else {
                     let (new_idx, reused) = scratch_alloc(mut sp, mut used_in_site, vt, caller_n_params, mut caller_locals)
@@ -681,30 +652,21 @@ priv fn inline_call_into_buf(
                     if (in_loop || reused) && !def_init[li] {
                         let z = zero_const_for_valtype(vt, mut caller_v128)
                         out_code.push(z)
-                        out_code.push(Instr.LocalSet { idx: new_idx })
+                        push_lset(mut out_code, new_idx)
                     }
                 }
             }
         }
     }
 
-    // Copy aux tables from callee into caller with base offsets
     let bt_base = caller_br_tables.len().to_u32()
-    for i in 0..callee.br_tables.len() {
-        caller_br_tables.push(callee.br_tables[i].clone())
-    }
+    for i in 0..callee.br_tables.len() { caller_br_tables.push(callee.br_tables[i].clone()) }
     let v128_base = caller_v128.len().to_u32()
-    for i in 0..callee.v128_consts.len() {
-        caller_v128.push(callee.v128_consts[i])
-    }
+    for i in 0..callee.v128_consts.len() { caller_v128.push(callee.v128_consts[i]) }
     let sm_base = caller_simd_mem.len().to_u32()
-    for i in 0..callee.simd_mem.len() {
-        caller_simd_mem.push(callee.simd_mem[i])
-    }
+    for i in 0..callee.simd_mem.len() { caller_simd_mem.push(callee.simd_mem[i]) }
     let st_base = caller_select_types.len().to_u32()
-    for i in 0..callee.select_types.len() {
-        caller_select_types.push(callee.select_types[i].clone())
-    }
+    for i in 0..callee.select_types.len() { caller_select_types.push(callee.select_types[i].clone()) }
 
     if info.needs_wrapper {
         let wbt = wrapper_blocktype_for_results(mut m, move callee_results)
@@ -716,59 +678,29 @@ priv fn inline_call_into_buf(
     for pc in start_pc..body_end {
         let op = callee.code[pc]
         match op {
-            Instr.Block { .. } => {
-                depth += 1
-                out_code.push(op)
-            }
-            Instr.Loop { .. } => {
-                depth += 1
-                out_code.push(op)
-            }
-            Instr.If { .. } => {
-                depth += 1
-                out_code.push(op)
-            }
-            Instr.End => {
-                if depth > 0 { depth -= 1 }
-                out_code.push(op)
-            }
-            Instr.Return => {
-                out_code.push(Instr.Br { depth })
-            }
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => { depth += 1; out_code.push(op) }
+            Instr.End => { if depth > 0 { depth -= 1 }; out_code.push(op) }
+            Instr.Return => out_code.push(Instr.Br { depth })
             Instr.LocalGet { idx } => {
-                if idx < n_params && !info.direct_stack_params && subs[idx.to_u64()].mode == 2 {
-                    out_code.push(subs[idx.to_u64()].op)
+                if idx < n_params && !info.direct_stack_params && sub_mode[sub_base + idx.to_u64()] == 2u8 {
+                    out_code.push(sub_op[sub_base + idx.to_u64()])
                 } else {
-                    out_code.push(Instr.LocalGet { idx: loc_map[idx.to_u64()] })
+                    push_lget(mut out_code, loc_map[idx.to_u64()])
                 }
             }
-            Instr.LocalSet { idx } => {
-                out_code.push(Instr.LocalSet { idx: loc_map[idx.to_u64()] })
-            }
-            Instr.LocalTee { idx } => {
-                out_code.push(Instr.LocalTee { idx: loc_map[idx.to_u64()] })
-            }
-            Instr.BrTable { table_idx, default_depth } => {
-                out_code.push(Instr.BrTable { table_idx: bt_base + table_idx, default_depth })
-            }
-            Instr.SimdConst { sub, idx } => {
-                out_code.push(Instr.SimdConst { sub, idx: v128_base + idx })
-            }
-            Instr.SimdMem { sub, aux_idx } => {
-                out_code.push(Instr.SimdMem { sub, aux_idx: sm_base + aux_idx })
-            }
-            Instr.SimdMemLane { sub, aux_idx } => {
-                out_code.push(Instr.SimdMemLane { sub, aux_idx: sm_base + aux_idx })
-            }
-            Instr.SelectTyped { idx } => {
-                out_code.push(Instr.SelectTyped { idx: st_base + idx })
-            }
+            Instr.LocalSet { idx } => push_lset(mut out_code, loc_map[idx.to_u64()])
+            Instr.LocalTee { idx } => push_ltee(mut out_code, loc_map[idx.to_u64()])
+            Instr.BrTable { table_idx, default_depth } => out_code.push(Instr.BrTable { table_idx: bt_base + table_idx, default_depth })
+            Instr.SimdConst { sub, idx } => out_code.push(Instr.SimdConst { sub, idx: v128_base + idx })
+            Instr.SimdMem { sub, aux_idx } => out_code.push(Instr.SimdMem { sub, aux_idx: sm_base + aux_idx })
+            Instr.SimdMemLane { sub, aux_idx } => out_code.push(Instr.SimdMemLane { sub, aux_idx: sm_base + aux_idx })
+            Instr.SelectTyped { idx } => out_code.push(Instr.SelectTyped { idx: st_base + idx })
             _ => out_code.push(op)
         }
     }
 
     if info.needs_wrapper {
-        out_code.push(Instr.End)
+        push_ctrl(mut out_code, 4u32)
     }
 }
 
@@ -918,7 +850,11 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
             // only by `max(site_scratch)` rather than `sum(site_scratch)`!
             let delete_mask: Vec<bool> = Vec.with_capacity<bool>(clen)
             for _ in 0..clen { delete_mask.push(false) }
-            let sites: Vec<InlineSite> = []
+            let site_pc: Vec<u64> = []
+            let site_cdi_lp: Vec<u64> = [] // (in_loop << 32) | cdi
+            let site_sub_base: Vec<u64> = []
+            let sub_mode: Vec<u8> = []
+            let sub_op: Vec<Instr> = []
             let block_is_loop: Vec<bool> = []
             let loop_depth: u32 = 0
             let min_safe_pc: u64 = 0
@@ -998,7 +934,7 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                                         }
                                     }
                                     if size_ok && est_code_len + info.instr_count <= max_caller_code {
-                                        if plan_param_subs(
+                                        if plan_param_subs_flat(
                                             caller_code,
                                             pc,
                                             min_safe_pc,
@@ -1008,17 +944,16 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                                             base_locals,
                                             site_local_cap,
                                             mut delete_mask,
-                                        ) is .Some((subs, stack_params)) {
+                                            mut sub_mode,
+                                            mut sub_op,
+                                        ) is .Some((sbase, stack_params)) {
                                             let site_need = stack_params.to_u64() + info.n_locals.to_u64()
                                             if site_need > peak_scratch { peak_scratch = site_need }
                                             est_code_len += info.instr_count
                                             cur_caller_jit.code_ops = cur_caller_jit.code_ops + info.instr_count.to_u32()
-                                            sites.push(InlineSite {
-                                                call_pc: pc
-                                                callee_di: cdi
-                                                in_loop: loop_depth > 0
-                                                subs: move subs
-                                            })
+                                            site_pc.push(pc)
+                                            site_cdi_lp.push(((if loop_depth > 0 { 1u64 } else { 0u64 }) << 32) | cdi)
+                                            site_sub_base.push(sbase)
                                             min_safe_pc = pc + 1
                                         }
                                     }
@@ -1030,7 +965,7 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                 }
             }
 
-            if sites.is_empty() {
+            if site_pc.is_empty() {
                 continue
             }
 
@@ -1050,10 +985,9 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                 if delete_mask[pc] {
                     continue
                 }
-                if site_i < sites.len() && sites[site_i].call_pc == pc {
-                    let cdi = sites[site_i].callee_di
-                    let in_lp = sites[site_i].in_loop
-                    let subs = sites[site_i].subs.clone()
+                if site_i < site_pc.len() && site_pc[site_i] == pc {
+                    let cdi = site_cdi_lp[site_i] & 0xFFFF_FFFFu64
+                    let in_lp = (site_cdi_lp[site_i] >> 32) != 0u64
                     let info = infos[cdi]
                     let callee = clone_func_body(m.funcs[cdi])
                     let fresh_cap: u64 = if level == OptLevel.Os || level == OptLevel.Oz { 120 } else { 0 }
@@ -1063,7 +997,9 @@ pub fn pass_inlining_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> boo
                         info,
                         in_lp,
                         fresh_cap,
-                        subs,
+                        site_sub_base[site_i],
+                        sub_mode,
+                        sub_op,
                         mut sp,
                         mut new_locals,
                         caller_n_params,

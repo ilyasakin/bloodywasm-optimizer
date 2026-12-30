@@ -240,9 +240,6 @@ priv fn push_pgo_func(mut m: Module, type_idx: u32, move locals: Vec<ValType>, m
     fidx
 }
 
-priv fn push_gget(mut code: Vec<Instr>, idx: u32) { code.push(Instr.GlobalGet { idx }) }
-priv fn push_gset(mut code: Vec<Instr>, idx: u32) { code.push(Instr.GlobalSet { idx }) }
-
 priv fn push_icp_slot_update(mut code: Vec<Instr>, g_slot: u32, g_hits: u32, is_top1: bool) {
     push_gget(mut code, g_hits)
     push_ltee(mut code, 1)

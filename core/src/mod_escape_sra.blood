@@ -13,33 +13,30 @@ namespace bloodywasm_opt
 // every field directly into Wasm local registers, and deletes BOTH heap calls!
 // ============================================================================
 
-@derive(Copy)
-priv struct SraSlot {
-    off: u32
-    width: u32
-    vt: ValType
-    local_idx: u32
-    def_written: bool
+priv fn sra_vt_code(vt: ValType) -> u64 {
+    match vt { ValType.I32 => 0, ValType.I64 => 1, ValType.F32 => 2, _ => 3 }
+}
+
+priv fn sra_vt_from_code(c: u64) -> ValType {
+    if c == 0 { ValType.I32 } else if c == 1 { ValType.I64 } else if c == 2 { ValType.F32 } else { ValType.F64 }
 }
 
 priv fn sra_load_spec(op: Instr) -> Option<(ValType, u32, u32)> {
-    match op {
-        Instr.I32Load { offset, .. } => .Some((ValType.I32, offset, 4))
-        Instr.I64Load { offset, .. } => .Some((ValType.I64, offset, 8))
-        Instr.F32Load { offset, .. } => .Some((ValType.F32, offset, 4))
-        Instr.F64Load { offset, .. } => .Some((ValType.F64, offset, 8))
-        _ => .None
+    let (mb, _, offset) = memarg_opcode_info(op)
+    if mb >= 0x28u8 && mb <= 0x2Bu8 {
+        let d = (mb - 0x28u8).to_u64()
+        return .Some((sra_vt_from_code(d), offset, if d == 0 || d == 2 { 4 } else { 8 }))
     }
+    .None
 }
 
 priv fn sra_store_spec(op: Instr) -> Option<(ValType, u32, u32)> {
-    match op {
-        Instr.I32Store { offset, .. } => .Some((ValType.I32, offset, 4))
-        Instr.I64Store { offset, .. } => .Some((ValType.I64, offset, 8))
-        Instr.F32Store { offset, .. } => .Some((ValType.F32, offset, 4))
-        Instr.F64Store { offset, .. } => .Some((ValType.F64, offset, 8))
-        _ => .None
+    let (mb, _, offset) = memarg_opcode_info(op)
+    if mb >= 0x36u8 && mb <= 0x39u8 {
+        let d = (mb - 0x36u8).to_u64()
+        return .Some((sra_vt_from_code(d), offset, if d == 0 || d == 2 { 4 } else { 8 }))
     }
+    .None
 }
 
 priv fn sra_zero_op(vt: ValType) -> Instr {
@@ -147,26 +144,32 @@ priv fn identify_alloc_free(m: Module) -> (Vec<u8>, Vec<u8>) {
     (move alloc_k, move free_k)
 }
 
-priv fn sra_find_or_add_slot(mut slots: Vec<SraSlot>, off: u32, width: u32, vt: ValType, is_write: bool, zero_filled: bool) -> Option<u64> {
+// Flat slot storage (eliminates Vec<SraSlot> monomorphization!):
+//   sl_ow[i] = (off << 32) | width
+//   sl_ml[i] = (vt_code << 36) | (def_written << 32) | local_idx
+priv fn sra_find_or_add_slot(mut sl_ow: Vec<u64>, mut sl_ml: Vec<u64>, off: u32, width: u32, vt: ValType, is_write: bool, zero_filled: bool) -> Option<u64> {
     let a0 = off.to_u64()
     let a1 = a0 + width.to_u64()
-    for i in 0..slots.len() {
-        let s = slots[i]
-        if s.off == off && s.width == width && s.vt == vt {
-            if is_write { slots[i].def_written = true }
-            else if !s.def_written && !zero_filled { return .None }
+    let vc = sra_vt_code(vt)
+    for i in 0..sl_ow.len() {
+        let s_off = (sl_ow[i] >> 32).to_u32()
+        let s_w = (sl_ow[i] & 0xFFFF_FFFFu64).to_u32()
+        let s_vc = (sl_ml[i] >> 36) & 3u64
+        if s_off == off && s_w == width && s_vc == vc {
+            let dw = ((sl_ml[i] >> 32) & 1u64) != 0
+            if is_write { sl_ml[i] = sl_ml[i] | (1u64 << 32) }
+            else if !dw && !zero_filled { return .None }
             return .Some(i)
         }
-        let b0 = s.off.to_u64()
-        let b1 = b0 + s.width.to_u64()
-        if a0 < b1 && b0 < a1 {
-            return .None // Overlapping mixed-width access -> bail out soundly!
-        }
+        let b0 = s_off.to_u64()
+        let b1 = b0 + s_w.to_u64()
+        if a0 < b1 && b0 < a1 { return .None }
     }
-    if slots.len() >= 8 { return .None }
+    if sl_ow.len() >= 8 { return .None }
     if !is_write && !zero_filled { return .None }
-    let idx = slots.len()
-    slots.push(SraSlot { off, width, vt, local_idx: NO_INDEX, def_written: is_write })
+    let idx = sl_ow.len()
+    sl_ow.push((off.to_u64() << 32) | width.to_u64())
+    sl_ml.push((vc << 36) | ((if is_write { 1u64 } else { 0u64 }) << 32) | NO_INDEX.to_u64())
     .Some(idx)
 }
 
@@ -231,7 +234,8 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
             if used_before { pc += 1; continue }
 
             // Walk forward in straight-line basic region from `pc + 2` until matching `free(p_loc[, K])`
-            let slots: Vec<SraSlot> = []
+            let sl_ow: Vec<u64> = []
+            let sl_ml: Vec<u64> = []
             let load_pcs: Vec<u64> = []
             let load_slots: Vec<u64> = []
             let store_get_pcs: Vec<u64> = []
@@ -292,7 +296,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                         }
                     }
                     // Check 3: `LocalGet p; I32Const 0; I32Const K; MemoryFill`
-                    if q + 3 < clen && !zero_filled && slots.is_empty()
+                    if q + 3 < clen && !zero_filled && sl_ow.is_empty()
                         && f_code[q + 1] == (Instr.I32Const { v: 0 })
                         && f_code[q + 2] == (Instr.I32Const { v: alloc_size.to_i32() })
                         && (f_code[q + 3] is Instr.MemoryFill { .. })
@@ -307,7 +311,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                     if q + 1 < clen {
                         if sra_load_spec(f_code[q + 1]) is .Some((vt, off, w)) {
                             if off.to_u64() + w.to_u64() <= alloc_size {
-                                if sra_find_or_add_slot(mut slots, off, w, vt, false, zero_filled) is .Some(si) {
+                                if sra_find_or_add_slot(mut sl_ow, mut sl_ml, off, w, vt, false, zero_filled) is .Some(si) {
                                     load_pcs.push(q)
                                     load_slots.push(si)
                                     q += 2
@@ -327,7 +331,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                         if sop == (Instr.LocalGet { idx: p_loc }) { break }
                         if sra_store_spec(sop) is .Some((vt, off, w)) {
                             if stk_h == 2 && off.to_u64() + w.to_u64() <= alloc_size {
-                                if sra_find_or_add_slot(mut slots, off, w, vt, true, zero_filled) is .Some(si) {
+                                if sra_find_or_add_slot(mut sl_ow, mut sl_ml, off, w, vt, true, zero_filled) is .Some(si) {
                                     store_get_pcs.push(q)
                                     store_op_pcs.push(sq)
                                     store_slots.push(si)
@@ -365,24 +369,23 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
 
             // Commit SRA! Allocate 1 fresh local per slot & rewrite function cleanly
             let new_locals = m.funcs[fi].locals.clone()
-            for si in 0..slots.len() {
+            for si in 0..sl_ow.len() {
                 let lidx = n_params + new_locals.len().to_u32()
-                new_locals.push(slots[si].vt)
-                slots[si].local_idx = lidx
+                new_locals.push(sra_vt_from_code((sl_ml[si] >> 36) & 3u64))
+                sl_ml[si] = (sl_ml[si] & 0xFFFF_FFFF_0000_0000u64) | lidx.to_u64()
             }
 
-            let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + slots.len() * 2)
+            let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + sl_ow.len() * 2)
             let li: u64 = 0
             let sgi: u64 = 0
             let soi: u64 = 0
             let k: u64 = 0
             while k < clen {
                 if k == alloc_start {
-                    // Delete `const K [; const A]; call $alloc; local.set p` and zero-init if needed
                     if zero_filled {
-                        for si in 0..slots.len() {
-                            new_code.push(sra_zero_op(slots[si].vt))
-                            new_code.push(Instr.LocalSet { idx: slots[si].local_idx })
+                        for si in 0..sl_ow.len() {
+                            new_code.push(sra_zero_op(sra_vt_from_code((sl_ml[si] >> 36) & 3u64)))
+                            push_lset(mut new_code, (sl_ml[si] & 0xFFFF_FFFFu64).to_u32())
                         }
                     }
                     k = pc + 2
@@ -397,7 +400,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                     continue
                 }
                 if li < load_pcs.len() && k == load_pcs[li] {
-                    new_code.push(Instr.LocalGet { idx: slots[load_slots[li]].local_idx })
+                    push_lget(mut new_code, (sl_ml[load_slots[li]] & 0xFFFF_FFFFu64).to_u32())
                     li += 1
                     k += 2
                     continue
@@ -408,7 +411,7 @@ priv fn sra_optimize_func(mut m: Module, fi: u64, num_imp: u32, alloc_k: Vec<u8>
                     continue
                 }
                 if soi < store_op_pcs.len() && k == store_op_pcs[soi] {
-                    new_code.push(Instr.LocalSet { idx: slots[store_slots[soi]].local_idx })
+                    push_lset(mut new_code, (sl_ml[store_slots[soi]] & 0xFFFF_FFFFu64).to_u32())
                     soi += 1
                     k += 1
                     continue

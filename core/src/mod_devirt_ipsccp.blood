@@ -359,25 +359,25 @@ priv fn devirt_tables_pgo(mut m: Module, level: OptLevel, pgo: PgoProfile) -> bo
                                 } else {
                                     BlockType.Value { vt: ft.results[0] }
                                 }
-                                new_code.push(Instr.LocalSet { idx: tmp_idx })
+                                push_lset(mut new_code, tmp_idx)
                                 let pk = p_locs.len()
                                 while pk > 0 {
                                     pk -= 1
-                                    new_code.push(Instr.LocalSet { idx: p_locs[pk] })
+                                    push_lset(mut new_code, p_locs[pk])
                                 }
                                 emit_icp_branch(mut new_code, tmp_idx, slot0, tgt0, p_locs, if_bt)
                                 if tgt1 != NO_INDEX {
                                     emit_icp_branch(mut new_code, tmp_idx, slot1, tgt1, p_locs, if_bt)
                                     emit_icp_args(mut new_code, p_locs)
-                                    new_code.push(Instr.LocalGet { idx: tmp_idx })
+                                    push_lget(mut new_code, tmp_idx)
                                     new_code.push(op)
-                                    new_code.push(Instr.End)
+                                    push_ctrl(mut new_code, 4u32)
                                 } else {
                                     emit_icp_args(mut new_code, p_locs)
-                                    new_code.push(Instr.LocalGet { idx: tmp_idx })
+                                    push_lget(mut new_code, tmp_idx)
                                     new_code.push(op)
                                 }
-                                new_code.push(Instr.End)
+                                push_ctrl(mut new_code, 4u32)
                                 func_changed = true
                                 changed = true
                                 continue
@@ -419,7 +419,7 @@ priv fn emit_icp_branch(
     push_tag(mut out, 5)
     out.push(Instr.If { bt: if_bt })
     emit_icp_args(mut out, p_locs)
-    out.push(Instr.Call { func_idx: tgt })
+    push_call(mut out, tgt)
     push_ctrl(mut out, 3)
 }
 
@@ -448,24 +448,19 @@ priv fn rodata_read_le(m: Module, addr: u64, nbytes: u64) -> u64 {
 }
 
 priv fn try_fold_rodata_load(m: Module, base_v: i32, op: Instr, mem_bytes: u64) -> Option<Instr> {
-    // (kind: 1=i32, 2=i64, 3=f32, 4=f64; width: 1/2/4/8; signed: bool; offset: u32)
-    let (kind, width, signed, offset): (u32, u64, bool, u32) = match op {
-        Instr.I32Load { offset, .. } => (1, 4, false, offset)
-        Instr.I64Load { offset, .. } => (2, 8, false, offset)
-        Instr.F32Load { offset, .. } => (3, 4, false, offset)
-        Instr.F64Load { offset, .. } => (4, 8, false, offset)
-        Instr.I32Load8U { offset, .. } => (1, 1, false, offset)
-        Instr.I32Load8S { offset, .. } => (1, 1, true, offset)
-        Instr.I32Load16U { offset, .. } => (1, 2, false, offset)
-        Instr.I32Load16S { offset, .. } => (1, 2, true, offset)
-        Instr.I64Load8U { offset, .. } => (2, 1, false, offset)
-        Instr.I64Load8S { offset, .. } => (2, 1, true, offset)
-        Instr.I64Load16U { offset, .. } => (2, 2, false, offset)
-        Instr.I64Load16S { offset, .. } => (2, 2, true, offset)
-        Instr.I64Load32U { offset, .. } => (2, 4, false, offset)
-        Instr.I64Load32S { offset, .. } => (2, 4, true, offset)
-        _ => return .None
-    }
+    let (mb, _, offset) = memarg_opcode_info(op)
+    if mb < 0x28u8 || mb > 0x35u8 { return .None }
+    let d = (mb - 0x28u8).to_u32()
+    // d: 0=i32,1=i64,2=f32,3=f64,4=i32.8s,5=i32.8u,6=i32.16s,7=i32.16u,8=i64.8s,9=i64.8u,10=i64.16s,11=i64.16u,12=i64.32s,13=i64.32u
+    let kind: u32 = if d == 0 || (d >= 4 && d <= 7) { 1 }
+                    else if d == 1 || d >= 8 { 2 }
+                    else if d == 2 { 3 }
+                    else { 4 }
+    let width: u64 = if d == 4 || d == 5 || d == 8 || d == 9 { 1 }
+                     else if d == 6 || d == 7 || d == 10 || d == 11 { 2 }
+                     else if d == 1 || d == 3 { 8 }
+                     else { 4 }
+    let signed = d == 4 || d == 6 || d == 8 || d == 10 || d == 12
     let addr = base_v.to_u32().to_u64() + offset.to_u64()
     if addr + width > mem_bytes { return .None }
     let raw = rodata_read_le(m, addr, width)
@@ -553,32 +548,21 @@ priv fn fold_rodata_loads(mut m: Module) -> bool {
 // Part 3: IPSCCP (Constant-Return Value & Pure Constant-Function Propagation)
 // ============================================================================
 
-@derive(Copy)
-priv struct ConstRetInfo {
-    has_const_ret: bool
-    is_pure: bool
-    ret_op: Instr
-    n_params: u32
-}
-
 priv fn is_simple_scalar_const(op: Instr) -> bool {
     match op {
-        Instr.I32Const { .. } => true
-        Instr.I64Const { .. } => true
-        Instr.F32Const { .. } => true
-        Instr.F64Const { .. } => true
+        Instr.I32Const { .. } | Instr.I64Const { .. } | Instr.F32Const { .. } | Instr.F64Const { .. } => true
         _ => false
     }
 }
 
-priv fn analyze_const_return(m: Module, def_i: u64) -> ConstRetInfo {
-    let none_info = ConstRetInfo { has_const_ret: false, is_pure: false, ret_op: Instr.Nop, n_params: 0 }
+// Returns `(meta, ret_op)` where meta = `(has << 31) | (pure << 30) | n_params` (0 = none).
+priv fn analyze_const_return(m: Module, def_i: u64) -> (u32, Instr) {
     let f = m.funcs[def_i]
     let tidx = f.type_idx.to_u64()
-    if tidx >= m.types.len() { return none_info }
+    if tidx >= m.types.len() { return (0u32, Instr.Nop) }
     let ft = m.types[tidx]
     if ft.results.len() != 1 || f.code.len() < 2 || f.code[f.code.len() - 1] != Instr.End {
-        return none_info
+        return (0u32, Instr.Nop)
     }
 
     let n_params = ft.params.len().to_u32()
@@ -590,103 +574,63 @@ priv fn analyze_const_return(m: Module, def_i: u64) -> ConstRetInfo {
 
     for pc in 0..body_len {
         let op = f.code[pc]
-        // Check purity (no traps, no state writes, no calls, no loops for guaranteed termination)
         if instr_can_trap(op) { pure = false }
         match op {
             Instr.Loop { .. } => { pure = false; depth += 1 }
-            Instr.Block { .. } => depth += 1
-            Instr.If { .. } => depth += 1
+            Instr.Block { .. } | Instr.If { .. } => depth += 1
             Instr.End => { if depth > 0 { depth -= 1 } }
-            Instr.GlobalSet { .. } => pure = false
-            Instr.MemoryGrow { .. } => pure = false
-            Instr.TableGrow { .. } => pure = false
-            Instr.DataDrop { .. } => pure = false
-            Instr.ElemDrop { .. } => pure = false
-            Instr.ReturnCall { .. } => return none_info
-            Instr.ReturnCallIndirect { .. } => return none_info
-            Instr.Br { depth: bd } => {
-                if bd >= depth { return none_info }
-            }
-            Instr.BrIf { depth: bd } => {
-                if bd >= depth { return none_info }
-            }
+            Instr.GlobalSet { .. } | Instr.MemoryGrow { .. } | Instr.TableGrow { .. }
+            | Instr.DataDrop { .. } | Instr.ElemDrop { .. } => pure = false
+            Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => return (0u32, Instr.Nop)
+            Instr.Br { depth: bd } | Instr.BrIf { depth: bd } => { if bd >= depth { return (0u32, Instr.Nop) } }
             Instr.BrTable { table_idx, default_depth } => {
-                if default_depth >= depth { return none_info }
+                if default_depth >= depth { return (0u32, Instr.Nop) }
                 let targets = f.br_tables[table_idx.to_u64()]
-                for t in 0..targets.len() {
-                    if targets[t] >= depth { return none_info }
-                }
+                for t in 0..targets.len() { if targets[t] >= depth { return (0u32, Instr.Nop) } }
             }
             Instr.Return => {
-                if pc == 0 || !is_simple_scalar_const(f.code[pc - 1]) {
-                    return none_info
-                }
+                if pc == 0 || !is_simple_scalar_const(f.code[pc - 1]) { return (0u32, Instr.Nop) }
                 let cop = f.code[pc - 1]
-                if !seen_const {
-                    seen_const = true
-                    ret_op = cop
-                } else if ret_op != cop {
-                    return none_info
-                }
+                if !seen_const { seen_const = true; ret_op = cop }
+                else if ret_op != cop { return (0u32, Instr.Nop) }
             }
             _ => ()
         }
     }
 
-    // Check fallthrough at function end
     let last_op = f.code[body_len - 1]
     if !instr_is_terminator(last_op) {
-        if !is_simple_scalar_const(last_op) {
-            return none_info
-        }
-        if !seen_const {
-            seen_const = true
-            ret_op = last_op
-        } else if ret_op != last_op {
-            return none_info
-        }
+        if !is_simple_scalar_const(last_op) { return (0u32, Instr.Nop) }
+        if !seen_const { seen_const = true; ret_op = last_op }
+        else if ret_op != last_op { return (0u32, Instr.Nop) }
     }
-
-    if !seen_const {
-        return none_info
-    }
-
-    ConstRetInfo {
-        has_const_ret: true
-        is_pure: pure
-        ret_op
-        n_params
-    }
+    if !seen_const { return (0u32, Instr.Nop) }
+    let meta: u32 = 0x8000_0000u32 | (if pure { 0x4000_0000u32 } else { 0u32 }) | (n_params & 0x3FFF_FFFFu32)
+    (meta, ret_op)
 }
 
 priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
-    if n_funcs == 0 {
-        return false
-    }
+    if n_funcs == 0 { return false }
     let num_imp = m.num_imported_funcs()
-    let infos: Vec<ConstRetInfo> = Vec.with_capacity<ConstRetInfo>(n_funcs)
+    let cr_meta: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
+    let cr_op: Vec<Instr> = Vec.with_capacity<Instr>(n_funcs)
     let any_target = false
     for di in 0..n_funcs {
-        let info = analyze_const_return(m, di)
-        if info.has_const_ret { any_target = true }
-        infos.push(info)
+        let (meta, rop) = analyze_const_return(m, di)
+        if meta != 0u32 { any_target = true }
+        cr_meta.push(meta)
+        cr_op.push(rop)
     }
-    if !any_target {
-        return false
-    }
+    if !any_target { return false }
 
     let changed = false
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        // replace_flag: 0=keep, 1=replace with replace_op, 2=Call;Drop;replace_op, 3=delete
         let replace_op: Vec<Instr> = Vec.with_capacity<Instr>(clen)
         let replace_flag: Vec<u8> = Vec.with_capacity<u8>(clen)
-        for _ in 0..clen {
-            replace_op.push(Instr.Nop)
-            replace_flag.push(0)
-        }
+        for _ in 0..clen { replace_op.push(Instr.Nop); replace_flag.push(0) }
 
         let fn_changed = false
         let min_safe_pc: u64 = 0
@@ -695,43 +639,40 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
             if code[pc] is Instr.Call { func_idx } {
                 if func_idx < num_imp { continue }
                 let cdi = (func_idx - num_imp).to_u64()
-                if cdi >= n_funcs || !infos[cdi].has_const_ret { continue }
-                let info = infos[cdi]
-                if info.is_pure {
-                    if info.n_params == 0 {
+                if cdi >= n_funcs || cr_meta[cdi] == 0u32 { continue }
+                let meta = cr_meta[cdi]
+                let is_pure = (meta & 0x4000_0000u32) != 0u32
+                let n_params = meta & 0x3FFF_FFFFu32
+                let ret_op = cr_op[cdi]
+                if is_pure {
+                    if n_params == 0 {
                         replace_flag[pc] = 1
-                        replace_op[pc] = info.ret_op
+                        replace_op[pc] = ret_op
                         min_safe_pc = pc + 1
                         fn_changed = true
                     } else {
-                        let spans = find_call_arg_spans_partial(code, pc, info.n_params, m)
-                        let all_pure_ok = for p in 0..info.n_params.to_u64() {
+                        let spans = find_call_arg_spans_partial(code, pc, n_params, m)
+                        let all_pure_ok = for p in 0..n_params.to_u64() {
                             let sp = spans[p]
-                            if sp.start == NO_SPAN || !sp.is_pure || sp.start < min_safe_pc {
-                                break false
-                            }
-                            let clean = for k in sp.start..sp.end {
-                                if replace_flag[k] == 3 { break false }
-                            } else {
-                                true
-                            }
+                            if sp.start == NO_SPAN || !sp.is_pure || sp.start < min_safe_pc { break false }
+                            let clean = for k in sp.start..sp.end { if replace_flag[k] == 3 { break false } } else { true }
                             if !clean { break false }
                         } else {
                             true
                         }
                         if all_pure_ok {
-                            for p in 0..info.n_params.to_u64() {
+                            for p in 0..n_params.to_u64() {
                                 let sp = spans[p]
                                 for k in sp.start..sp.end { replace_flag[k] = 3 }
                             }
                             replace_flag[pc] = 1
-                            replace_op[pc] = info.ret_op
+                            replace_op[pc] = ret_op
                             min_safe_pc = pc + 1
                             fn_changed = true
                         }
                     }
                 } else if pc + 1 < clen && code[pc + 1] == Instr.I32Eqz {
-                    if info.ret_op is Instr.I32Const { v } {
+                    if ret_op is Instr.I32Const { v } {
                         let folded_v: i32 = if v == 0 { 1 } else { 0 }
                         replace_flag[pc + 1] = 3
                         replace_flag[pc] = 2
@@ -752,7 +693,7 @@ priv fn run_ipsccp_const_returns(mut m: Module) -> bool {
                     new_code.push(replace_op[pc])
                 } else if fl == 2 {
                     new_code.push(code[pc])
-                    new_code.push(Instr.Drop)
+                    push_tag(mut new_code, 15u32)
                     new_code.push(replace_op[pc])
                 } else {
                     new_code.push(code[pc])
@@ -973,7 +914,7 @@ priv fn specialize_hot_loop_const_calls_pgo(mut m: Module, pgo: PgoProfile) -> b
             for pc in 0..clen {
                 let nt = new_target[pc]
                 if nt == 0xFFFF_FFFEu32 { continue }
-                if nt != NO_INDEX { nc.push(Instr.Call { func_idx: nt }) } else { nc.push(code[pc]) }
+                if nt != NO_INDEX { push_call(mut nc, nt) } else { nc.push(code[pc]) }
             }
             m.funcs[fi].code = move nc
             any_rewritten = true

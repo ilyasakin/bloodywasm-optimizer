@@ -1,0 +1,415 @@
+namespace bloodywasm_opt
+
+// ============================================================================
+// Overdrive v13.0: Bottom-Up Isomorphic Tree SLP Vectorizer (`fn_slp.blood`)
+//   - Bundles 2-lane (`i64x2`/`f64x2`, stride 8 B) & 4-lane (`i32x4`/`f32x4`,
+//     stride 4 B) contiguous scalar stores -> isomorphic pure ALU trees ->
+//     contiguous vector loads, uniform splats, or packed `v128.const`s!
+//   - 100% sound via `fn_alias.blood` (`mem_locs_may_alias`) + 64 KiB page-safe
+//     exact-trap guards + `jit_cost.blood` register-pressure gating.
+// Pure Blood, Zero Unsafe, Zero Recursion, Zero Extra Vec<Struct> Monomorphs.
+// ============================================================================
+
+priv fn slp_store_kind(op: Instr) -> Option<(u32, u32, u32, u32)> {
+    // Returns Some((kind, lanes, width, offset))
+    match op {
+        Instr.I32Store { offset, .. } => .Some((0u32, 4u32, 4u32, offset))
+        Instr.F32Store { offset, .. } => .Some((1u32, 4u32, 4u32, offset))
+        Instr.I64Store { offset, .. } => .Some((2u32, 2u32, 8u32, offset))
+        Instr.F64Store { offset, .. } => .Some((3u32, 2u32, 8u32, offset))
+        _ => .None
+    }
+}
+
+priv fn slp_load_off(op: Instr, kind: u32) -> Option<u32> {
+    if kind == 0u32 {
+        if op is Instr.I32Load { offset, .. } { return .Some(offset) }
+    } else if kind == 1u32 {
+        if op is Instr.F32Load { offset, .. } { return .Some(offset) }
+    } else if kind == 2u32 {
+        if op is Instr.I64Load { offset, .. } { return .Some(offset) }
+    } else if kind == 3u32 {
+        if op is Instr.F64Load { offset, .. } { return .Some(offset) }
+    }
+    .None
+}
+
+priv fn slp_alu_sub(op: Instr, kind: u32) -> u32 {
+    if kind == 0u32 {
+        match op {
+            Instr.I32Add => SIMD_I32X4_ADD
+            Instr.I32Sub => SIMD_I32X4_SUB
+            Instr.I32Mul => SIMD_I32X4_MUL
+            Instr.I32And => SIMD_V128_AND
+            Instr.I32Or => SIMD_V128_OR
+            Instr.I32Xor => SIMD_V128_XOR
+            _ => 0u32
+        }
+    } else if kind == 1u32 {
+        match op {
+            Instr.F32Add => SIMD_F32X4_ADD
+            Instr.F32Sub => SIMD_F32X4_SUB
+            Instr.F32Mul => SIMD_F32X4_MUL
+            Instr.F32Div => SIMD_F32X4_DIV
+            Instr.F32Min => SIMD_F32X4_MIN
+            Instr.F32Max => SIMD_F32X4_MAX
+            Instr.F32Abs => SIMD_F32X4_ABS
+            Instr.F32Neg => SIMD_F32X4_NEG
+            Instr.F32Sqrt => SIMD_F32X4_SQRT
+            _ => 0u32
+        }
+    } else if kind == 2u32 {
+        match op {
+            Instr.I64Add => SIMD_I64X2_ADD
+            Instr.I64Sub => SIMD_I64X2_SUB
+            Instr.I64Mul => SIMD_I64X2_MUL
+            Instr.I64And => SIMD_V128_AND
+            Instr.I64Or => SIMD_V128_OR
+            Instr.I64Xor => SIMD_V128_XOR
+            _ => 0u32
+        }
+    } else {
+        match op {
+            Instr.F64Add => SIMD_F64X2_ADD
+            Instr.F64Sub => SIMD_F64X2_SUB
+            Instr.F64Mul => SIMD_F64X2_MUL
+            Instr.F64Div => SIMD_F64X2_DIV
+            Instr.F64Min => SIMD_F64X2_MIN
+            Instr.F64Max => SIMD_F64X2_MAX
+            Instr.F64Abs => SIMD_F64X2_ABS
+            Instr.F64Neg => SIMD_F64X2_NEG
+            Instr.F64Sqrt => SIMD_F64X2_SQRT
+            _ => 0u32
+        }
+    }
+}
+
+priv fn slp_splat_sub(kind: u32) -> u32 {
+    if kind == 0u32 { SIMD_I32X4_SPLAT }
+    else if kind == 1u32 { SIMD_F32X4_SPLAT }
+    else if kind == 2u32 { SIMD_I64X2_SPLAT }
+    else { SIMD_F64X2_SPLAT }
+}
+
+priv fn slp_const_bits(op: Instr, kind: u32) -> Option<u64> {
+    if kind == 0u32 {
+        if op is Instr.I32Const { v } { return .Some(v.to_u32().to_u64()) }
+    } else if kind == 1u32 {
+        if op is Instr.F32Const { bits } { return .Some(bits.to_u64()) }
+    } else if kind == 2u32 {
+        if op is Instr.I64Const { v } { return .Some(v.to_u64()) }
+    } else if kind == 3u32 {
+        if op is Instr.F64Const { bits } { return .Some(bits) }
+    }
+    .None
+}
+
+// Parse one straight-line store statement starting at `code[start]` (`<base>; <val_expr (1..14 ops)>; <store>`).
+// Returns `st_pc` (index of store) or `0` if invalid/side-effecting.
+priv fn slp_parse_stmt(code: Vec<Instr>, start: u64, n: u64, at: ArityTables) -> u64 {
+    if start + 2 >= n { return 0 }
+    if !((code[start] is Instr.LocalGet { .. }) || (code[start] is Instr.I32Const { .. })) {
+        return 0
+    }
+    let lim = if start + 16 < n { start + 16 } else { n }
+    let h: i32 = 0
+    let k = start + 1
+    while k < lim {
+        let op = code[k]
+        if h == 1 && (slp_store_kind(op) is .Some(_)) {
+            return k
+        }
+        if (op is Instr.Block { .. }) || (op is Instr.Loop { .. }) || (op is Instr.If { .. })
+            || op == Instr.Else || op == Instr.End || (op is Instr.Br { .. })
+            || (op is Instr.BrIf { .. }) || (op is Instr.BrTable { .. })
+            || op == Instr.Return || op == Instr.Unreachable
+            || (op is Instr.Call { .. }) || (op is Instr.CallIndirect { .. })
+            || (op is Instr.LocalSet { .. }) || (op is Instr.LocalTee { .. })
+            || (op is Instr.GlobalSet { .. }) || instr_writes_memory(op)
+        {
+            return 0
+        }
+        if fast_stack_delta(op, at) is .Some((pops, pushes)) {
+            let pi = pops.to_i32()
+            if h < pi { return 0 }
+            h = h - pi + pushes.to_i32()
+        } else {
+            return 0
+        }
+        k += 1
+    }
+    0
+}
+
+priv fn emit_slp_page_safe(mut out: Vec<Instr>, base_l: u32, off: u32) {
+    // `((base_l + off) & 65535) <=_u 65520` (exact same-64KiB-page check -> 0 partial writes on trap!)
+    push_lget(mut out, base_l)
+    if off != 0 {
+        push_i32c(mut out, off.to_i32())
+        push_tag(mut out, 0u32)
+    }
+    push_i32c(mut out, 65535)
+    push_tag(mut out, 2u32)
+    push_i32c(mut out, 65520)
+    push_tag(mut out, 8u32)
+}
+
+priv fn tree_slp_func(mut func: FuncBody, num_params: u32, sp_idx: u32, at: ArityTables) -> bool {
+    let n = func.code.len()
+    if n < 6 || n > 4000 { return false }
+    let jp = analyze_func_jit(func, num_params)
+    if jp.est_live_pressure > 32 || jp.total_locals > 48 { return false }
+
+    let code = func.code
+    let (frame_l, frame_sz) = detect_non_escaping_frame(func, sp_idx, num_params)
+    let out: Vec<Instr> = Vec.with_capacity<Instr>(n)
+    let changed = false
+    let loop_depth: u32 = 0
+    let loop_mask: u64 = 0
+    let ctrl_depth: u32 = 0
+
+    // Reusable per-bundle buffers (zero allocations inside inner loop!)
+    let s_starts: Vec<u64> = [0, 0, 0, 0]
+    let g_base: Vec<u32> = Vec.with_capacity<u32>(4)
+    let g_off: Vec<u32> = Vec.with_capacity<u32>(4)
+    let vec_buf: Vec<Instr> = Vec.with_capacity<Instr>(24)
+
+    let i: u64 = 0
+    while i < n {
+        let op = code[i]
+        match op {
+            Instr.Loop { .. } => {
+                if ctrl_depth < 64 { loop_mask = loop_mask | (1u64 << ctrl_depth.to_u64()) }
+                ctrl_depth += 1; loop_depth += 1
+                out.push(op); i += 1; continue
+            }
+            Instr.Block { .. } | Instr.If { .. } => {
+                if ctrl_depth < 64 { loop_mask = loop_mask & (~(1u64 << ctrl_depth.to_u64())) }
+                ctrl_depth += 1
+                out.push(op); i += 1; continue
+            }
+            Instr.End => {
+                if ctrl_depth > 0 {
+                    ctrl_depth -= 1
+                    if ctrl_depth < 64 && (loop_mask & (1u64 << ctrl_depth.to_u64())) != 0 {
+                        if loop_depth > 0 { loop_depth -= 1 }
+                    }
+                }
+                out.push(op); i += 1; continue
+            }
+            _ => ()
+        }
+
+        // Idempotency guard: never re-bundle scalar fallback right after `Else`!
+        let after_else = i >= 1 && code[i - 1] == Instr.Else
+        let st0 = if !after_else { slp_parse_stmt(code, i, n, at) } else { 0 }
+        if st0 > i + 1 && slp_store_kind(code[st0]) is .Some((kind, lanes, width, off0))
+            && off0.to_u64() + 16u64 <= 0xFFFF_FFFFu64
+        {
+            let dst_base = code[i]
+            let vlen = st0 - (i + 1)
+            s_starts[0] = i
+            let ok_bundle = true
+            let cur = st0 + 1
+            let lane: u32 = 1
+            while lane < lanes {
+                let stk = slp_parse_stmt(code, cur, n, at)
+                if stk == 0 || stk - (cur + 1) != vlen || code[cur] != dst_base {
+                    ok_bundle = false; break
+                }
+                if slp_store_kind(code[stk]) is .Some((kk, _, _, offk)) {
+                    if kk != kind || offk != off0 + lane * width {
+                        ok_bundle = false; break
+                    }
+                } else {
+                    ok_bundle = false; break
+                }
+                s_starts[lane.to_u64()] = cur
+                cur = stk + 1
+                lane += 1
+            }
+
+            if ok_bundle {
+                // Check destination page safety / collect guard
+                g_base.clear(); g_off.clear()
+                let dst_loc = classify_mem_loc(dst_base, off0, 16u32, frame_l, frame_sz)
+                let addr_ok = true
+                if dst_base is Instr.I32Const { v: dc } {
+                    let ea = dc.to_u32().to_u64() + off0.to_u64()
+                    if ea > 0xFFFF_FFF0u64 || (ea & 65535u64) > 65520u64 { addr_ok = false }
+                } else if dst_base is Instr.LocalGet { idx: dl } {
+                    g_base.push(dl); g_off.push(off0)
+                } else {
+                    addr_ok = false
+                }
+
+                // Bottom-up isomorphic value tree translation into `vec_buf`!
+                vec_buf.clear()
+                let has_vec_load = false
+                let has_alu_op = false
+                let has_const_pack = false
+                let t: u64 = 0
+                while addr_ok && t < vlen {
+                    let op0 = code[s_starts[0] + 1 + t]
+                    // Case 1: Contiguous vector load (`<src_base>; <matching load off_0 + k*width>`)
+                    if t + 1 < vlen
+                        && ((op0 is Instr.LocalGet { .. }) || (op0 is Instr.I32Const { .. }))
+                        && slp_load_off(code[s_starts[0] + 2 + t], kind) is .Some(loff0)
+                        && loff0.to_u64() + 16u64 <= 0xFFFF_FFFFu64
+                    {
+                        let ld_ok = for l in 1..lanes {
+                            let lu = l.to_u64()
+                            if code[s_starts[lu] + 1 + t] != op0 { break false }
+                            if slp_load_off(code[s_starts[lu] + 2 + t], kind) is .Some(loffk) {
+                                if loffk != loff0 + l * width { break false }
+                            } else {
+                                break false
+                            }
+                        } else { true }
+                        if ld_ok {
+                            // Alias safety against `dst`: MUST be exact in-place OR provably disjoint!
+                            let src_loc = classify_mem_loc(op0, loff0, 16u32, frame_l, frame_sz)
+                            if src_loc != dst_loc && mem_locs_may_alias(src_loc, dst_loc) {
+                                addr_ok = false; break
+                            }
+                            if op0 is Instr.I32Const { v: sc } {
+                                let sea = sc.to_u32().to_u64() + loff0.to_u64()
+                                if sea > 0xFFFF_FFF0u64 || (sea & 65535u64) > 65520u64 {
+                                    addr_ok = false; break
+                                }
+                            } else if op0 is Instr.LocalGet { idx: sl } {
+                                let dup = for gi in 0..g_base.len() {
+                                    if g_base[gi] == sl && g_off[gi] == loff0 { break true }
+                                } else { false }
+                                if !dup {
+                                    if g_base.len() >= 3 { addr_ok = false; break }
+                                    g_base.push(sl); g_off.push(loff0)
+                                }
+                            }
+                            vec_buf.push(op0)
+                            vec_buf.push(instr_v128_load(mut func, 0, loff0))
+                            has_vec_load = true
+                            t += 2
+                            continue
+                        }
+                    }
+
+                    // Check if all lanes share the exact same op at position `t`
+                    let all_same = for l in 1..lanes {
+                        if code[s_starts[l.to_u64()] + 1 + t] != op0 { break false }
+                    } else { true }
+                    if all_same {
+                        // Case 2: Vectorizable ALU op
+                        let vsub = slp_alu_sub(op0, kind)
+                        if vsub != 0u32 {
+                            push_simd(mut vec_buf, vsub)
+                            has_alu_op = true
+                            t += 1
+                            continue
+                        }
+                        // Case 3: Uniform splat leaf (`LocalGet` or matching scalar const)
+                        if (op0 is Instr.LocalGet { .. }) || (slp_const_bits(op0, kind) is .Some(_)) {
+                            vec_buf.push(op0)
+                            push_simd(mut vec_buf, slp_splat_sub(kind))
+                            t += 1
+                            continue
+                        }
+                    }
+
+                    // Case 4: Distinct per-lane constants -> packed `v128.const`!
+                    if slp_const_bits(op0, kind) is .Some(b0) {
+                        let lo: u64 = 0
+                        let hi: u64 = 0
+                        let c_ok = true
+                        if lanes == 2u32 {
+                            if slp_const_bits(code[s_starts[1] + 1 + t], kind) is .Some(b1) {
+                                lo = b0; hi = b1
+                            } else { c_ok = false }
+                        } else {
+                            if slp_const_bits(code[s_starts[1] + 1 + t], kind) is .Some(b1)
+                                && slp_const_bits(code[s_starts[2] + 1 + t], kind) is .Some(b2)
+                                && slp_const_bits(code[s_starts[3] + 1 + t], kind) is .Some(b3)
+                            {
+                                lo = (b0 & 0xFFFF_FFFFu64) | ((b1 & 0xFFFF_FFFFu64) << 32)
+                                hi = (b2 & 0xFFFF_FFFFu64) | ((b3 & 0xFFFF_FFFFu64) << 32)
+                            } else { c_ok = false }
+                        }
+                        if c_ok {
+                            let cidx = func_add_v128_const(mut func, lo, hi)
+                            vec_buf.push(Instr.SimdConst { sub: SIMD_V128_CONST, idx: cidx })
+                            has_const_pack = true
+                            t += 1
+                            continue
+                        }
+                    }
+
+                    addr_ok = false
+                    break
+                }
+
+                // Profitability gate:
+                // - Unguarded (ConstAddr): emit whenever any load/ALU/const-pack bundled (strictly smaller & faster!)
+                // - Guarded (LocalGet): emit ONLY inside a loop or with real ALU/load work (`has_alu_op || (loop_depth > 0 && has_vec_load)`)!
+                let profitable = if g_base.is_empty() {
+                    has_vec_load || has_alu_op || has_const_pack
+                } else {
+                    has_alu_op || (loop_depth > 0 && has_vec_load)
+                }
+
+                if addr_ok && profitable {
+                    if g_base.is_empty() {
+                        out.push(dst_base)
+                        for vi in 0..vec_buf.len() { out.push(vec_buf[vi]) }
+                        out.push(instr_v128_store(mut func, 0, off0))
+                    } else {
+                        for gi in 0..g_base.len() {
+                            emit_slp_page_safe(mut out, g_base[gi], g_off[gi])
+                            if gi > 0 { push_tag(mut out, 2u32) }
+                        }
+                        push_ctrl(mut out, 2u32)
+                        out.push(dst_base)
+                        for vi in 0..vec_buf.len() { out.push(vec_buf[vi]) }
+                        out.push(instr_v128_store(mut func, 0, off0))
+                        push_ctrl(mut out, 3u32)
+                        for p in i..cur { out.push(code[p]) }
+                        push_ctrl(mut out, 4u32)
+                    }
+                    changed = true
+                    i = cur
+                    continue
+                }
+            }
+        }
+
+        out.push(op)
+        i += 1
+    }
+
+    if changed {
+        func.code = move out
+    }
+    changed
+}
+
+pub fn pass_tree_slp_vectorize(mut m: Module, level: OptLevel) -> bool {
+    if level != OptLevel.O2 && level != OptLevel.O3 {
+        return false
+    }
+    if m.memories.is_empty() && !m.is_memory_imported(0) {
+        return false
+    }
+    let sp_idx = detect_shadow_sp_global(m)
+    let at = build_arity_tables(m)
+    let param_counts: Vec<u32> = Vec.with_capacity<u32>(m.funcs.len())
+    for i in 0..m.funcs.len() { param_counts.push(m.func_param_count(i)) }
+
+    let any_changed = false
+    let idx: u64 = 0
+    for f in mut m.funcs {
+        if tree_slp_func(mut f, param_counts[idx], sp_idx, at) {
+            any_changed = true
+        }
+        idx += 1
+    }
+    any_changed
+}

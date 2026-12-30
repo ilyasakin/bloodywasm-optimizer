@@ -3,370 +3,132 @@ namespace bloodywasm_opt
 // ============================================================================
 // Weapon V3-A: Whole-Program sret -> Wasm Multi-Value Return & RO &Struct Scalarization
 // Pure Blood, Zero Unsafe, Zero Recursion, 100% Deterministic & Sound.
-//
-// Phase 1 (Write-Only sret -> Multi-Value Return):
-//   Detects internal non-pinned void functions whose param 0 (i32) is ONLY used
-//   in straight-line tail position as the base address of 1..4 scalar/v128 stores
-//   (never read, never modified, never escaped, no Return/traps after first store).
-//   Rewrites callee to drop param 0 and return `(result T0..Tk)` directly in Wasm
-//   registers, moving the stores right after each call site so `fn_mem2reg` can
-//   promote the caller's slots to locals and delete the entire `$__stack_pointer` frame!
-//
-// Phase 2 (Read-Only &Struct -> Direct Scalar Params):
-//   Detects internal non-pinned functions whose param 0 (i32) is ONLY used as the
-//   base address of 1..4 constant-offset loads (never written, never modified,
-//   never escaped, with an unconditional entry max-end load proving all earlier-offset
-//   loads in-bounds and zero aliasing writes before the last load).
-//   Rewrites callee to accept those scalar fields directly as params, breaking caller
-//   `$__stack_pointer` escapes for `fn_mem2reg`!
+// Flat Vec<u64>/Vec<Instr>/Vec<ValType> storage (zero Vec<Struct> monomorphizations!).
 // ============================================================================
 
-@derive(Copy)
-priv struct SretStoreSpec {
-    get0_pc: u64
-    store_pc: u64
-    store_op: Instr
-    val_vt: ValType
-    off: u32
-    width: u32
-    simd_align: u32
-    simd_offset: u32
-}
-
-priv struct SretCalleePlan {
-    def_i: u64
-    stores: Vec<SretStoreSpec>
-    has_sp_epilogue: bool
-    sp_global: u32
-}
-
-@derive(Copy)
-priv struct CallerAddrExpr {
-    valid: bool
-    span_start: u64
-    span_end: u64
-    base_local: u32
-    add_const: i32
-    has_add: bool
-}
-
-@derive(Copy)
-priv struct CallerSpFrame {
-    has_frame: bool
-    sp_global: u32
-    sp_local: u32
-    frame_size: u32
+priv fn sret_vt_of_mem(mb: u8) -> (ValType, u32) {
+    let d = (mb - 0x28u8).to_u32()
+    if d <= 13u32 {
+        let vt = if d == 0 || (d >= 4 && d <= 7) { ValType.I32 }
+                 else if d == 1 || d >= 8 { ValType.I64 }
+                 else if d == 2 { ValType.F32 }
+                 else { ValType.F64 }
+        let w: u32 = if d == 4 || d == 5 || d == 8 || d == 9 { 1 }
+                     else if d == 6 || d == 7 || d == 10 || d == 11 { 2 }
+                     else if d == 1 || d == 3 { 8 }
+                     else { 4 }
+        return (vt, w)
+    }
+    let s = (mb - 0x36u8).to_u32()
+    let vt = if s == 0 || s == 4 || s == 5 { ValType.I32 }
+             else if s == 1 || s >= 6 { ValType.I64 }
+             else if s == 2 { ValType.F32 }
+             else { ValType.F64 }
+    let w: u32 = if s == 4 || s == 6 { 1 } else if s == 5 || s == 7 { 2 } else if s == 1 || s == 3 { 8 } else { 4 }
+    (vt, w)
 }
 
 priv fn store_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32, u32)> {
-    // Returns (val_type, offset, byte_width, simd_align, simd_offset)
-    match op {
-        Instr.I32Store { offset, .. } => .Some((ValType.I32, offset, 4, 0, 0))
-        Instr.I64Store { offset, .. } => .Some((ValType.I64, offset, 8, 0, 0))
-        Instr.F32Store { offset, .. } => .Some((ValType.F32, offset, 4, 0, 0))
-        Instr.F64Store { offset, .. } => .Some((ValType.F64, offset, 8, 0, 0))
-        Instr.I32Store8 { offset, .. } => .Some((ValType.I32, offset, 1, 0, 0))
-        Instr.I32Store16 { offset, .. } => .Some((ValType.I32, offset, 2, 0, 0))
-        Instr.I64Store8 { offset, .. } => .Some((ValType.I64, offset, 1, 0, 0))
-        Instr.I64Store16 { offset, .. } => .Some((ValType.I64, offset, 2, 0, 0))
-        Instr.I64Store32 { offset, .. } => .Some((ValType.I64, offset, 4, 0, 0))
-        Instr.SimdMem { sub, aux_idx } => {
-            if sub == SIMD_V128_STORE && aux_idx.to_u64() < f.simd_mem.len() {
-                let sm = f.simd_mem[aux_idx.to_u64()]
-                .Some((ValType.V128, sm.offset, 16, sm.align, sm.offset))
-            } else {
-                .None
-            }
-        }
-        _ => .None
+    let (mb, _, offset) = memarg_opcode_info(op)
+    if mb >= 0x36u8 && mb <= 0x3Eu8 {
+        let (vt, w) = sret_vt_of_mem(mb)
+        return .Some((vt, offset, w, 0, 0))
     }
+    if op is Instr.SimdMem { sub, aux_idx } {
+        if sub == SIMD_V128_STORE && aux_idx.to_u64() < f.simd_mem.len() {
+            let sm = f.simd_mem[aux_idx.to_u64()]
+            return .Some((ValType.V128, sm.offset, 16, sm.align, sm.offset))
+        }
+    }
+    .None
 }
 
 priv fn load_info_of(op: Instr, f: FuncBody) -> Option<(ValType, u32, u32, u32, u32)> {
-    // Returns (result_vt, offset, byte_width, simd_align, simd_offset)
-    match op {
-        Instr.I32Load { offset, .. } => .Some((ValType.I32, offset, 4, 0, 0))
-        Instr.I64Load { offset, .. } => .Some((ValType.I64, offset, 8, 0, 0))
-        Instr.F32Load { offset, .. } => .Some((ValType.F32, offset, 4, 0, 0))
-        Instr.F64Load { offset, .. } => .Some((ValType.F64, offset, 8, 0, 0))
-        Instr.I32Load8S { offset, .. } => .Some((ValType.I32, offset, 1, 0, 0))
-        Instr.I32Load8U { offset, .. } => .Some((ValType.I32, offset, 1, 0, 0))
-        Instr.I32Load16S { offset, .. } => .Some((ValType.I32, offset, 2, 0, 0))
-        Instr.I32Load16U { offset, .. } => .Some((ValType.I32, offset, 2, 0, 0))
-        Instr.I64Load8S { offset, .. } => .Some((ValType.I64, offset, 1, 0, 0))
-        Instr.I64Load8U { offset, .. } => .Some((ValType.I64, offset, 1, 0, 0))
-        Instr.I64Load16S { offset, .. } => .Some((ValType.I64, offset, 2, 0, 0))
-        Instr.I64Load16U { offset, .. } => .Some((ValType.I64, offset, 2, 0, 0))
-        Instr.I64Load32S { offset, .. } => .Some((ValType.I64, offset, 4, 0, 0))
-        Instr.I64Load32U { offset, .. } => .Some((ValType.I64, offset, 4, 0, 0))
-        Instr.SimdMem { sub, aux_idx } => {
-            if sub == SIMD_V128_LOAD && aux_idx.to_u64() < f.simd_mem.len() {
-                let sm = f.simd_mem[aux_idx.to_u64()]
-                .Some((ValType.V128, sm.offset, 16, sm.align, sm.offset))
-            } else {
-                .None
-            }
-        }
-        _ => .None
+    let (mb, _, offset) = memarg_opcode_info(op)
+    if mb >= 0x28u8 && mb <= 0x35u8 {
+        let (vt, w) = sret_vt_of_mem(mb)
+        return .Some((vt, offset, w, 0, 0))
     }
+    if op is Instr.SimdMem { sub, aux_idx } {
+        if sub == SIMD_V128_LOAD && aux_idx.to_u64() < f.simd_mem.len() {
+            let sm = f.simd_mem[aux_idx.to_u64()]
+            return .Some((ValType.V128, sm.offset, 16, sm.align, sm.offset))
+        }
+    }
+    .None
 }
 
-priv fn detect_sp_frame(m: Module, f: FuncBody) -> CallerSpFrame {
-    let none = CallerSpFrame { has_frame: false, sp_global: 0, sp_local: 0, frame_size: 0 }
-    if f.code.len() < 7 { return none }
+// Returns `(has_frame, sp_global, sp_local, frame_size)` packed as two `u64`s:
+//   hi = `(has_frame << 32) | sp_global`, lo = `(sp_local << 32) | frame_size`
+priv fn detect_sp_frame_packed(m: Module, f: FuncBody) -> (u64, u64) {
+    if f.code.len() < 7 { return (0u64, 0u64) }
     if f.code[0] is Instr.GlobalGet { idx: g } {
-        if m.is_global_exported(g) { return none }
-        if f.code[1] is Instr.I32Const { v: sz } {
-            if sz <= 0 { return none }
-            if f.code[2] != Instr.I32Sub { return none }
-            if f.code[3] is Instr.LocalTee { idx: sp_loc } {
-                if f.code[4] == (Instr.GlobalSet { idx: g }) {
-                    return CallerSpFrame {
-                        has_frame: true
-                        sp_global: g
-                        sp_local: sp_loc
-                        frame_size: sz.to_u32()
+        if !m.is_global_exported(g) && f.code[2] == Instr.I32Sub {
+            if f.code[1] is Instr.I32Const { v: sz } {
+                if sz > 0 && f.code[4] == (Instr.GlobalSet { idx: g }) {
+                    if f.code[3] is Instr.LocalTee { idx: sp_loc } {
+                        return ((1u64 << 32) | g.to_u64(), (sp_loc.to_u64() << 32) | sz.to_u32().to_u64())
                     }
                 }
             }
         }
     }
-    none
+    (0u64, 0u64)
 }
 
 priv fn sret_local_mod_in_range(code: Vec<Instr>, from: u64, to: u64, loc: u32) -> bool {
     for k in from..to {
         match code[k] {
-            Instr.LocalSet { idx } => { if idx == loc { return true } }
-            Instr.LocalTee { idx } => { if idx == loc { return true } }
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => { if idx == loc { return true } }
             _ => ()
         }
     }
     false
 }
 
-priv fn parse_caller_addr_expr(code: Vec<Instr>, sp: ArgSpan, call_pc: u64) -> CallerAddrExpr {
-    let invalid = CallerAddrExpr { valid: false, span_start: 0, span_end: 0, base_local: 0, add_const: 0, has_add: false }
-    if sp.start == NO_SPAN || sp.end <= sp.start {
-        return invalid
-    }
+// Packed caller address expr:
+//   a_span = `(valid << 63) | (has_add << 62) | ((span_start & 0x7FFF_FFFF) << 31) | (span_end & 0x7FFF_FFFF)`
+//   a_ba   = `(base_local << 32) | (add_const as u32)`
+priv fn parse_caller_addr_packed(code: Vec<Instr>, sp: ArgSpan, call_pc: u64) -> (u64, u64) {
+    if sp.start == NO_SPAN || sp.end <= sp.start { return (0u64, 0u64) }
     let slen = sp.end - sp.start
     if slen == 1 {
         if code[sp.start] is Instr.LocalGet { idx } {
             if !sret_local_mod_in_range(code, sp.end, call_pc, idx) {
-                return CallerAddrExpr {
-                    valid: true
-                    span_start: sp.start
-                    span_end: sp.end
-                    base_local: idx
-                    add_const: 0
-                    has_add: false
-                }
+                let s = (1u64 << 63) | ((sp.start & 0x7FFF_FFFFu64) << 31) | (sp.end & 0x7FFF_FFFFu64)
+                return (s, idx.to_u64() << 32)
             }
         }
-        return invalid
+        return (0u64, 0u64)
     }
     if slen == 3 {
         if code[sp.start] is Instr.LocalGet { idx } {
             if code[sp.start + 1] is Instr.I32Const { v } {
-                if code[sp.start + 2] == Instr.I32Add && v >= 0 {
-                    if !sret_local_mod_in_range(code, sp.end, call_pc, idx) {
-                        return CallerAddrExpr {
-                            valid: true
-                            span_start: sp.start
-                            span_end: sp.end
-                            base_local: idx
-                            add_const: v
-                            has_add: true
-                        }
-                    }
+                if code[sp.start + 2] == Instr.I32Add && v >= 0 && !sret_local_mod_in_range(code, sp.end, call_pc, idx) {
+                    let s = (3u64 << 62) | ((sp.start & 0x7FFF_FFFFu64) << 31) | (sp.end & 0x7FFF_FFFFu64)
+                    return (s, (idx.to_u64() << 32) | v.to_u32().to_u64())
                 }
             }
         }
     }
-    invalid
+    (0u64, 0u64)
 }
 
-// Analyze a single non-pinned void function for tail-position Write-Only sret scalarization.
-priv fn analyze_sret_callee(m: Module, def_i: u64, num_imp: u32) -> Option<SretCalleePlan> {
-    let f = m.funcs[def_i]
-    let ft_idx = f.type_idx.to_u64()
-    if ft_idx >= m.types.len() { return .None }
-    let ft = m.types[ft_idx]
-    if ft.params.is_empty() || ft.params[0] != ValType.I32 || !ft.results.is_empty() {
-        return .None
+priv fn emit_caller_addr_packed(a_span: u64, a_ba: u64, mut out_code: Vec<Instr>) {
+    push_lget(mut out_code, (a_ba >> 32).to_u32())
+    if ((a_span >> 62) & 1u64) != 0u64 {
+        push_i32c(mut out_code, (a_ba & 0xFFFF_FFFFu64).to_u32().to_i32())
+        push_tag(mut out_code, 0)
     }
-    let clen = f.code.len()
-    if clen < 4 || f.code[clen - 1] != Instr.End { return .None }
-    let body_len = clen - 1
-    let self_idx = num_imp + def_i.to_u32()
-
-    // Locate first use of LocalGet 0 and verify no Return / ReturnCall / LocalSet 0 / calls_self
-    let first_get0: u64 = body_len
-    let depth: u32 = 0
-    for pc in 0..body_len {
-        let op = f.code[pc]
-        match op {
-            Instr.Block { .. } => depth += 1
-            Instr.Loop { .. } => depth += 1
-            Instr.If { .. } => depth += 1
-            Instr.End => { if depth > 0 { depth -= 1 } }
-            Instr.Return => return .None
-            Instr.ReturnCall { .. } => return .None
-            Instr.ReturnCallIndirect { .. } => return .None
-            Instr.LocalSet { idx } => { if idx == 0 { return .None } }
-            Instr.LocalTee { idx } => { if idx == 0 { return .None } }
-            Instr.Call { func_idx } => { if func_idx == self_idx { return .None } }
-            Instr.LocalGet { idx } => {
-                if idx == 0 {
-                    if depth != 0 { return .None }
-                    if first_get0 == body_len { first_get0 = pc }
-                }
-            }
-            _ => ()
-        }
-    }
-    if first_get0 == body_len { return .None }
-
-    // Check optional standard `$sp` epilogue right before End:
-    //   LocalGet sp_loc; I32Const F; I32Add; GlobalSet sp_global
-    let frame = detect_sp_frame(m, f)
-    let tail_end = body_len
-    let has_sp_epilogue = false
-    let sp_global: u32 = 0
-    if frame.has_frame && body_len >= first_get0 + 4 {
-        let ep = body_len - 4
-        if f.code[ep] == (Instr.LocalGet { idx: frame.sp_local })
-            && f.code[ep + 1] == (Instr.I32Const { v: frame.frame_size.to_i32() })
-            && f.code[ep + 2] == Instr.I32Add
-            && f.code[ep + 3] == (Instr.GlobalSet { idx: frame.sp_global })
-        {
-            tail_end = ep
-            has_sp_epilogue = true
-            sp_global = frame.sp_global
-        }
-    }
-
-    // Parse f.code[first_get0..tail_end) as strictly 1..4 straight-line sret stores:
-    //   LocalGet 0; <pure or non-trapping value expr>; <store_op>
-    // (For the FIRST store only, value expr may include a Load from the callee's own stack
-    //  frame as long as NO Call/Store/GlobalSet/control-flow/trap occurs AFTER the first store!)
-    let stores: Vec<SretStoreSpec> = []
-    let pc = first_get0
-    while pc < tail_end {
-        if f.code[pc] != (Instr.LocalGet { idx: 0 }) {
-            return .None
-        }
-        if stores.len() >= 4 { return .None }
-        let get0_pc = pc
-        pc += 1
-        let stk_h: u32 = 1 // LocalGet 0 is on stack
-        let matched_store = false
-
-        while pc < tail_end {
-            let op = f.code[pc]
-            // No control flow, calls, or writes in tail sret region
-            match op {
-                Instr.Block { .. } => return .None
-                Instr.Loop { .. } => return .None
-                Instr.If { .. } => return .None
-                Instr.Else => return .None
-                Instr.End => return .None
-                Instr.Br { .. } => return .None
-                Instr.BrIf { .. } => return .None
-                Instr.BrTable { .. } => return .None
-                Instr.Unreachable => return .None
-                Instr.Call { .. } => return .None
-                Instr.CallIndirect { .. } => return .None
-                Instr.GlobalSet { .. } => return .None
-                Instr.MemoryGrow { .. } => return .None
-                Instr.MemoryCopy { .. } => return .None
-                Instr.MemoryFill { .. } => return .None
-                Instr.LocalGet { idx } => { if idx == 0 { return .None } }
-                _ => ()
-            }
-
-            if store_info_of(op, f) is .Some((vt, off, width, s_al, s_off)) {
-                if stk_h == 2 {
-                    stores.push(SretStoreSpec {
-                        get0_pc
-                        store_pc: pc
-                        store_op: op
-                        val_vt: vt
-                        off
-                        width
-                        simd_align: s_al
-                        simd_offset: s_off
-                    })
-                    pc += 1
-                    matched_store = true
-                    break
-                } else {
-                    return .None
-                }
-            }
-
-            // After the first store, disallow ANY trapping or memory-reading op in subsequent value exprs
-            if !stores.is_empty() && (instr_can_trap(op) || instr_reads_memory(op)) {
-                return .None
-            }
-            if instr_writes_memory(op) { return .None }
-
-            if instr_stack_delta(op, m) is .Some((pops, pushes)) {
-                if pops > stk_h - 1 { return .None } // Must NOT consume LocalGet 0!
-                stk_h = stk_h - pops + pushes
-            } else {
-                return .None
-            }
-            pc += 1
-        }
-        if !matched_store { return .None }
-    }
-
-    if stores.is_empty() { return .None }
-
-    // Verify all store ranges are mutually non-overlapping
-    for i in 0..stores.len() {
-        let a0 = stores[i].off.to_u64()
-        let a1 = a0 + stores[i].width.to_u64()
-        for j in (i + 1)..stores.len() {
-            let b0 = stores[j].off.to_u64()
-            let b1 = b0 + stores[j].width.to_u64()
-            if a0 < b1 && b0 < a1 {
-                return .None
-            }
-        }
-    }
-
-    .Some(SretCalleePlan {
-        def_i
-        stores: move stores
-        has_sp_epilogue
-        sp_global
-    })
 }
 
-priv fn emit_remapped_memop(
-    op: Instr,
-    simd_align: u32,
-    simd_offset: u32,
-    mut caller_simd_mem: Vec<SimdMemArg>,
-    mut out_code: Vec<Instr>,
-) {
+priv fn emit_remapped_memop(op: Instr, simd_ao: u64, mut caller_simd_mem: Vec<SimdMemArg>, mut out_code: Vec<Instr>) {
     if op is Instr.SimdMem { sub, .. } {
         let idx = caller_simd_mem.len().to_u32()
-        caller_simd_mem.push(SimdMemArg { align: simd_align, offset: simd_offset, lane: 0 })
+        caller_simd_mem.push(SimdMemArg { align: (simd_ao >> 32).to_u32(), offset: (simd_ao & 0xFFFF_FFFFu64).to_u32(), lane: 0 })
         out_code.push(Instr.SimdMem { sub, aux_idx: idx })
     } else {
         out_code.push(op)
-    }
-}
-
-priv fn emit_caller_addr(addr: CallerAddrExpr, mut out_code: Vec<Instr>) {
-    push_lget(mut out_code, addr.base_local)
-    if addr.has_add {
-        push_i32c(mut out_code, addr.add_const)
-        push_tag(mut out_code, 0)
     }
 }
 
@@ -388,13 +150,7 @@ priv fn sret_shift_local_op(op: Instr, add: u32, sub: u32) -> Instr {
     }
 }
 
-priv fn sret_caller_has_plan_hit(
-    code: Vec<Instr>,
-    num_imp: u32,
-    n_funcs: u64,
-    plan_for_def: Vec<u32>,
-    plan_ok: Vec<bool>,
-) -> bool {
+priv fn sret_caller_has_plan_hit(code: Vec<Instr>, num_imp: u32, n_funcs: u64, plan_for_def: Vec<u32>, plan_ok: Vec<bool>) -> bool {
     for pc in 0..code.len() {
         if code[pc] is Instr.Call { func_idx } {
             if func_idx >= num_imp {
@@ -408,51 +164,183 @@ priv fn sret_caller_has_plan_hit(
     false
 }
 
+// Appends accepted sret store specs into flat module-level buffers; returns `(ok, has_sp_ep, sp_global, n_stores)`.
+priv fn analyze_sret_callee_flat(
+    m: Module,
+    def_i: u64,
+    num_imp: u32,
+    mut st_pcs: Vec<u64>,
+    mut st_op: Vec<Instr>,
+    mut st_vt: Vec<ValType>,
+    mut st_ow: Vec<u64>,
+    mut st_sao: Vec<u64>,
+) -> (bool, bool, u32, u64) {
+    let f = m.funcs[def_i]
+    let ft_idx = f.type_idx.to_u64()
+    if ft_idx >= m.types.len() { return (false, false, 0, 0) }
+    let ft = m.types[ft_idx]
+    if ft.params.is_empty() || ft.params[0] != ValType.I32 || !ft.results.is_empty() { return (false, false, 0, 0) }
+    let clen = f.code.len()
+    if clen < 4 || f.code[clen - 1] != Instr.End { return (false, false, 0, 0) }
+    let body_len = clen - 1
+    let self_idx = num_imp + def_i.to_u32()
+
+    let first_get0: u64 = body_len
+    let depth: u32 = 0
+    for pc in 0..body_len {
+        let op = f.code[pc]
+        match op {
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } => depth += 1
+            Instr.End => { if depth > 0 { depth -= 1 } }
+            Instr.Return | Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => return (false, false, 0, 0)
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => { if idx == 0 { return (false, false, 0, 0) } }
+            Instr.Call { func_idx } => { if func_idx == self_idx { return (false, false, 0, 0) } }
+            Instr.LocalGet { idx } => {
+                if idx == 0 {
+                    if depth != 0 { return (false, false, 0, 0) }
+                    if first_get0 == body_len { first_get0 = pc }
+                }
+            }
+            _ => ()
+        }
+    }
+    if first_get0 == body_len { return (false, false, 0, 0) }
+
+    let (fhi, flo) = detect_sp_frame_packed(m, f)
+    let tail_end = body_len
+    let has_sp_ep = false
+    let sp_global: u32 = 0
+    if (fhi >> 32) != 0u64 && body_len >= first_get0 + 4 {
+        let ep = body_len - 4
+        let fg = (fhi & 0xFFFF_FFFFu64).to_u32()
+        let fl = (flo >> 32).to_u32()
+        let fs = (flo & 0xFFFF_FFFFu64).to_u32()
+        if f.code[ep] == (Instr.LocalGet { idx: fl })
+            && f.code[ep + 1] == (Instr.I32Const { v: fs.to_i32() })
+            && f.code[ep + 2] == Instr.I32Add
+            && f.code[ep + 3] == (Instr.GlobalSet { idx: fg })
+        {
+            tail_end = ep; has_sp_ep = true; sp_global = fg
+        }
+    }
+
+    let base_idx = st_pcs.len()
+    let n_st: u64 = 0
+    let pc = first_get0
+    let ok = true
+    while pc < tail_end {
+        if f.code[pc] != (Instr.LocalGet { idx: 0 }) || n_st >= 4 { ok = false; break }
+        let get0_pc = pc
+        pc += 1
+        let stk_h: u32 = 1
+        let matched = false
+        while pc < tail_end {
+            let op = f.code[pc]
+            match op {
+                Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Else | Instr.End
+                | Instr.Br { .. } | Instr.BrIf { .. } | Instr.BrTable { .. } | Instr.Unreachable
+                | Instr.Call { .. } | Instr.CallIndirect { .. } | Instr.GlobalSet { .. }
+                | Instr.MemoryGrow { .. } | Instr.MemoryCopy { .. } | Instr.MemoryFill { .. } => { ok = false; break }
+                Instr.LocalGet { idx } => { if idx == 0 { ok = false; break } }
+                _ => ()
+            }
+            if store_info_of(op, f) is .Some((vt, off, width, s_al, s_off)) {
+                if stk_h == 2 {
+                    st_pcs.push((get0_pc << 32) | pc)
+                    st_op.push(op)
+                    st_vt.push(vt)
+                    st_ow.push((off.to_u64() << 32) | width.to_u64())
+                    st_sao.push((s_al.to_u64() << 32) | s_off.to_u64())
+                    n_st += 1; pc += 1; matched = true
+                    break
+                } else { ok = false; break }
+            }
+            if n_st > 0 && (instr_can_trap(op) || instr_reads_memory(op)) { ok = false; break }
+            if instr_writes_memory(op) { ok = false; break }
+            if instr_stack_delta(op, m) is .Some((pops, pushes)) {
+                if pops > stk_h - 1 { ok = false; break }
+                stk_h = stk_h - pops + pushes
+            } else { ok = false; break }
+            pc += 1
+        }
+        if !ok || !matched { ok = false; break }
+    }
+
+    if ok && n_st > 0 {
+        for i in 0..n_st {
+            let a0 = st_ow[base_idx + i] >> 32
+            let a1 = a0 + (st_ow[base_idx + i] & 0xFFFF_FFFFu64)
+            for j in (i + 1)..n_st {
+                let b0 = st_ow[base_idx + j] >> 32
+                let b1 = b0 + (st_ow[base_idx + j] & 0xFFFF_FFFFu64)
+                if a0 < b1 && b0 < a1 { ok = false; break }
+            }
+            if !ok { break }
+        }
+    } else {
+        ok = false
+    }
+
+    if !ok {
+        while st_pcs.len() > base_idx {
+            let _ = st_pcs.pop() catch { NotFound {} => 0u64 }
+            let _ = st_op.pop() catch { NotFound {} => Instr.Nop }
+            let _ = st_vt.pop() catch { NotFound {} => ValType.I32 }
+            let _ = st_ow.pop() catch { NotFound {} => 0u64 }
+            let _ = st_sao.pop() catch { NotFound {} => 0u64 }
+        }
+        return (false, false, 0, 0)
+    }
+    (true, has_sp_ep, sp_global, n_st)
+}
+
 priv fn run_sret_write_only_round(mut m: Module) -> bool {
     let n_funcs = m.funcs.len()
     if n_funcs <= 1 { return false }
     let num_imp = m.num_imported_funcs()
     let pinned = compute_pinned_funcs(m)
 
-    // Precompute caller stack frames for `$sp` epilogue soundness verification
-    let caller_frames: Vec<CallerSpFrame> = Vec.with_capacity<CallerSpFrame>(n_funcs)
+    let cf_hi: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
+    let cf_lo: Vec<u64> = Vec.with_capacity<u64>(n_funcs)
     for fi in 0..n_funcs {
-        caller_frames.push(detect_sp_frame(m, m.funcs[fi]))
+        let (h, l) = detect_sp_frame_packed(m, m.funcs[fi])
+        cf_hi.push(h); cf_lo.push(l)
     }
 
-    // Step 1: Find all candidate sret callees
-    let plans: Vec<SretCalleePlan> = []
+    let st_pcs: Vec<u64> = []
+    let st_op: Vec<Instr> = []
+    let st_vt: Vec<ValType> = []
+    let st_ow: Vec<u64> = []
+    let st_sao: Vec<u64> = []
+    let p_di: Vec<u64> = []
+    let p_rng: Vec<u64> = [] // (base << 32) | n_st
+    let p_sp: Vec<u64> = []  // (has_sp_ep << 32) | sp_global
     let plan_for_def: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
     for _ in 0..n_funcs { plan_for_def.push(NO_INDEX) }
 
     for di in 0..n_funcs {
-        let f_idx = num_imp + di.to_u32()
-        if pinned[f_idx.to_u64()] { continue }
-        if analyze_sret_callee(m, di, num_imp) is .Some(plan) {
-            if plan.stores.len() <= 4 {
-                let pid = plans.len().to_u32()
-                plan_for_def[di] = pid
-                plans.push(move plan)
-            }
+        if pinned[(num_imp + di.to_u32()).to_u64()] { continue }
+        let base_st = st_pcs.len()
+        let (ok, hsp, spg, nst) = analyze_sret_callee_flat(m, di, num_imp, mut st_pcs, mut st_op, mut st_vt, mut st_ow, mut st_sao)
+        if ok && nst <= 4 {
+            plan_for_def[di] = p_di.len().to_u32()
+            p_di.push(di)
+            p_rng.push((base_st << 32) | nst)
+            p_sp.push(((if hsp { 1u64 } else { 0u64 }) << 32) | spg.to_u64())
         }
     }
-    if plans.is_empty() { return false }
+    let n_plans = p_di.len()
+    if n_plans == 0 { return false }
 
-    // Step 2: Validate EVERY call site of every candidate across the entire module
-    let plan_ok: Vec<bool> = Vec.with_capacity<bool>(plans.len())
-    let plan_call_cnt: Vec<u32> = Vec.with_capacity<u32>(plans.len())
-    for _ in 0..plans.len() {
-        plan_ok.push(true)
-        plan_call_cnt.push(0)
-    }
+    let plan_ok: Vec<bool> = Vec.with_capacity<bool>(n_plans)
+    let plan_call_cnt: Vec<u32> = Vec.with_capacity<u32>(n_plans)
+    for _ in 0..n_plans { plan_ok.push(true); plan_call_cnt.push(0) }
 
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
-        let cframe = caller_frames[fi]
         let caller_n_locs = m.func_param_count(fi).to_u64() + m.funcs[fi].locals.len()
         let prev_end: u64 = 0
-
         for pc in 0..clen {
             if code[pc] is Instr.Call { func_idx } {
                 if func_idx >= num_imp {
@@ -461,49 +349,25 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
                         let pid = plan_for_def[cdi].to_u64()
                         plan_call_cnt[pid] = plan_call_cnt[pid] + 1
                         if !plan_ok[pid] { continue }
-
-                        // Avoid self-or-callee-caller conflict in the same round
-                        if plan_for_def[fi] != NO_INDEX {
-                            plan_ok[pid] = false
-                            continue
-                        }
-                        if caller_n_locs + 4 > 120 {
-                            plan_ok[pid] = false
-                            continue
-                        }
-
-                        let n_par = m.func_param_count(cdi)
-                        let spans = find_call_arg_spans_partial(code, pc, n_par, m)
-                        if spans.is_empty() || spans[0].start < prev_end {
-                            plan_ok[pid] = false
-                            continue
-                        }
-                        let addr = parse_caller_addr_expr(code, spans[0], pc)
-                        if !addr.valid {
-                            plan_ok[pid] = false
-                            continue
-                        }
-                        // If callee has an `$sp` epilogue AFTER sret stores, require caller arg 0
-                        // to be strictly inside the caller's own `$sp` frame on the same SP global!
-                        if plans[pid].has_sp_epilogue {
-                            let ok_sp = cframe.has_frame
-                                && cframe.sp_global == plans[pid].sp_global
-                                && addr.base_local == cframe.sp_local
-                            if !ok_sp {
-                                plan_ok[pid] = false
-                                continue
-                            }
-                            let base_off = if addr.has_add { addr.add_const.to_u64() } else { 0u64 }
-                            let fits = for si in 0..plans[pid].stores.len() {
-                                let end_off = base_off + plans[pid].stores[si].off.to_u64() + plans[pid].stores[si].width.to_u64()
-                                if end_off > cframe.frame_size.to_u64() { break false }
-                            } else {
-                                true
-                            }
-                            if !fits {
-                                plan_ok[pid] = false
-                                continue
-                            }
+                        if plan_for_def[fi] != NO_INDEX || caller_n_locs + 4 > 120 { plan_ok[pid] = false; continue }
+                        let spans = find_call_arg_spans_partial(code, pc, m.func_param_count(cdi), m)
+                        if spans.is_empty() || spans[0].start < prev_end { plan_ok[pid] = false; continue }
+                        let (aspan, aba) = parse_caller_addr_packed(code, spans[0], pc)
+                        if (aspan >> 63) == 0u64 { plan_ok[pid] = false; continue }
+                        if (p_sp[pid] >> 32) != 0u64 {
+                            let ok_sp = (cf_hi[fi] >> 32) != 0u64
+                                && (cf_hi[fi] & 0xFFFF_FFFFu64) == (p_sp[pid] & 0xFFFF_FFFFu64)
+                                && (aba >> 32) == (cf_lo[fi] >> 32)
+                            if !ok_sp { plan_ok[pid] = false; continue }
+                            let base_off = if ((aspan >> 62) & 1u64) != 0u64 { aba & 0xFFFF_FFFFu64 } else { 0u64 }
+                            let fsz = cf_lo[fi] & 0xFFFF_FFFFu64
+                            let bst = p_rng[pid] >> 32
+                            let nst = p_rng[pid] & 0xFFFF_FFFFu64
+                            let fits = for si in 0..nst {
+                                let ow = st_ow[bst + si]
+                                if base_off + (ow >> 32) + (ow & 0xFFFF_FFFFu64) > fsz { break false }
+                            } else { true }
+                            if !fits { plan_ok[pid] = false; continue }
                         }
                         prev_end = pc + 1
                     }
@@ -514,7 +378,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
 
     if !sret_finalize_plan_ok(plan_call_cnt, mut plan_ok) { return false }
 
-    // Step 3: Rewrite all callers first (while original callee param counts are still in m.types!)
+    // Rewrite callers
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
@@ -525,7 +389,8 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
         for _ in 0..clen { delete_mask.push(false) }
         let hit_pcs: Vec<u64> = []
         let hit_pids: Vec<u64> = []
-        let hit_addrs: Vec<CallerAddrExpr> = []
+        let hit_aspan: Vec<u64> = []
+        let hit_aba: Vec<u64> = []
 
         for pc in 0..clen {
             if caller_code[pc] is Instr.Call { func_idx } {
@@ -534,15 +399,12 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
                     if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX {
                         let pid = plan_for_def[cdi].to_u64()
                         if plan_ok[pid] {
-                            let n_par = m.func_param_count(cdi)
-                            let spans = find_call_arg_spans_partial(caller_code, pc, n_par, m)
-                            let addr = parse_caller_addr_expr(caller_code, spans[0], pc)
-                            for k in addr.span_start..addr.span_end {
-                                delete_mask[k] = true
-                            }
-                            hit_pcs.push(pc)
-                            hit_pids.push(pid)
-                            hit_addrs.push(addr)
+                            let spans = find_call_arg_spans_partial(caller_code, pc, m.func_param_count(cdi), m)
+                            let (aspan, aba) = parse_caller_addr_packed(caller_code, spans[0], pc)
+                            let sst = (aspan >> 31) & 0x7FFF_FFFFu64
+                            let sen = aspan & 0x7FFF_FFFFu64
+                            for k in sst..sen { delete_mask[k] = true }
+                            hit_pcs.push(pc); hit_pids.push(pid); hit_aspan.push(aspan); hit_aba.push(aba)
                         }
                     }
                 }
@@ -553,80 +415,58 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
         let caller_n_params = m.func_param_count(fi)
         let new_sm = m.funcs[fi].simd_mem.clone()
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + hit_pcs.len() * 8)
-
-        // Reuse scratch locals per ValType across sret call sites in the same caller
         let tmp_pool_idx: Vec<u32> = []
         let tmp_pool_vt: Vec<ValType> = []
-
         let hi: u64 = 0
         for pc in 0..clen {
             if delete_mask[pc] { continue }
             new_code.push(caller_code[pc])
             if hi < hit_pcs.len() && hit_pcs[hi] == pc {
                 let pid = hit_pids[hi]
-                let addr = hit_addrs[hi]
-                let n_st = plans[pid].stores.len()
-
-                // Allocate/reuse `n_st` temp locals for returned scalars
+                let bst = p_rng[pid] >> 32
+                let n_st = p_rng[pid] & 0xFFFF_FFFFu64
                 let used: Vec<bool> = Vec.with_capacity<bool>(tmp_pool_idx.len() + n_st)
                 for _ in 0..tmp_pool_idx.len() { used.push(false) }
                 let tmps: Vec<u32> = Vec.with_capacity<u32>(n_st)
                 for si in 0..n_st {
-                    let vt = plans[pid].stores[si].val_vt
+                    let vt = st_vt[bst + si]
                     let found = NO_INDEX
                     for pi in 0..tmp_pool_idx.len() {
-                        if !used[pi] && tmp_pool_vt[pi] == vt {
-                            used[pi] = true
-                            found = tmp_pool_idx[pi]
-                            break
-                        }
+                        if !used[pi] && tmp_pool_vt[pi] == vt { used[pi] = true; found = tmp_pool_idx[pi]; break }
                     }
                     if found != NO_INDEX {
                         tmps.push(found)
                     } else {
                         let ni = caller_n_params + new_locals.len().to_u32()
-                        new_locals.push(vt)
-                        tmp_pool_idx.push(ni)
-                        tmp_pool_vt.push(vt)
-                        used.push(true)
-                        tmps.push(ni)
+                        new_locals.push(vt); tmp_pool_idx.push(ni); tmp_pool_vt.push(vt); used.push(true); tmps.push(ni)
                     }
                 }
-
-                // Pop multi-value returns in reverse order into tmps
                 let si = n_st
-                while si > 0 {
-                    si -= 1
-                    new_code.push(Instr.LocalSet { idx: tmps[si] })
-                }
-
-                // Store each returned field into caller's target address in original order!
+                while si > 0 { si -= 1; push_lset(mut new_code, tmps[si]) }
                 for k in 0..n_st {
-                    emit_caller_addr(addr, mut new_code)
-                    new_code.push(Instr.LocalGet { idx: tmps[k] })
-                    let st = plans[pid].stores[k]
-                    emit_remapped_memop(st.store_op, st.simd_align, st.simd_offset, mut new_sm, mut new_code)
+                    emit_caller_addr_packed(hit_aspan[hi], hit_aba[hi], mut new_code)
+                    push_lget(mut new_code, tmps[k])
+                    emit_remapped_memop(st_op[bst + k], st_sao[bst + k], mut new_sm, mut new_code)
                 }
                 hi += 1
             }
         }
-
         m.funcs[fi].locals = move new_locals
         m.funcs[fi].code = move new_code
         m.funcs[fi].simd_mem = move new_sm
     }
 
-    // Step 4: Rewrite each accepted sret callee (drop param 0, return multi-value results)
-    for pid in 0..plans.len() {
+    // Rewrite callees
+    for pid in 0..n_plans {
         if !plan_ok[pid] { continue }
-        let di = plans[pid].def_i
-        let orig_tidx = m.funcs[di].type_idx.to_u64()
-        let orig_params = m.types[orig_tidx].params.clone()
+        let di = p_di[pid]
+        let bst = p_rng[pid] >> 32
+        let n_st = p_rng[pid] & 0xFFFF_FFFFu64
+        let orig_params = m.types[m.funcs[di].type_idx.to_u64()].params.clone()
         let new_params: Vec<ValType> = Vec.with_capacity<ValType>(orig_params.len() - 1)
         for p in 1..orig_params.len() { new_params.push(orig_params[p]) }
-        let n_st = plans[pid].stores.len()
         let new_results: Vec<ValType> = Vec.with_capacity<ValType>(n_st)
-        for si in 0..n_st { new_results.push(plans[pid].stores[si].val_vt) }
+        for si in 0..n_st { new_results.push(st_vt[bst + si]) }
 
         let new_tidx = find_or_add_func_type(mut m, move new_params, move new_results)
         let new_n_params = (orig_params.len() - 1).to_u32()
@@ -634,7 +474,7 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
         let ret_tmps: Vec<u32> = Vec.with_capacity<u32>(n_st)
         for si in 0..n_st {
             let li = new_n_params + new_locals.len().to_u32()
-            new_locals.push(plans[pid].stores[si].val_vt)
+            new_locals.push(st_vt[bst + si])
             ret_tmps.push(li)
         }
 
@@ -644,138 +484,101 @@ priv fn run_sret_write_only_round(mut m: Module) -> bool {
         let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + n_st)
         let si_cur: u64 = 0
         for pc in 0..body_len {
-            if si_cur < n_st && pc == plans[pid].stores[si_cur].get0_pc {
-                continue
-            }
-            if si_cur < n_st && pc == plans[pid].stores[si_cur].store_pc {
-                new_code.push(Instr.LocalSet { idx: ret_tmps[si_cur] })
+            if si_cur < n_st && pc == (st_pcs[bst + si_cur] >> 32) { continue }
+            if si_cur < n_st && pc == (st_pcs[bst + si_cur] & 0xFFFF_FFFFu64) {
+                push_lset(mut new_code, ret_tmps[si_cur])
                 si_cur += 1
                 continue
             }
             new_code.push(sret_shift_local_op(old_code[pc], 0, 1))
         }
-        for k in 0..n_st {
-            new_code.push(Instr.LocalGet { idx: ret_tmps[k] })
-        }
-        new_code.push(Instr.End)
+        for k in 0..n_st { push_lget(mut new_code, ret_tmps[k]) }
+        push_ctrl(mut new_code, 4u32)
 
         m.funcs[di].type_idx = new_tidx
         m.funcs[di].locals = move new_locals
         m.funcs[di].code = move new_code
     }
-
     true
 }
 
 // ============================================================================
-// Phase 2: Read-Only &Struct Param 0 -> Direct Scalar Params
+// Phase 2: Read-Only &Struct Param 0 -> Direct Scalar Params (flat buffers!)
 // ============================================================================
 
-@derive(Copy)
-priv struct RoLoadField {
-    load_op: Instr
-    val_vt: ValType
-    off: u32
-    width: u32
-    simd_align: u32
-    simd_offset: u32
-    is_uncond: bool
-}
-
-priv struct RoCalleePlan {
-    def_i: u64
-    fields: Vec<RoLoadField>
-}
-
-priv fn ro_field_eq(a: RoLoadField, b: RoLoadField) -> bool {
-    if a.val_vt != b.val_vt || a.off != b.off || a.width != b.width {
+priv fn ro_fld_eq(op_a: Instr, vt_a: ValType, ow_a: u64, sao_a: u64, op_b: Instr, vt_b: ValType, ow_b: u64, sao_b: u64) -> bool {
+    if vt_a != vt_b || ow_a != ow_b { return false }
+    if op_a is Instr.SimdMem { sub: sa, .. } {
+        if op_b is Instr.SimdMem { sub: sb, .. } { return sa == sb && (sao_a & 0xFFFF_FFFFu64) == (sao_b & 0xFFFF_FFFFu64) }
         return false
     }
-    match a.load_op {
-        Instr.SimdMem { sub: sa, .. } => {
-            if b.load_op is Instr.SimdMem { sub: sb, .. } {
-                sa == sb && a.simd_offset == b.simd_offset
-            } else {
-                false
-            }
-        }
-        _ => a.load_op == b.load_op
-    }
+    op_a == op_b
 }
 
-priv fn analyze_ro_struct_callee(m: Module, def_i: u64, num_imp: u32, max_fields: u64) -> Option<RoCalleePlan> {
+priv fn analyze_ro_struct_flat(
+    m: Module,
+    def_i: u64,
+    num_imp: u32,
+    mut fl_op: Vec<Instr>,
+    mut fl_vt: Vec<ValType>,
+    mut fl_ow: Vec<u64>,
+    mut fl_sao: Vec<u64>,
+) -> u64 {
     let f = m.funcs[def_i]
     let ft_idx = f.type_idx.to_u64()
-    if ft_idx >= m.types.len() { return .None }
+    if ft_idx >= m.types.len() { return 0 }
     let ft = m.types[ft_idx]
-    if ft.params.is_empty() || ft.params[0] != ValType.I32 { return .None }
+    if ft.params.is_empty() || ft.params[0] != ValType.I32 { return 0 }
     let clen = f.code.len()
-    if clen < 3 || f.code[clen - 1] != Instr.End { return .None }
+    if clen < 3 || f.code[clen - 1] != Instr.End { return 0 }
     let body_len = clen - 1
     let self_idx = num_imp + def_i.to_u32()
 
-    let fields: Vec<RoLoadField> = []
+    let base_idx = fl_op.len()
+    let fl_uncond: Vec<bool> = []
     let uncond_max_end: u64 = 0
     let in_entry = true
     let seen_mem_write = false
     let pc: u64 = 0
+    let ok = true
 
     while pc < body_len {
         let op = f.code[pc]
         match op {
-            Instr.LocalSet { idx } => { if idx == 0 { return .None } }
-            Instr.LocalTee { idx } => { if idx == 0 { return .None } }
+            Instr.LocalSet { idx } | Instr.LocalTee { idx } => { if idx == 0 { ok = false; break } }
             Instr.Call { func_idx } => {
-                if func_idx == self_idx { return .None }
-                in_entry = false
-                seen_mem_write = true
+                if func_idx == self_idx { ok = false; break }
+                in_entry = false; seen_mem_write = true
             }
             Instr.CallIndirect { .. } => { in_entry = false; seen_mem_write = true }
-            Instr.ReturnCall { .. } => return .None
-            Instr.ReturnCallIndirect { .. } => return .None
-            Instr.Block { .. } => in_entry = false
-            Instr.Loop { .. } => in_entry = false
-            Instr.If { .. } => in_entry = false
-            Instr.Br { .. } => in_entry = false
-            Instr.BrIf { .. } => in_entry = false
-            Instr.BrTable { .. } => in_entry = false
-            Instr.Return => in_entry = false
-            Instr.Unreachable => in_entry = false
+            Instr.ReturnCall { .. } | Instr.ReturnCallIndirect { .. } => { ok = false; break }
+            Instr.Block { .. } | Instr.Loop { .. } | Instr.If { .. } | Instr.Br { .. }
+            | Instr.BrIf { .. } | Instr.BrTable { .. } | Instr.Return | Instr.Unreachable => in_entry = false
             Instr.LocalGet { idx } => {
                 if idx == 0 {
-                    if seen_mem_write || pc + 1 >= body_len { return .None }
+                    if seen_mem_write || pc + 1 >= body_len { ok = false; break }
                     let lop = f.code[pc + 1]
                     if load_info_of(lop, f) is .Some((vt, off, width, s_al, s_off)) {
-                        let fld = RoLoadField {
-                            load_op: lop
-                            val_vt: vt
-                            off
-                            width
-                            simd_align: s_al
-                            simd_offset: s_off
-                            is_uncond: in_entry
-                        }
+                        let ow = (off.to_u64() << 32) | width.to_u64()
+                        let sao = (s_al.to_u64() << 32) | s_off.to_u64()
                         if in_entry {
                             let end_o = off.to_u64() + width.to_u64()
                             if end_o > uncond_max_end { uncond_max_end = end_o }
                         }
-                        let exists = for fi in 0..fields.len() {
-                            if ro_field_eq(fields[fi], fld) {
-                                if in_entry { fields[fi].is_uncond = true }
+                        let nf = fl_op.len() - base_idx
+                        let exists = for fi in 0..nf {
+                            if ro_fld_eq(fl_op[base_idx + fi], fl_vt[base_idx + fi], fl_ow[base_idx + fi], fl_sao[base_idx + fi], lop, vt, ow, sao) {
+                                if in_entry { fl_uncond[fi] = true }
                                 break true
                             }
-                        } else {
-                            false
-                        }
+                        } else { false }
                         if !exists {
-                            if fields.len() >= max_fields { return .None }
-                            fields.push(fld)
+                            if nf >= 4 { ok = false; break }
+                            fl_op.push(lop); fl_vt.push(vt); fl_ow.push(ow); fl_sao.push(sao); fl_uncond.push(in_entry)
                         }
                         pc += 2
                         continue
-                    } else {
-                        return .None
-                    }
+                    } else { ok = false; break }
                 }
             }
             _ => {
@@ -786,29 +589,39 @@ priv fn analyze_ro_struct_callee(m: Module, def_i: u64, num_imp: u32, max_fields
         pc += 1
     }
 
-    if fields.is_empty() || uncond_max_end == 0 { return .None }
-    if ft.params.len() + fields.len() - 1 > 16 { return .None }
+    let nf = fl_op.len() - base_idx
+    if !ok || nf == 0 || uncond_max_end == 0 || ft.params.len() + nf - 1 > 16 {
+        while fl_op.len() > base_idx {
+            let _ = fl_op.pop() catch { NotFound {} => Instr.Nop }
+            let _ = fl_vt.pop() catch { NotFound {} => ValType.I32 }
+            let _ = fl_ow.pop() catch { NotFound {} => 0u64 }
+            let _ = fl_sao.pop() catch { NotFound {} => 0u64 }
+        }
+        return 0
+    }
 
-    // Soundness proof: every conditional field MUST have `off + width <= uncond_max_end`
-    // so loading the max-end unconditional field FIRST proves all other fields in-bounds!
     let anchor_i: u64 = 0
-    for i in 0..fields.len() {
-        let eo = fields[i].off.to_u64() + fields[i].width.to_u64()
-        if !fields[i].is_uncond && eo > uncond_max_end {
-            return .None
+    for i in 0..nf {
+        let eo = (fl_ow[base_idx + i] >> 32) + (fl_ow[base_idx + i] & 0xFFFF_FFFFu64)
+        if !fl_uncond[i] && eo > uncond_max_end {
+            while fl_op.len() > base_idx {
+                let _ = fl_op.pop() catch { NotFound {} => Instr.Nop }
+                let _ = fl_vt.pop() catch { NotFound {} => ValType.I32 }
+                let _ = fl_ow.pop() catch { NotFound {} => 0u64 }
+                let _ = fl_sao.pop() catch { NotFound {} => 0u64 }
+            }
+            return 0
         }
-        if fields[i].is_uncond && eo == uncond_max_end {
-            anchor_i = i
-        }
+        if fl_uncond[i] && eo == uncond_max_end { anchor_i = i }
     }
-    // Move the unconditional max-end anchor load to index 0 so callers evaluate it FIRST!
     if anchor_i != 0 {
-        let tmp = fields[0]
-        fields[0] = fields[anchor_i]
-        fields[anchor_i] = tmp
+        let ai = base_idx + anchor_i
+        let t_op = fl_op[base_idx]; fl_op[base_idx] = fl_op[ai]; fl_op[ai] = t_op
+        let t_vt = fl_vt[base_idx]; fl_vt[base_idx] = fl_vt[ai]; fl_vt[ai] = t_vt
+        let t_ow = fl_ow[base_idx]; fl_ow[base_idx] = fl_ow[ai]; fl_ow[ai] = t_ow
+        let t_sao = fl_sao[base_idx]; fl_sao[base_idx] = fl_sao[ai]; fl_sao[ai] = t_sao
     }
-
-    .Some(RoCalleePlan { def_i, fields: move fields })
+    nf
 }
 
 priv fn run_ro_struct_round(mut m: Module) -> bool {
@@ -816,38 +629,37 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
     if n_funcs <= 1 { return false }
     let num_imp = m.num_imported_funcs()
     let pinned = compute_pinned_funcs(m)
-    let max_fields: u64 = 4
 
-    let plans: Vec<RoCalleePlan> = []
+    let fl_op: Vec<Instr> = []
+    let fl_vt: Vec<ValType> = []
+    let fl_ow: Vec<u64> = []
+    let fl_sao: Vec<u64> = []
+    let p_di: Vec<u64> = []
+    let p_rng: Vec<u64> = []
     let plan_for_def: Vec<u32> = Vec.with_capacity<u32>(n_funcs)
     for _ in 0..n_funcs { plan_for_def.push(NO_INDEX) }
 
     for di in 0..n_funcs {
-        let f_idx = num_imp + di.to_u32()
-        if pinned[f_idx.to_u64()] { continue }
-        if analyze_ro_struct_callee(m, di, num_imp, max_fields) is .Some(plan) {
-            let pid = plans.len().to_u32()
-            plan_for_def[di] = pid
-            plans.push(move plan)
+        if pinned[(num_imp + di.to_u32()).to_u64()] { continue }
+        let base_fl = fl_op.len()
+        let nf = analyze_ro_struct_flat(m, di, num_imp, mut fl_op, mut fl_vt, mut fl_ow, mut fl_sao)
+        if nf > 0 {
+            plan_for_def[di] = p_di.len().to_u32()
+            p_di.push(di)
+            p_rng.push((base_fl << 32) | nf)
         }
     }
-    if plans.is_empty() { return false }
+    let n_plans = p_di.len()
+    if n_plans == 0 { return false }
 
-    // Validate EVERY call site across the module:
-    //   - Arg 0 MUST be a pure `LocalGet base` or `LocalGet base + K`
-    //   - NO memory write may occur between arg 0 and `call` (because we evaluate loads right where arg 0 was!)
-    let plan_ok: Vec<bool> = Vec.with_capacity<bool>(plans.len())
-    let plan_call_cnt: Vec<u32> = Vec.with_capacity<u32>(plans.len())
-    for _ in 0..plans.len() {
-        plan_ok.push(true)
-        plan_call_cnt.push(0)
-    }
+    let plan_ok: Vec<bool> = Vec.with_capacity<bool>(n_plans)
+    let plan_call_cnt: Vec<u32> = Vec.with_capacity<u32>(n_plans)
+    for _ in 0..n_plans { plan_ok.push(true); plan_call_cnt.push(0) }
 
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
-        let clen = code.len()
         let prev_end: u64 = 0
-        for pc in 0..clen {
+        for pc in 0..code.len() {
             if code[pc] is Instr.Call { func_idx } {
                 if func_idx >= num_imp {
                     let cdi = (func_idx - num_imp).to_u64()
@@ -855,32 +667,14 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
                         let pid = plan_for_def[cdi].to_u64()
                         plan_call_cnt[pid] = plan_call_cnt[pid] + 1
                         if !plan_ok[pid] { continue }
-                        if plan_for_def[fi] != NO_INDEX {
-                            plan_ok[pid] = false
-                            continue
-                        }
-                        let n_par = m.func_param_count(cdi)
-                        let spans = find_call_arg_spans_partial(code, pc, n_par, m)
-                        if spans.is_empty() || spans[0].start < prev_end {
-                            plan_ok[pid] = false
-                            continue
-                        }
-                        let addr = parse_caller_addr_expr(code, spans[0], pc)
-                        if !addr.valid {
-                            plan_ok[pid] = false
-                            continue
-                        }
-                        // Ensure remaining args (spans[0].end .. pc) are strictly pure & non-trapping
-                        // so hoisting the loads to arg 0's position cannot change trap/store order!
-                        let clean_tail = for k in addr.span_end..pc {
-                            if !instr_is_pure(code[k]) { break false }
-                        } else {
-                            true
-                        }
-                        if !clean_tail {
-                            plan_ok[pid] = false
-                            continue
-                        }
+                        if plan_for_def[fi] != NO_INDEX { plan_ok[pid] = false; continue }
+                        let spans = find_call_arg_spans_partial(code, pc, m.func_param_count(cdi), m)
+                        if spans.is_empty() || spans[0].start < prev_end { plan_ok[pid] = false; continue }
+                        let (aspan, _) = parse_caller_addr_packed(code, spans[0], pc)
+                        if (aspan >> 63) == 0u64 { plan_ok[pid] = false; continue }
+                        let sen = aspan & 0x7FFF_FFFFu64
+                        let clean_tail = for k in sen..pc { if !instr_is_pure(code[k]) { break false } } else { true }
+                        if !clean_tail { plan_ok[pid] = false; continue }
                         prev_end = pc + 1
                     }
                 }
@@ -890,18 +684,16 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
 
     if !sret_finalize_plan_ok(plan_call_cnt, mut plan_ok) { return false }
 
-    // Rewrite callers: replace arg 0 span with field loads `fld[0] .. fld[k-1]`!
+    // Rewrite callers
     for fi in 0..n_funcs {
         let code = m.funcs[fi].code
         let clen = code.len()
         if !sret_caller_has_plan_hit(code, num_imp, n_funcs, plan_for_def, plan_ok) { continue }
 
         let caller_code = code.clone()
-        let repl_start: Vec<u64> = []
-        let repl_end: Vec<u64> = []
         let repl_pid: Vec<u64> = []
-        let repl_addr: Vec<CallerAddrExpr> = []
-
+        let repl_aspan: Vec<u64> = []
+        let repl_aba: Vec<u64> = []
         for pc in 0..clen {
             if caller_code[pc] is Instr.Call { func_idx } {
                 if func_idx >= num_imp {
@@ -909,13 +701,9 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
                     if cdi < n_funcs && plan_for_def[cdi] != NO_INDEX {
                         let pid = plan_for_def[cdi].to_u64()
                         if plan_ok[pid] {
-                            let n_par = m.func_param_count(cdi)
-                            let spans = find_call_arg_spans_partial(caller_code, pc, n_par, m)
-                            let addr = parse_caller_addr_expr(caller_code, spans[0], pc)
-                            repl_start.push(addr.span_start)
-                            repl_end.push(addr.span_end)
-                            repl_pid.push(pid)
-                            repl_addr.push(addr)
+                            let spans = find_call_arg_spans_partial(caller_code, pc, m.func_param_count(cdi), m)
+                            let (aspan, aba) = parse_caller_addr_packed(caller_code, spans[0], pc)
+                            repl_pid.push(pid); repl_aspan.push(aspan); repl_aba.push(aba)
                         }
                     }
                 }
@@ -923,40 +711,39 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
         }
 
         let new_sm = m.funcs[fi].simd_mem.clone()
-        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + repl_start.len() * 8)
+        let new_code: Vec<Instr> = Vec.with_capacity<Instr>(clen + repl_pid.len() * 8)
         let ri: u64 = 0
         let pc: u64 = 0
         while pc < clen {
-            if ri < repl_start.len() && pc == repl_start[ri] {
+            if ri < repl_pid.len() && pc == ((repl_aspan[ri] >> 31) & 0x7FFF_FFFFu64) {
                 let pid = repl_pid[ri]
-                let addr = repl_addr[ri]
-                for fi_k in 0..plans[pid].fields.len() {
-                    emit_caller_addr(addr, mut new_code)
-                    let fld = plans[pid].fields[fi_k]
-                    emit_remapped_memop(fld.load_op, fld.simd_align, fld.simd_offset, mut new_sm, mut new_code)
+                let bfl = p_rng[pid] >> 32
+                let nfl = p_rng[pid] & 0xFFFF_FFFFu64
+                for fk in 0..nfl {
+                    emit_caller_addr_packed(repl_aspan[ri], repl_aba[ri], mut new_code)
+                    emit_remapped_memop(fl_op[bfl + fk], fl_sao[bfl + fk], mut new_sm, mut new_code)
                 }
-                pc = repl_end[ri]
+                pc = repl_aspan[ri] & 0x7FFF_FFFFu64
                 ri += 1
             } else {
                 new_code.push(caller_code[pc])
                 pc += 1
             }
         }
-
         m.funcs[fi].code = move new_code
         m.funcs[fi].simd_mem = move new_sm
     }
 
-    // Rewrite each accepted RO &Struct callee: replace param 0 with `k` scalar params!
-    for pid in 0..plans.len() {
+    // Rewrite callees
+    for pid in 0..n_plans {
         if !plan_ok[pid] { continue }
-        let di = plans[pid].def_i
-        let orig_tidx = m.funcs[di].type_idx.to_u64()
-        let orig_params = m.types[orig_tidx].params.clone()
-        let new_results = m.types[orig_tidx].results.clone()
-        let k_flds = plans[pid].fields.len()
+        let di = p_di[pid]
+        let bfl = p_rng[pid] >> 32
+        let k_flds = p_rng[pid] & 0xFFFF_FFFFu64
+        let orig_params = m.types[m.funcs[di].type_idx.to_u64()].params.clone()
+        let new_results = m.types[m.funcs[di].type_idx.to_u64()].results.clone()
         let new_params: Vec<ValType> = Vec.with_capacity<ValType>(k_flds + orig_params.len() - 1)
-        for fi_k in 0..k_flds { new_params.push(plans[pid].fields[fi_k].val_vt) }
+        for fk in 0..k_flds { new_params.push(fl_vt[bfl + fk]) }
         for p in 1..orig_params.len() { new_params.push(orig_params[p]) }
         let new_tidx = find_or_add_func_type(mut m, move new_params, move new_results)
 
@@ -969,23 +756,15 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
             let op = f_ref.code[pc]
             if op == (Instr.LocalGet { idx: 0 }) && pc + 1 < clen {
                 if load_info_of(f_ref.code[pc + 1], f_ref) is .Some((vt, off, width, s_al, s_off)) {
-                    let probe = RoLoadField {
-                        load_op: f_ref.code[pc + 1]
-                        val_vt: vt
-                        off
-                        width
-                        simd_align: s_al
-                        simd_offset: s_off
-                        is_uncond: false
-                    }
+                    let ow = (off.to_u64() << 32) | width.to_u64()
+                    let sao = (s_al.to_u64() << 32) | s_off.to_u64()
                     let slot: u32 = 0
-                    for fi_k in 0..k_flds {
-                        if ro_field_eq(plans[pid].fields[fi_k], probe) {
-                            slot = fi_k.to_u32()
-                            break
+                    for fk in 0..k_flds {
+                        if ro_fld_eq(fl_op[bfl + fk], fl_vt[bfl + fk], fl_ow[bfl + fk], fl_sao[bfl + fk], f_ref.code[pc + 1], vt, ow, sao) {
+                            slot = fk.to_u32(); break
                         }
                     }
-                    new_code.push(Instr.LocalGet { idx: slot })
+                    push_lget(mut new_code, slot)
                     pc += 2
                     continue
                 }
@@ -993,29 +772,19 @@ priv fn run_ro_struct_round(mut m: Module) -> bool {
             new_code.push(sret_shift_local_op(op, shift, 0))
             pc += 1
         }
-
         m.funcs[di].type_idx = new_tidx
         m.funcs[di].code = move new_code
     }
-
     true
 }
 
 pub fn pass_sret_scalarize(mut m: Module, level: OptLevel) -> bool {
-    // Strictly speed levels (-O2 / -O3): in -Os/-Oz call-site store glue adds raw/Brotli bytes
-    // and extra converge iterations; in -O2/-O3 it breaks shadow-stack escapes for huge speedups!
-    if level != OptLevel.O2 && level != OptLevel.O3 {
-        return false
-    }
+    if level != OptLevel.O2 && level != OptLevel.O3 { return false }
     let any_changed = false
     for _ in 0..2 {
         let ch1 = run_sret_write_only_round(mut m)
         let ch2 = run_ro_struct_round(mut m)
-        if ch1 || ch2 {
-            any_changed = true
-        } else {
-            break
-        }
+        if ch1 || ch2 { any_changed = true } else { break }
     }
     any_changed
 }

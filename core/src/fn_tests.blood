@@ -3041,3 +3041,133 @@ test "overdrive_v12_tail_recursion_elim" {
     m_sp.globals.push(GlobalDef { val_type: ValType.I32, mutable: true, init: [Instr.I32Const { v: 65536 }, Instr.End] })
     assert !pass_tail_recursion_elim(mut m_sp, OptLevel.O3)
 }
+
+test "overdrive_v13_simd_v3_and_tree_slp" {
+    // 1. SIMD128 v3 Predicated `v128.bitselect` If-Conversion: in-place `f32x4` ReLU clamp (`x < 0.0 ? 0.0 : x`)!
+    let m_pred = make_test_module([ValType.I32, ValType.I64], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.F32Const { bits: 0u32 },
+        Instr.LocalGet { idx: 0 },
+        Instr.F32Load { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 0 },
+        Instr.F32Load { align: 2, offset: 0 },
+        Instr.F32Const { bits: 0u32 },
+        Instr.F32Lt,
+        Instr.Select,
+        Instr.F32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 4 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I64Const { v: 1i64 }, Instr.I64Sub, Instr.LocalTee { idx: 1 },
+        Instr.I64Const { v: 0i64 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_pred, OptLevel.O3)
+    let has_bitsel = for op in m_pred.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_V128_BITSELECT }) { break true }
+    } else { false }
+    assert has_bitsel
+    assert !pass_loop_sroa_and_simd(mut m_pred, OptLevel.O3)
+
+    // 2. SIMD128 v3 `i8x16.swizzle` 16-Byte LUT Loop (`dst[i] = lut[src[i] & 15]`)!
+    let m_swiz = make_test_module([ValType.I32, ValType.I32, ValType.I32, ValType.I64], [], [], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 0 },
+        Instr.LocalGet { idx: 2 },
+        Instr.LocalGet { idx: 1 },
+        Instr.I32Load8U { align: 0, offset: 0 },
+        Instr.I32Const { v: 15 },
+        Instr.I32And,
+        Instr.I32Add,
+        Instr.I32Load8U { align: 0, offset: 0 },
+        Instr.I32Store8 { align: 0, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 3 }, Instr.I64Const { v: 1i64 }, Instr.I64Sub, Instr.LocalTee { idx: 3 },
+        Instr.I64Const { v: 0i64 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_swiz, OptLevel.O3)
+    let has_swizzle = for op in m_swiz.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_I8X16_SWIZZLE }) { break true }
+    } else { false }
+    assert has_swizzle
+    assert !pass_loop_sroa_and_simd(mut m_swiz, OptLevel.O3)
+
+    // 3. SIMD128 v3 Widening `i16x8` Dot-Product (`i32x4.dot_i16x8_s`)!
+    let m_wdot = make_test_module([ValType.I32, ValType.I32, ValType.I64], [ValType.I32], [ValType.I32], [
+        Instr.Loop { bt: BlockType.Empty },
+        Instr.LocalGet { idx: 3 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Load16S { align: 1, offset: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Load16S { align: 1, offset: 0 },
+        Instr.I32Mul,
+        Instr.I32Add,
+        Instr.LocalSet { idx: 3 },
+        Instr.LocalGet { idx: 0 }, Instr.I32Const { v: 2 }, Instr.I32Add, Instr.LocalSet { idx: 0 },
+        Instr.LocalGet { idx: 1 }, Instr.I32Const { v: 2 }, Instr.I32Add, Instr.LocalSet { idx: 1 },
+        Instr.LocalGet { idx: 2 }, Instr.I64Const { v: 1i64 }, Instr.I64Sub, Instr.LocalTee { idx: 2 },
+        Instr.I64Const { v: 0i64 }, Instr.I64Ne, Instr.BrIf { depth: 0 },
+        Instr.End,
+        Instr.LocalGet { idx: 3 },
+        Instr.End,
+    ])
+    assert pass_loop_sroa_and_simd(mut m_wdot, OptLevel.O3)
+    let has_dot16 = for op in m_wdot.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_I32X4_DOT_I16X8_S }) { break true }
+    } else { false }
+    assert has_dot16
+    assert !pass_loop_sroa_and_simd(mut m_wdot, OptLevel.O3)
+
+    // 4. Bottom-Up Tree SLP: 4-lane `f32x4` tree with contiguous load + splat + packed distinct `v128.const`!
+    let m_slp4 = make_test_module([], [], [], [
+        Instr.I32Const { v: 64 }, Instr.I32Const { v: 128 }, Instr.F32Load { align: 2, offset: 0 }, Instr.F32Const { bits: 0x4000_0000u32 }, Instr.F32Mul, Instr.F32Const { bits: 0x3F80_0000u32 }, Instr.F32Add, Instr.F32Store { align: 2, offset: 0 },
+        Instr.I32Const { v: 64 }, Instr.I32Const { v: 128 }, Instr.F32Load { align: 2, offset: 4 }, Instr.F32Const { bits: 0x4000_0000u32 }, Instr.F32Mul, Instr.F32Const { bits: 0x4000_0000u32 }, Instr.F32Add, Instr.F32Store { align: 2, offset: 4 },
+        Instr.I32Const { v: 64 }, Instr.I32Const { v: 128 }, Instr.F32Load { align: 2, offset: 8 }, Instr.F32Const { bits: 0x4000_0000u32 }, Instr.F32Mul, Instr.F32Const { bits: 0x4040_0000u32 }, Instr.F32Add, Instr.F32Store { align: 2, offset: 8 },
+        Instr.I32Const { v: 64 }, Instr.I32Const { v: 128 }, Instr.F32Load { align: 2, offset: 12 }, Instr.F32Const { bits: 0x4000_0000u32 }, Instr.F32Mul, Instr.F32Const { bits: 0x4080_0000u32 }, Instr.F32Add, Instr.F32Store { align: 2, offset: 12 },
+        Instr.End,
+    ])
+    assert pass_tree_slp_vectorize(mut m_slp4, OptLevel.O3)
+    let has_f32_mul = for op in m_slp4.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_F32X4_MUL }) { break true }
+    } else { false }
+    let has_vconst = for op in m_slp4.funcs[0].code {
+        if op is Instr.SimdConst { sub: SIMD_V128_CONST, .. } { break true }
+    } else { false }
+    assert has_f32_mul && has_vconst && m_slp4.funcs[0].v128_consts.len() == 1
+    assert !pass_tree_slp_vectorize(mut m_slp4, OptLevel.O3)
+
+    // 5. Bottom-Up Tree SLP: 2-lane `f64x2` in-place `sqrt(p[k] + 1.0)` on `LocalGet` (page-safe guarded!)
+    let m_slp2 = make_test_module([ValType.I32], [], [], [
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 0 }, Instr.F64Load { align: 3, offset: 0 }, Instr.F64Const { bits: 0x3FF0_0000_0000_0000u64 }, Instr.F64Add, Instr.F64Sqrt, Instr.F64Store { align: 3, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 0 }, Instr.F64Load { align: 3, offset: 8 }, Instr.F64Const { bits: 0x3FF0_0000_0000_0000u64 }, Instr.F64Add, Instr.F64Sqrt, Instr.F64Store { align: 3, offset: 8 },
+        Instr.End,
+    ])
+    assert pass_tree_slp_vectorize(mut m_slp2, OptLevel.O3)
+    let has_f64_sqrt = for op in m_slp2.funcs[0].code {
+        if op == (Instr.SimdOp { sub: SIMD_F64X2_SQRT }) { break true }
+    } else { false }
+    assert has_f64_sqrt
+    assert !pass_tree_slp_vectorize(mut m_slp2, OptLevel.O3)
+
+    // 6. Negative Soundness:
+    //    (a) Different unknown pointers (`dst != src`) -> may alias, MUST reject!
+    let m_slp_alias = make_test_module([ValType.I32, ValType.I32], [], [], [
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 0 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.I32Store { align: 2, offset: 0 },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 4 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.I32Store { align: 2, offset: 4 },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 8 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.I32Store { align: 2, offset: 8 },
+        Instr.LocalGet { idx: 0 }, Instr.LocalGet { idx: 1 }, Instr.I32Load { align: 2, offset: 12 }, Instr.I32Const { v: 1 }, Instr.I32Add, Instr.I32Store { align: 2, offset: 12 },
+        Instr.End,
+    ])
+    assert !pass_tree_slp_vectorize(mut m_slp_alias, OptLevel.O3)
+
+    //    (b) Page-crossing constant address (`65524` + 16 crosses 64 KiB page boundary!) -> MUST reject!
+    let m_slp_pg = make_test_module([], [], [], [
+        Instr.I32Const { v: 65524 }, Instr.I32Const { v: 1 }, Instr.I32Store { align: 2, offset: 0 },
+        Instr.I32Const { v: 65524 }, Instr.I32Const { v: 2 }, Instr.I32Store { align: 2, offset: 4 },
+        Instr.I32Const { v: 65524 }, Instr.I32Const { v: 3 }, Instr.I32Store { align: 2, offset: 8 },
+        Instr.I32Const { v: 65524 }, Instr.I32Const { v: 4 }, Instr.I32Store { align: 2, offset: 12 },
+        Instr.End,
+    ])
+    assert !pass_tree_slp_vectorize(mut m_slp_pg, OptLevel.O3)
+}

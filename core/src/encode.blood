@@ -123,7 +123,7 @@ priv fn write_memarg(mut out: Vec<u8>, align: u32, offset: u32) {
     write_u32_leb(mut out, offset)
 }
 
-priv fn simple_opcode_byte(op: Instr) -> u8 {
+pub fn simple_opcode_byte(op: Instr) -> u8 {
     match op {
         Instr.Unreachable => 0x00
         Instr.Nop => 0x01
@@ -265,7 +265,7 @@ priv fn simple_opcode_byte(op: Instr) -> u8 {
     }
 }
 
-priv fn memarg_opcode_info(op: Instr) -> (u8, u32, u32) {
+pub fn memarg_opcode_info(op: Instr) -> (u8, u32, u32) {
     match op {
         Instr.I32Load { align, offset } => (0x28u8, align, offset)
         Instr.I64Load { align, offset } => (0x29u8, align, offset)
@@ -314,7 +314,7 @@ priv fn u32_imm_opcode_info(op: Instr) -> (u8, u32) {
     }
 }
 
-priv fn fc_opcode_info(op: Instr) -> (u8, u8, u32, u32) {
+pub fn fc_opcode_info(op: Instr) -> (u8, u8, u32, u32) {
     match op {
         Instr.I32TruncSatF32S => (0, 0, 0, 0)
         Instr.I32TruncSatF32U => (1, 0, 0, 0)
@@ -511,8 +511,8 @@ priv fn emit_custom_sections_after(
 }
 
 pub fn encode_module_with_stats(m: Module) -> (Vec<u8>, Vec<SectionStat>) {
-    let est = measure_module_bytes(m)
-    let out = Vec.with_capacity<u8>(est + 16)
+    let est = m.funcs.len() * 64 + 4096
+    let out = Vec.with_capacity<u8>(est)
     let stats: Vec<SectionStat> = []
     let sec_buf = Vec.with_capacity<u8>(4096)
     let body_buf = Vec.with_capacity<u8>(1024)
@@ -769,17 +769,8 @@ pub fn encode_module(m: Module) -> Vec<u8> {
 }
 
 // ============================================================================
-// Zero-Allocation Exact Canonical Encoded Byte-Size Measurer
+// Exact Canonical Encoded Byte-Size Measurer (reuses canonical encoder)
 // ============================================================================
-
-priv fn limits_size(lim: Limits) -> u64 {
-    let n = 1u64 + leb_u32_size(lim.min).to_u64()
-    if lim.max is .Some(m) {
-        n + leb_u32_size(m).to_u64()
-    } else {
-        n
-    }
-}
 
 priv fn blocktype_size(bt: BlockType) -> u64 {
     match bt {
@@ -844,192 +835,6 @@ pub fn instr_encoded_size(
     }
 }
 
-priv fn const_expr_size(expr: Vec<Instr>) -> u64 {
-    let sz: u64 = 0
-    for i in 0..expr.len() {
-        sz += match expr[i] {
-            Instr.GlobalGet { idx } => 1 + leb_u32_size(idx).to_u64()
-            Instr.I32Const { v } => 1 + leb_i32_size(v).to_u64()
-            Instr.I64Const { v } => 1 + leb_i64_size(v).to_u64()
-            Instr.F32Const { .. } => 5
-            Instr.F64Const { .. } => 9
-            Instr.RefNull { .. } => 2
-            Instr.RefFunc { func_idx } => 1 + leb_u32_size(func_idx).to_u64()
-            _ => 1
-        }
-    }
-    sz
-}
-
-priv fn section_wrapped_size(payload_len: u64) -> u64 {
-    1 + leb_u32_size(payload_len.to_u32()).to_u64() + payload_len
-}
-
 pub fn measure_module_bytes(m: Module) -> u64 {
-    let total: u64 = 8
-
-    for i in 0..m.custom_sections.len() {
-        let cs = m.custom_sections[i]
-        let payload = leb_u32_size(cs.name.len().to_u32()).to_u64() + cs.name.len() + cs.data.len()
-        total += section_wrapped_size(payload)
-    }
-
-    if !m.types.is_empty() {
-        let sz = leb_u32_size(m.types.len().to_u32()).to_u64()
-        for i in 0..m.types.len() {
-            let ft = m.types[i]
-            sz += 1 + leb_u32_size(ft.params.len().to_u32()).to_u64() + ft.params.len()
-                + leb_u32_size(ft.results.len().to_u32()).to_u64() + ft.results.len()
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.imports.is_empty() {
-        let sz = leb_u32_size(m.imports.len().to_u32()).to_u64()
-        for i in 0..m.imports.len() {
-            let imp = m.imports[i]
-            sz += leb_u32_size(imp.module.len().to_u32()).to_u64() + imp.module.len()
-                + leb_u32_size(imp.name.len().to_u32()).to_u64() + imp.name.len() + 1
-            match imp.desc {
-                ImportDesc.Func { type_idx } => sz += leb_u32_size(type_idx).to_u64()
-                ImportDesc.Table { tt } => sz += 1 + limits_size(tt.limits)
-                ImportDesc.Memory { limits } => sz += limits_size(limits)
-                ImportDesc.Global { .. } => sz += 2
-            }
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.funcs.is_empty() {
-        let sz = leb_u32_size(m.funcs.len().to_u32()).to_u64()
-        for i in 0..m.funcs.len() {
-            sz += leb_u32_size(m.funcs[i].type_idx).to_u64()
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.tables.is_empty() {
-        let sz = leb_u32_size(m.tables.len().to_u32()).to_u64()
-        for i in 0..m.tables.len() {
-            sz += 1 + limits_size(m.tables[i].limits)
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.memories.is_empty() {
-        let sz = leb_u32_size(m.memories.len().to_u32()).to_u64()
-        for i in 0..m.memories.len() {
-            sz += limits_size(m.memories[i])
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.globals.is_empty() {
-        let sz = leb_u32_size(m.globals.len().to_u32()).to_u64()
-        for i in 0..m.globals.len() {
-            sz += 2 + const_expr_size(m.globals[i].init)
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.exports.is_empty() {
-        let sz = leb_u32_size(m.exports.len().to_u32()).to_u64()
-        for i in 0..m.exports.len() {
-            let e = m.exports[i]
-            sz += leb_u32_size(e.name.len().to_u32()).to_u64() + e.name.len() + 1 + leb_u32_size(e.index).to_u64()
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if m.start is .Some(s) {
-        total += section_wrapped_size(leb_u32_size(s).to_u64())
-    }
-
-    if !m.elems.is_empty() {
-        let sz = leb_u32_size(m.elems.len().to_u32()).to_u64()
-        for i in 0..m.elems.len() {
-            let el = m.elems[i]
-            let flag = elem_segment_flag(el)
-            sz += leb_u32_size(flag).to_u64()
-            if flag == 2 || flag == 6 {
-                sz += leb_u32_size(el.table_idx).to_u64()
-            }
-            if el.mode == ElemMode.Active {
-                sz += const_expr_size(el.offset_expr)
-            }
-            if flag == 1 || flag == 2 || flag == 3 || flag == 5 || flag == 6 || flag == 7 {
-                sz += 1
-            }
-            if el.use_exprs {
-                sz += leb_u32_size(el.init_exprs.len().to_u32()).to_u64()
-                for j in 0..el.init_exprs.len() {
-                    sz += const_expr_size(el.init_exprs[j])
-                }
-            } else {
-                sz += leb_u32_size(el.func_idxs.len().to_u32()).to_u64()
-                for j in 0..el.func_idxs.len() {
-                    sz += leb_u32_size(el.func_idxs[j]).to_u64()
-                }
-            }
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if module_needs_data_count(m) {
-        total += section_wrapped_size(leb_u32_size(m.data.len().to_u32()).to_u64())
-    }
-
-    if !m.funcs.is_empty() {
-        let sz = leb_u32_size(m.funcs.len().to_u32()).to_u64()
-        for i in 0..m.funcs.len() {
-            let f = m.funcs[i]
-            // Count RLE local groups without allocating
-            let groups: u32 = 0
-            let loc_sz: u64 = 0
-            let run_len: u32 = 0
-            let has_run = false
-            let run_vt = ValType.I32
-            for j in 0..f.locals.len() {
-                let vt = f.locals[j]
-                if has_run && run_vt == vt {
-                    run_len += 1
-                } else {
-                    if has_run {
-                        loc_sz += leb_u32_size(run_len).to_u64() + 1
-                    }
-                    has_run = true
-                    run_vt = vt
-                    run_len = 1
-                    groups += 1
-                }
-            }
-            if has_run {
-                loc_sz += leb_u32_size(run_len).to_u64() + 1
-            }
-            let body_sz = leb_u32_size(groups).to_u64() + loc_sz
-            for j in 0..f.code.len() {
-                body_sz += instr_encoded_size(f.code[j], f.br_tables, f.simd_mem, f.select_types)
-            }
-            sz += leb_u32_size(body_sz.to_u32()).to_u64() + body_sz
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    if !m.data.is_empty() {
-        let sz = leb_u32_size(m.data.len().to_u32()).to_u64()
-        for i in 0..m.data.len() {
-            let d = m.data[i]
-            if d.passive {
-                sz += 1
-            } else if d.mem_idx == 0 {
-                sz += 1 + const_expr_size(d.offset_expr)
-            } else {
-                sz += 1 + leb_u32_size(d.mem_idx).to_u64() + const_expr_size(d.offset_expr)
-            }
-            sz += leb_u32_size(d.bytes.len().to_u32()).to_u64() + d.bytes.len()
-        }
-        total += section_wrapped_size(sz)
-    }
-
-    total
+    encode_module(m).len()
 }

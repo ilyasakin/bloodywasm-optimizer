@@ -124,6 +124,7 @@ priv enum PassId {
     BceFusion
     LoopSroa
     GvnLicm
+    TreeSlp
     Coalesce
     DedupTypes
     Dae
@@ -169,6 +170,7 @@ priv fn pass_id_name(id: PassId, is_post: bool) -> str {
         PassId.BceFusion => "bce-fusion"
         PassId.LoopSroa => "loop-sroa-simd"
         PassId.GvnLicm => "gvn-rle-dse-licm"
+        PassId.TreeSlp => "tree-slp-vectorize"
         PassId.Coalesce => "coalesce-reorder-locals"
         PassId.DedupTypes => "dedup-types"
         PassId.Dae => "dae"
@@ -235,6 +237,7 @@ priv fn exec_pass(
         PassId.BceFusion => pass_bce_and_load_store_fusion(mut m, lvl)
         PassId.LoopSroa => pass_loop_sroa_and_simd(mut m, lvl)
         PassId.GvnLicm => run_gvn_licm_with_ctx(mut m, opts)
+        PassId.TreeSlp => pass_tree_slp_vectorize(mut m, lvl)
         PassId.Coalesce => pass_coalesce_and_reorder_locals(mut m)
         PassId.DedupTypes => pass_dedup_types(mut m)
         PassId.Dae => pass_dae(mut m)
@@ -302,6 +305,9 @@ priv fn run_func_round(
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.BceFusion, is_post)
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.LoopSroa, is_post)
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.GvnLicm, is_post)
+        if speed_mode {
+            let _ = exec_pass(mut m, opts, pgo, mut st, PassId.TreeSlp, is_post)
+        }
     }
 }
 
@@ -322,7 +328,6 @@ priv fn run_one_iteration(
     }
 
     if lvl == OptLevel.O0 {
-        if !st.rec && st.any_changed { st.cur_bytes = measure_module_bytes(m) }
         return st.any_changed
     }
 
@@ -342,7 +347,6 @@ priv fn run_one_iteration(
     if lvl == OptLevel.O1 {
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.Coalesce, false)
         let _ = exec_pass(mut m, opts, pgo, mut st, PassId.DedupTypes, false)
-        if !st.rec && st.any_changed { st.cur_bytes = measure_module_bytes(m) }
         return st.any_changed
     }
 
@@ -378,7 +382,6 @@ priv fn run_one_iteration(
     let _ = exec_pass(mut m, opts, pgo, mut st, PassId.DedupTypes, false)
     let _ = exec_pass(mut m, opts, pgo, mut st, PassId.MemPack, false)
 
-    if !st.rec && st.any_changed { st.cur_bytes = measure_module_bytes(m) }
     st.any_changed
 }
 
@@ -437,7 +440,7 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
         let _ = exec_pass(mut m, options, empty_pgo, mut st, PassId.PgoInstrument, false)
     } else {
         let pgo = decode_pgo_profile(options.pgo_profile_bytes)
-        let canonical_bytes = if rec || options.converge {
+        let canonical_bytes = if rec {
             measure_module_bytes(m)
         } else {
             original_bytes
@@ -467,6 +470,9 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
                 break
             }
 
+            let snap = encode_module(m)
+            st.cur_bytes = snap.len()
+
             if !has_best || st.cur_bytes < best_bytes_len {
                 best_bytes_len = st.cur_bytes
                 has_best = true
@@ -480,7 +486,7 @@ pub fn run_pipeline(bytes: Vec<u8>, options: OptOptions) -> OptResult {
                 if !changed || gain < min_gain || iter + 1 >= max_iters {
                     break
                 }
-                best_snapshot = encode_module(m)
+                best_snapshot = move snap
             } else {
                 if !best_snapshot.is_empty() {
                     m = try { decode_module(best_snapshot)? } catch { DecodeError { .. } => move m }
