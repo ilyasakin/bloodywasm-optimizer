@@ -4,7 +4,7 @@ Zero-dependency ESM and TypeScript SDK, `npx` CLI, and standalone `.bwasm` unpac
 
 - **Zero host imports:** `WebAssembly.Module.imports(mod).length === 0` — no filesystem, network, or host syscalls; safe on untrusted `.wasm` inputs.
 - **Deterministic:** Produces SHA-256 identical output across Node.js, browsers, Cloudflare Workers, Python, .NET, and the Native CLI.
-- **Compact & self-contained:** Bundles `bloodywasm-optimizer.wasm` (`634.2 KiB` raw / `223.3 KiB` Brotli) with module caching and automatic trap recovery.
+- **Compact & self-contained:** Bundles `bloodywasm-optimizer.wasm` (`546.1 KiB` raw / `195.9 KiB` Brotli) with module caching and automatic trap recovery.
 - **Wire compression & Auto-PGO:** Includes `--optimize-for-wire`, lossless `.bwasm` (`BWASM\x01`) packing with a standalone `~1.3 KiB` pure-JS `bloodywasm-optimizer/unpack` decoder, and zero-import `BPGO v2` profiling.
 
 ## Installation

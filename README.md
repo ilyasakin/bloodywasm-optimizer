@@ -15,7 +15,7 @@
 
 A deterministic WebAssembly binary optimizer, SIMD128 auto-vectorizer, and columnar wire packer written in pure [Blood](https://blood-lang.org) (`caps: []`, zero `unsafe`, **0 WebAssembly host imports**).
 
-It compiles from a single codebase into a native `wasm-opt`-compatible CLI (`1.33 MiB`) and a self-hosted `634.2 KiB` (`223.3 KiB` Brotli) `.wasm` library that produces byte-for-byte identical SHA-256 output across macOS CLI, Node.js, browsers, Cloudflare Workers, Python, and .NET.
+It compiles from a single codebase into a native `wasm-opt`-compatible CLI (`1.11 MiB`) and a self-hosted `546.1 KiB` (`195.9 KiB` Brotli) `.wasm` library that produces byte-for-byte identical SHA-256 output across macOS CLI, Node.js, browsers, Cloudflare Workers, Python, and .NET.
 
 > **Try it in your browser (client-side, no uploads):** **[ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/)**
 
@@ -25,7 +25,7 @@ It compiles from a single codebase into a native `wasm-opt`-compatible CLI (`1.3
 
 | Metric | `bloodywasm-optimizer` v2.0.0 | Binaryen `wasm-opt` 134 |
 | --- | --- | --- |
-| **Artifact Footprint** | `634.2 KiB` Wasm (`223.3 KiB` Br11) / `1.33 MiB` Native CLI | Multi-MB C++ binary / Emscripten Wasm build |
+| **Artifact Footprint** | `546.1 KiB` Wasm (`195.9 KiB` Br11) / `1.11 MiB` Native CLI | Multi-MB C++ binary / Emscripten Wasm build |
 | **Host Attack Surface** | `caps: []`, 0 `unsafe`, **0 Wasm host imports** | C++ codebase with Emscripten/host runtime |
 | **Optimize Speed (`-Oz --converge`, 6 binaries)** | **3,288 ms** (`8.7×` faster) | 28,527 ms |
 | **Raw Output Size (`-Oz --converge`, 9 binaries)** | **6,055,410 B** (`-281.8 KB` smaller across 9/9 binaries) | 6,337,242 B |
@@ -256,13 +256,13 @@ Track A (`--optimize-for-wire`) outputs standard `.wasm` requiring no client dec
 
 ## Release Artifact Sizes
 
-Built with `./scripts/build.sh` (`blood` v0.0.25, `--release`, full LTO; the Wasm binary is self-optimized with `-Oz --converge` from `709.4 KiB` raw):
+Built with `./scripts/build.sh` (`blood` v0.0.30, `--release`, full LTO; the Wasm binary is self-optimized with `-Oz --converge` from `575.6 KiB` raw):
 
 <!-- RELEASE_SIZES_START -->
 | Artifact | Raw | `gzip -9` | `brotli -11` | Notes |
 | --- | ---: | ---: | ---: | --- |
-| `dist/bloodywasm-optimizer` | 1,358,593 B (1,326.8 KiB) | 630,278 B (615.5 KiB) | 481,970 B (470.7 KiB) | Native CLI binary (`arm64`, `--opt 3 --lto full`) |
-| `dist/bloodywasm-optimizer.wasm` | 649,422 B (634.2 KiB) | 275,913 B (269.4 KiB) | 228,666 B (223.3 KiB) | 0 host imports, `caps: []`, 0 `unsafe` (`.bwasm`: 206.5 KiB Br11 / 233.7 KiB Gz9) |
+| `dist/bloodywasm-optimizer` | 1,160,513 B (1,133.3 KiB) | 563,115 B (549.9 KiB) | 447,988 B (437.5 KiB) | Native CLI binary (`arm64`, `--opt 3 --lto full`) |
+| `dist/bloodywasm-optimizer.wasm` | 559,235 B (546.1 KiB) | 237,242 B (231.7 KiB) | 200,631 B (195.9 KiB) | 0 host imports, `caps: []`, 0 `unsafe` (`.bwasm`: 183.6 KiB Br11 / 206.4 KiB Gz9) |
 <!-- RELEASE_SIZES_END -->
 
 ---
@@ -330,7 +330,7 @@ node scripts/bench-non-blood.mjs        # Rust, C & Zig corpus benchmark
 
 ## Build from Source
 
-Requires [Blood](https://blood-lang.org) `v0.0.25`, Node.js 20+, and `wasm-ld`.
+Requires [Blood](https://blood-lang.org) `v0.0.30`, Node.js 20+, and `wasm-ld`.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
