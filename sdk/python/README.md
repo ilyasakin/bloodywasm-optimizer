@@ -1,12 +1,10 @@
-# `bloodywasm-optimizer` — Pure-Blood Zero-Import WebAssembly Binary Optimizer for Python
+# `bloodywasm-optimizer`
 
-Python SDK bundling `bloodywasm-optimizer.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly binary optimizer powered by Wasmtime.
+Python 3.10+ SDK bundling `bloodywasm-optimizer.wasm` — a pure-Blood (`caps: []`, zero `unsafe`, **0 host imports**) WebAssembly binary optimizer, SIMD128 auto-vectorizer, and wire codec executed via Wasmtime.
 
-- **4.33× Auto-SIMD128 geomean vs scalar (`3.97×` vs Binaryen `134 -O3`, up to `11.48×`)** + **9/9 Universal Raw Sweep (`-281.8 KB` raw)** across Blood, Rust, C & Zig at **`8.7×` faster CLI speed**
-- **Track A (`optimize_for_wire=True`)** & opt-in `enable_tail_call`, `traps_never_happen`, `enable_relaxed_simd` flags built in
-- **Zero host imports by construction**: `bloodywasm-optimizer.wasm` declares **0 WebAssembly host imports** — zero network, zero filesystem, safe for untrusted `.wasm` binaries
-- **100% SHA-256 bit-identical determinism** across Python, Node.js, .NET, Browser Wasm, and Native CLI
-- **Bundled wheel** with `bloodywasm-optimizer.wasm` included, structured pass telemetry, and WAT disassembly
+- **Zero host imports:** `bloodywasm-optimizer.wasm` declares 0 WebAssembly host imports — no filesystem, network, or host syscalls.
+- **Deterministic:** Produces SHA-256 identical output across Python, Node.js, browsers, .NET, and the Native CLI.
+- **Self-contained wheel:** Includes `bloodywasm-optimizer.wasm`, structured pass telemetry, WAT disassembly, wire optimization, tail-call, and opt-in trap/relaxed-SIMD flags.
 
 ## Installation
 
@@ -27,7 +25,7 @@ result = bwo.optimize(raw, level="Oz", converge=True)
 
 Path("app.opt.wasm").write_bytes(result.wasm)
 print(
-    f"Optimized {result.original_bytes:,} -> {result.optimized_bytes:,} B "
+    f"{result.original_bytes:,} -> {result.optimized_bytes:,} B "
     f"(-{result.saved_percent:.2f}%) in {result.elapsed_ms:.1f} ms"
 )
 ```
@@ -41,7 +39,7 @@ import bloodywasm_optimizer as bwo
 with bwo.Optimizer() as opt:
     raw = Path("app.wasm").read_bytes()
     info = opt.inspect(raw)
-    print(f"Loaded {info['func_count']} functions, {info['export_count']} exports")
+    print(f"{info['func_count']} functions, {info['export_count']} exports")
 
     res = opt.optimize(raw, level="O3", emit_wat=True)
     Path("app.opt.wasm").write_bytes(res.wasm)
@@ -59,6 +57,7 @@ with bwo.Optimizer() as opt:
 
 ## Links
 
-- Live Studio: [ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/) · [wasmopt.bloodpkgs.org](https://wasmopt.bloodpkgs.org/)
+- Live Studio: [ilyasakin.dev/bloodywasm-optimizer](https://ilyasakin.dev/bloodywasm-optimizer/)
 - Source & Benchmarks: [github.com/ilyasakin/bloodywasm-optimizer](https://github.com/ilyasakin/bloodywasm-optimizer)
+- Security Policy: [SECURITY.md](https://github.com/ilyasakin/bloodywasm-optimizer/blob/main/SECURITY.md)
 - License: MIT © 2026 İlyas Akın
