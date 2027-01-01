@@ -2,7 +2,8 @@
 
 Idiomatic .NET SDK (`net6.0+`, compatible with .NET 6/7/8/9/10) embedding `bloodywasm-optimizer.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly binary optimizer powered by Wasmtime.
 
-- **30.8× faster than Binaryen `wasm-opt 134`** natively (**15.5× faster** running inside WebAssembly) with smaller raw (`-9.41%` vs `-9.28%`) and Brotli-11 output across 6 real-world production `.wasm` binaries
+- **4.33× Auto-SIMD128 geomean vs scalar (`3.97×` vs Binaryen `134 -O3`, up to `11.48×`)** + **9/9 Universal Raw Sweep (`-281.8 KB` raw)** across Blood, Rust, C & Zig at **`8.7×` faster CLI speed**
+- **Full v2.0.0 options**: `OptimizeForWire`, `EnableTailCall`, `TrapsNeverHappen`, `EnableRelaxedSimd`
 - **Zero host imports by construction**: `HostImportCount == 0` — zero network, zero filesystem, safe for untrusted `.wasm` binaries
 - **100% SHA-256 bit-identical determinism** across .NET, Node.js, Python, Browser Wasm, and Native CLI
 - **Self-contained NuGet package** with embedded `bloodywasm-optimizer.wasm`, pass-by-pass JSON telemetry, and WAT disassembly

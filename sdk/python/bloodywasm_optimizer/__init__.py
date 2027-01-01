@@ -21,7 +21,7 @@ __all__ = [
     "optimize",
 ]
 
-__version__ = "1.0.0"
+__version__ = "2.0.0"
 
 OPTIMIZATION_LEVELS: tuple[str, ...] = ("O0", "O1", "O2", "O3", "Os", "Oz")
 
@@ -40,6 +40,10 @@ _FLAG_STRIP_PRODUCERS = 1 << 5
 _FLAG_STRIP_TARGET_FEATURES = 1 << 6
 _FLAG_EMIT_WAT = 1 << 7
 _FLAG_KEEP_DEBUG = 1 << 8
+_FLAG_OPTIMIZE_FOR_WIRE = 1 << 9
+_FLAG_ENABLE_TAIL_CALL = 1 << 10
+_FLAG_TRAPS_NEVER_HAPPEN = 1 << 11
+_FLAG_ENABLE_RELAXED_SIMD = 1 << 13
 
 _REQUIRED_EXPORTS = (
     "blood_alloc",
@@ -102,6 +106,10 @@ def _compute_flags(
     strip_producers: bool | None,
     strip_target_features: bool,
     emit_wat: bool,
+    optimize_for_wire: bool = False,
+    enable_tail_call: bool = False,
+    traps_never_happen: bool = False,
+    enable_relaxed_simd: bool = False,
 ) -> int:
     if not isinstance(level, str) or level not in _LEVEL_TO_CODE:
         raise ValueError(
@@ -128,6 +136,14 @@ def _compute_flags(
         flags |= _FLAG_STRIP_TARGET_FEATURES
     if emit_wat:
         flags |= _FLAG_EMIT_WAT
+    if optimize_for_wire:
+        flags |= _FLAG_OPTIMIZE_FOR_WIRE
+    if enable_tail_call:
+        flags |= _FLAG_ENABLE_TAIL_CALL
+    if traps_never_happen:
+        flags |= _FLAG_TRAPS_NEVER_HAPPEN
+    if enable_relaxed_simd:
+        flags |= _FLAG_ENABLE_RELAXED_SIMD
     return flags
 
 
@@ -356,6 +372,10 @@ class Optimizer:
         strip_producers: bool | None = None,
         strip_target_features: bool = False,
         emit_wat: bool = False,
+        optimize_for_wire: bool = False,
+        enable_tail_call: bool = False,
+        traps_never_happen: bool = False,
+        enable_relaxed_simd: bool = False,
     ) -> OptimizeResult:
         """Optimize a WebAssembly binary and return an :class:`OptimizeResult`."""
         raw = _coerce_bytes(wasm_bytes)
@@ -366,6 +386,10 @@ class Optimizer:
             strip_producers=strip_producers,
             strip_target_features=strip_target_features,
             emit_wat=emit_wat,
+            optimize_for_wire=optimize_for_wire,
+            enable_tail_call=enable_tail_call,
+            traps_never_happen=traps_never_happen,
+            enable_relaxed_simd=enable_relaxed_simd,
         )
         t0 = time.perf_counter()
 
@@ -475,6 +499,10 @@ def optimize(
     strip_producers: bool | None = None,
     strip_target_features: bool = False,
     emit_wat: bool = False,
+    optimize_for_wire: bool = False,
+    enable_tail_call: bool = False,
+    traps_never_happen: bool = False,
+    enable_relaxed_simd: bool = False,
     wasm_path: str | os.PathLike[str] | None = None,
 ) -> OptimizeResult:
     """Convenience helper: optimize WebAssembly bytes using a cached default :class:`Optimizer`."""
@@ -488,6 +516,10 @@ def optimize(
                 strip_producers=strip_producers,
                 strip_target_features=strip_target_features,
                 emit_wat=emit_wat,
+                optimize_for_wire=optimize_for_wire,
+                enable_tail_call=enable_tail_call,
+                traps_never_happen=traps_never_happen,
+                enable_relaxed_simd=enable_relaxed_simd,
             )
     return _get_default_optimizer().optimize(
         wasm_bytes,
@@ -497,6 +529,10 @@ def optimize(
         strip_producers=strip_producers,
         strip_target_features=strip_target_features,
         emit_wat=emit_wat,
+        optimize_for_wire=optimize_for_wire,
+        enable_tail_call=enable_tail_call,
+        traps_never_happen=traps_never_happen,
+        enable_relaxed_simd=enable_relaxed_simd,
     )
 
 

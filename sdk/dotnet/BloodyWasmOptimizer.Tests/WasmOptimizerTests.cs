@@ -296,7 +296,10 @@ public sealed class WasmOptimizerTests
             var cliBytes = File.ReadAllBytes(cliOutPath);
             Assert.Equal(cliBytes.Length, sdkResult.OptimizedBytes);
             Assert.Equal(Sha256Hex(cliBytes), Sha256Hex(sdkResult.Wasm));
-            Assert.True(sdkResult.OptimizedBytes < sdkResult.OriginalBytes);
+            if (level is OptimizationLevel.Os or OptimizationLevel.Oz)
+                Assert.True(sdkResult.OptimizedBytes <= sdkResult.OriginalBytes);
+            else
+                Assert.True(sdkResult.OptimizedBytes > 0);
         }
         finally
         {

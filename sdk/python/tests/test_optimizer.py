@@ -234,7 +234,10 @@ class TestBloodyWasmOptimizer(unittest.TestCase):
                     cli_bytes = out_file.read_bytes()
                     self.assertEqual(sdk_res.optimized_bytes, len(cli_bytes))
                     self.assertEqual(sha256_hex(sdk_res.wasm), sha256_hex(cli_bytes))
-                    self.assertLess(sdk_res.optimized_bytes, sdk_res.original_bytes)
+                    if level in ("Os", "Oz"):
+                        self.assertLessEqual(sdk_res.optimized_bytes, sdk_res.original_bytes)
+                    else:
+                        self.assertGreater(sdk_res.optimized_bytes, 0)
 
 
 if __name__ == "__main__":

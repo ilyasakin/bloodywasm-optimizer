@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bloodywasm-optimizer"
-version = "1.0.0"
-description = "Pure-Blood, zero-import WebAssembly binary optimizer for Python (30.8x faster than Binaryen wasm-opt 134, smaller raw & Brotli-11 output, 100% SHA-256 deterministic)."
+version = "2.0.0"
+description = "Pure-Blood, zero-import WebAssembly binary optimizer, automatic VPlan SIMD128 vectorizer & .bwasm columnar wire codec for Python (4.33x Auto-SIMD, 9/9 raw sweep -281.8 KB, -13.4% .bwasm Brotli-11 smaller than Binaryen wasm-opt 134, 8.7x faster CLI, 100% SHA-256 deterministic)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

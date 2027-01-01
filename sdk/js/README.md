@@ -1,8 +1,10 @@
 # `bloodywasm-optimizer` — Pure-Blood Zero-Import WebAssembly Binary Optimizer for JS & TS
 
-Zero-dependency ESM + TypeScript SDK bundling `bloodywasm-optimizer.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly binary optimizer engineered as a blazing-fast, sub-1MB drop-in replacement for Binaryen `wasm-opt`.
+Zero-dependency ESM + TypeScript SDK, zero-install `npx` CLI, and standalone `~1.3 KB` pure-JS `.bwasm` unpacker bundling `bloodywasm-optimizer.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly binary optimizer, automatic VPlan SIMD128 vectorizer & columnar wire codec engineered as a drop-in replacement for Binaryen `wasm-opt`.
 
-- **30.8× faster than Binaryen `wasm-opt 134`** natively (**15.5× faster** even running inside WebAssembly!) with smaller raw (`-9.41%` vs `-9.28%`) and Brotli-11 output across 6 real-world production `.wasm` binaries
+- **4.33× Auto-SIMD128 geomean vs scalar (`3.97×` vs Binaryen `134 -O3`, up to `11.48×`)**: auto-vectorizes 8/8 pure-scalar compute kernels (`+59` SIMD ops vs Binaryen's `+0`)
+- **9/9 Universal Raw Sweep (`-281.8 KB` raw) at `8.7×` faster CLI speed** across 6 production Blood binaries + Rust, C & Zig
+- **Track A (`--optimize-for-wire`) & Track B (`.bwasm` `BWASM\x01`)**: up to **`-13.4%` Brotli-11 / `-22.7%` Gzip-9** smaller than Binaryen `134` with a **`~1.3 KB` minified** zero-Wasm pure-JS `bloodywasm-optimizer/unpack` decoder
 - **Zero host imports by construction**: `WebAssembly.Module.imports(mod).length === 0` — zero network, zero filesystem, safe for untrusted `.wasm` binaries
 - **100% SHA-256 bit-identical determinism** across Node.js, Browsers, Cloudflare Workers, Python, .NET, and Native CLI
 - **Automatic trap recovery & module caching** — compiles once, re-instantiates cleanly if a malformed binary triggers a Wasm trap
@@ -10,6 +12,11 @@ Zero-dependency ESM + TypeScript SDK bundling `bloodywasm-optimizer.wasm` — a 
 ## Installation
 
 ```sh
+# Zero-install CLI
+npx bloodywasm-optimizer input.wasm -Oz --converge -o output.wasm
+npx bloodywasm-optimizer input.wasm -Oz --converge --optimize-for-wire --pack-wire -o output.bwasm
+
+# Or install the ESM + TypeScript SDK
 npm install bloodywasm-optimizer
 ```
 
@@ -90,7 +97,9 @@ console.log(`Saved ${report.savedBytes} B across ${report.passes.length} passes`
 ## API Reference
 
 - **`createOptimizer(wasmSource?)`**: Loads `bloodywasm-optimizer.wasm` (`Uint8Array | ArrayBuffer | WebAssembly.Module | URL | Response | string`), verifies `WebAssembly.Module.imports(mod).length === 0`, and returns a `BloodyWasmOptimizer`.
-- **`optimizer.optimize(bytes, options?) -> OptimizeResult`**: Optimizes a WebAssembly binary (`level`: `'O0' | 'O1' | 'O2' | 'O3' | 'Os' | 'Oz'`, `converge`, `stripDebug`, `stripProducers`, `stripTargetFeatures`, `emitWat`).
+- **`optimizer.optimize(bytes, options?) -> OptimizeResult`**: Optimizes a WebAssembly binary (`level`: `'O0' | 'O1' | 'O2' | 'O3' | 'Os' | 'Oz'`, `converge`, `optimizeForWire`, `enableTailCall`, `trapsNeverHappen`, `enableRelaxedSimd`, `pgoInstrument`, `pgoProfile`, `stripDebug`, `stripProducers`, `stripTargetFeatures`, `emitWat`).
+- **`packWire(bytes)` / `unpackWire(bwasm)` (`bloodywasm-optimizer/unpack`)**: Lossless 16-stream `.bwasm` (`BWASM\x01`) columnar wire packer and standalone `~1.3 KB` zero-Wasm pure-JS unpacker.
+- **`readPgoProfile(instance)`**: Reads zero-import `BPGO v2` profiles from `--pgo-instrument` Wasm instances.
 - **`optimizer.inspect(bytes, options?) -> InspectResult`**: Inspects structural counts, imports, exports, section sizes, and optional WAT disassembly.
 - **`optimizer.reset()` / `optimizer.dispose()`**: Re-instantiates a clean Wasm instance or releases resources.
 - **`optimizeWasm(bytes, options?)` / `inspectWasm(bytes, options?)`**: One-shot async helpers backed by a cached default optimizer.

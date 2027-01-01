@@ -8,9 +8,9 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
 
     <PackageId>BloodyWasmOptimizer</PackageId>
-    <Version>1.0.0</Version>
+    <Version>2.0.0</Version>
     <Authors>İlyas Akın</Authors>
-    <Description>Pure-Blood, zero-import WebAssembly binary optimizer for .NET (30.8x faster than Binaryen wasm-opt 134, smaller raw and Brotli-11 output, 100% SHA-256 deterministic parity with Native CLI).</Description>
+    <Description>Pure-Blood, zero-import WebAssembly binary optimizer, automatic VPlan SIMD128 vectorizer &amp; columnar wire codec for .NET (4.33x Auto-SIMD, 9/9 raw sweep -281.8 KB, -13.4% .bwasm Brotli-11 smaller than Binaryen wasm-opt 134, 8.7x faster CLI, 100% SHA-256 deterministic parity with Native CLI).</Description>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageProjectUrl>https://ilyasakin.dev/bloodywasm-optimizer/</PackageProjectUrl>
     <RepositoryUrl>https://github.com/ilyasakin/bloodywasm-optimizer</RepositoryUrl>

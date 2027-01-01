@@ -2,7 +2,8 @@
 
 Python SDK bundling `bloodywasm-optimizer.wasm` — a pure-Blood (`caps: []`, zero `unsafe`), **0-host-import** WebAssembly binary optimizer powered by Wasmtime.
 
-- **30.8× faster than Binaryen `wasm-opt 134`** natively (**15.5× faster** running inside WebAssembly) with smaller raw (`-9.41%` vs `-9.28%`) and Brotli-11 output across 6 real-world production `.wasm` binaries
+- **4.33× Auto-SIMD128 geomean vs scalar (`3.97×` vs Binaryen `134 -O3`, up to `11.48×`)** + **9/9 Universal Raw Sweep (`-281.8 KB` raw)** across Blood, Rust, C & Zig at **`8.7×` faster CLI speed**
+- **Track A (`optimize_for_wire=True`)** & opt-in `enable_tail_call`, `traps_never_happen`, `enable_relaxed_simd` flags built in
 - **Zero host imports by construction**: `bloodywasm-optimizer.wasm` declares **0 WebAssembly host imports** — zero network, zero filesystem, safe for untrusted `.wasm` binaries
 - **100% SHA-256 bit-identical determinism** across Python, Node.js, .NET, Browser Wasm, and Native CLI
 - **Bundled wheel** with `bloodywasm-optimizer.wasm` included, structured pass telemetry, and WAT disassembly
@@ -49,7 +50,7 @@ with bwo.Optimizer() as opt:
 ## API Reference
 
 - `Optimizer(wasm_path=None, *, wasm_bytes=None)` — context-managed optimizer verifying 0 Wasm host imports.
-  - `opt.optimize(wasm_bytes, level="Oz", *, converge=False, strip_debug=None, strip_producers=None, strip_target_features=False, emit_wat=False) -> OptimizeResult`
+  - `opt.optimize(wasm_bytes, level="Oz", *, converge=False, strip_debug=None, strip_producers=None, strip_target_features=False, emit_wat=False, optimize_for_wire=False, enable_tail_call=False, traps_never_happen=False, enable_relaxed_simd=False) -> OptimizeResult`
   - `opt.inspect(wasm_bytes, *, emit_wat=False) -> dict[str, Any]`
   - `opt.reset()` / `opt.close()`
 - `optimize(wasm_bytes, level="Oz", ...)` / `inspect(wasm_bytes, ...)` — top-level helpers backed by a cached default `Optimizer`.

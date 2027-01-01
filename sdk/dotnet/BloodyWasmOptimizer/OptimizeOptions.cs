@@ -11,6 +11,10 @@ public sealed class OptimizeOptions
     internal const int FlagStripTargetFeatures = 1 << 6;
     internal const int FlagEmitWat = 1 << 7;
     internal const int FlagKeepDebug = 1 << 8;
+    internal const int FlagOptimizeForWire = 1 << 9;
+    internal const int FlagEnableTailCall = 1 << 10;
+    internal const int FlagTrapsNeverHappen = 1 << 11;
+    internal const int FlagEnableRelaxedSimd = 1 << 13;
 
     /// <summary>
     /// Optimization preset level. Defaults to <see cref="OptimizationLevel.O2"/>.
@@ -44,6 +48,26 @@ public sealed class OptimizeOptions
     /// </summary>
     public bool EmitWat { get; init; }
 
+    /// <summary>
+    /// Enable wire-size-aware layout (whole-module 4-gram Jaccard TSP, adjacent local alignment, and <c>memarg.align=0</c>).
+    /// </summary>
+    public bool OptimizeForWire { get; init; }
+
+    /// <summary>
+    /// Enable Wasm 2.0 tail-call lowering (<c>return_call</c> / <c>return_call_indirect</c>).
+    /// </summary>
+    public bool EnableTailCall { get; init; }
+
+    /// <summary>
+    /// Opt-in aggressive mode assuming traps are unobservable (<c>--traps-never-happen</c>).
+    /// </summary>
+    public bool TrapsNeverHappen { get; init; }
+
+    /// <summary>
+    /// Opt-in Wasm Relaxed SIMD FMA and swizzle fusion (<c>--enable-relaxed-simd</c>).
+    /// </summary>
+    public bool EnableRelaxedSimd { get; init; }
+
     internal int ToAbiFlags()
     {
         var levelCode = (int)Level;
@@ -63,6 +87,10 @@ public sealed class OptimizeOptions
         if (stripProducers) flags |= FlagStripProducers;
         if (StripTargetFeatures) flags |= FlagStripTargetFeatures;
         if (EmitWat) flags |= FlagEmitWat;
+        if (OptimizeForWire) flags |= FlagOptimizeForWire;
+        if (EnableTailCall) flags |= FlagEnableTailCall;
+        if (TrapsNeverHappen) flags |= FlagTrapsNeverHappen;
+        if (EnableRelaxedSimd) flags |= FlagEnableRelaxedSimd;
         return flags;
     }
 }
